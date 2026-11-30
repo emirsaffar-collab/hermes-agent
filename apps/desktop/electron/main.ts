@@ -445,6 +445,7 @@ import {
   undialedSshRouteSeeds
 } from './plugin-profile-routes'
 import { createPortalSession, resolvePortalBaseUrl } from './portal-session'
+import { createPowerBatteryController } from './power-battery'
 import { readPreUpdateBackupEnabled } from './pre-update-backup-config'
 import { registerPreparedSubmissions } from './prepared-submissions'
 import { attachPresenceSource, sendToEveryWindow } from './presence'
@@ -684,7 +685,7 @@ import { createWakeIndicatorWindowController } from './wake-indicator-window'
 import { guardedWatch } from './watch-storm-breaker'
 import { windowAcceleratorAction } from './window-accelerator'
 import { enumerateWindowsFrontToBack, enumerationFailed, readWindowBelow } from './window-below'
-import { bindWindowChromeEvents } from './window-chrome-events'
+import { bindWindowChromeEvents, createDeduplicatedWindowStatePublisher } from './window-chrome-events'
 import { appliedPrimaryWindowRoute, WindowConnectionRouteRegistry } from './window-connection-route'
 import { registerWindowControlIpc, windowControlState } from './window-controls'
 import { revealAction, shouldFocusToTakeKeyboard } from './window-focus-policy'
@@ -6169,21 +6170,15 @@ let powerResumeRegistered = false
 
 // Mirror of powerMonitor's AC/battery state, broadcast to every window so
 // renderer backstop polls can slow down on battery (see store/power.ts).
-// `null` until the first powerMonitor read after app ready.
-let onBatteryPower: boolean | null = null
-
-// Renderer-side battery gating seeds from this and stays current via the
-// 'hermes:power-battery' push below.
-ipcMain.handle('hermes:power-battery:get', () => onBatteryPower === true)
-
-function broadcastBatteryState(next: boolean) {
-  if (onBatteryPower === next) {
-    return
-  }
-
-  onBatteryPower = next
+// Every IPC read and wake/unlock reconciles live `powerMonitor.isOnBatteryPower()`
+// so a missed `on-ac` transition can never leave battery-pause latched.
+const powerBattery = createPowerBatteryController(powerMonitor, next => {
   sendToEveryWindow(BrowserWindow.getAllWindows(), 'hermes:power-battery', next)
-}
+})
+
+// Renderer-side battery gating seeds from a live powerMonitor read and stays
+// current via the 'hermes:power-battery' push below.
+ipcMain.handle('hermes:power-battery:get', () => powerBattery.readLive())
 
 function registerPowerResumeListeners() {
   if (powerResumeRegistered) {
@@ -6199,9 +6194,7 @@ function registerPowerResumeListeners() {
     powerMonitor.on('suspend', () => keepAwake.noteSuspend(powerMonitor.getSystemIdleTime()))
     powerMonitor.on('resume', () => keepAwake.noteResume())
     powerMonitor.on('unlock-screen', sendPowerResume)
-    powerMonitor.on('on-battery', () => broadcastBatteryState(true))
-    powerMonitor.on('on-ac', () => broadcastBatteryState(false))
-    onBatteryPower = powerMonitor.isOnBatteryPower()
+    powerBattery.attach()
     // Pooled remote/SSH backends are also suspect after a wake (#93910): the
     // renderer nudge above only re-drives the PRIMARY socket, while pooled
     // tunnels have no renderer loop of their own. Bounded + coalesced inside;
@@ -6264,6 +6257,25 @@ function sendOpenUpdatesRequested() {
   }
 }
 
+const publishWindowStateChanged = createDeduplicatedWindowStatePublisher(
+  (target: BrowserWindow, nextIsFullscreen?: boolean) => {
+    if (target.isDestroyed() || !target.webContents || target.webContents.isDestroyed()) {
+      return null
+    }
+
+    const state = getWindowState(target)
+
+    if (typeof nextIsFullscreen === 'boolean') {
+      state.isFullscreen = nextIsFullscreen
+    }
+
+    return state
+  },
+  (target, state) => {
+    target.webContents.send('hermes:window-state-changed', state)
+  }
+)
+
 // Push titlebar/fullscreen chrome state to a window's renderer. Defaults to the
 // primary, but any full chat window (primary or a secondary "instance" peer)
 // passes itself so its own fullscreen toggle drives its own traffic-light inset.
@@ -6272,19 +6284,7 @@ function sendWindowStateChanged(nextIsFullscreen?: boolean, target = mainWindow)
     return
   }
 
-  const { webContents } = target
-
-  if (!webContents || webContents.isDestroyed()) {
-    return
-  }
-
-  const state = getWindowState(target)
-
-  if (typeof nextIsFullscreen === 'boolean') {
-    state.isFullscreen = nextIsFullscreen
-  }
-
-  webContents.send('hermes:window-state-changed', state)
+  publishWindowStateChanged(nextIsFullscreen, target)
 }
 
 function buildApplicationMenu() {
@@ -13286,7 +13286,11 @@ function createWindow() {
     revealController.reveal()
   }
 
-  bindWindowChromeEvents(mainWindow, sendWindowStateChanged)
+  bindWindowChromeEvents(mainWindow, sendWindowStateChanged, {
+    onFocus: () => {
+      powerBattery.sync()
+    }
+  })
 
   // Reopen where the user left off. close is the backstop, flushed
   // synchronously before the window is gone.

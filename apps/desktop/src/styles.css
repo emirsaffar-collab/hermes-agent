@@ -64,9 +64,14 @@
   }
 }
 
-/* Pause continuous animations only when the window is hidden/minimized, not
-   merely unfocused. main.tsx owns this attribute for the primary window;
-   wake/pet overlays retain their purpose-built visibility behavior. */
+/* Pause continuous infinite animations when hidden/minimized or on battery.
+   Never apply `animation-play-state: paused` with a wildcard `*` selector:
+   Radix UI Presence (`Tooltip`, `Dialog`, `Popover`, `ContextMenu`, `Sheet`)
+   awaits `animationend` whenever `animation-name !== 'none'` on
+   `[data-state='closed']`, so pausing finite exit animations deadlocks
+   unmount and leaves closed portals frozen on screen at opacity 1.
+   main.tsx owns this attribute for the primary window; wake/pet overlays
+   retain their purpose-built visibility behavior. */
 :root[data-renderer-animations-paused]
   :is(
     .shimmer,
@@ -79,21 +84,32 @@
     .kanban-arc,
     .glyph-spinner__strip,
     .decode-cursor-blink,
+    .hover-marquee-inner,
+    .particle__sway,
+    [data-tip-target],
     .animate-spin,
-    .animate-pulse
+    .animate-pulse,
+    .animate-bounce,
+    .animate-ping
   ),
+:root[data-renderer-animations-paused] .shimmer::before,
+:root[data-renderer-animations-paused] .\[\&_svg\]\:animate-spin svg,
 :root[data-renderer-animations-paused] .arc-border::before,
+:root[data-renderer-animations-paused] .driver-popover.tour-pop-accent::before,
+:root[data-renderer-animations-paused] .thread-timeline-tick[aria-busy='true'] [data-slot='timeline-bar'] {
+  animation-play-state: paused !important;
+}
+
 :root[data-renderer-animations-paused]
   [data-slot='aui_assistant-message-content']
   .aui-md
   [data-slot='code-card'][data-streaming='true'] {
-  animation-play-state: paused !important;
+  animation-play-state: running, paused !important;
 }
 
 :root[data-renderer-animations-paused] *,
 :root[data-renderer-animations-paused] *::before,
 :root[data-renderer-animations-paused] *::after {
-  animation-play-state: paused !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }

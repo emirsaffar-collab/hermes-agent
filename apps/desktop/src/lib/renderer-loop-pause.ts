@@ -23,6 +23,7 @@ export function createRendererLoopPauseController(
   let windowFocused = document.hasFocus()
   let onBattery = false
   let disposed = false
+  let hasDesktopBatteryPush = false
   let batteryRef: BatteryManagerLike | null = null
   let offDesktopBattery: (() => void) | undefined
 
@@ -35,24 +36,30 @@ export function createRendererLoopPauseController(
     onChange()
   }
 
-  const onVisibilityChange = () => onChange()
+  const onVisibilityChange = () => {
+    if (disposed) {
+      return
+    }
+
+    onChange()
+  }
 
   const onBlur = () => {
-    if (windowFocused) {
+    if (!disposed && windowFocused) {
       windowFocused = false
       onChange()
     }
   }
 
   const onFocus = () => {
-    if (!windowFocused) {
+    if (!disposed && !windowFocused) {
       windowFocused = true
       onChange()
     }
   }
 
   const onBatteryChange = () => {
-    if (!batteryRef) {
+    if (disposed || !batteryRef) {
       return
     }
 
@@ -60,6 +67,10 @@ export function createRendererLoopPauseController(
   }
 
   const offWindowState = window.hermesDesktop?.onWindowStateChanged?.((payload: WindowStatePayload) => {
+    if (disposed) {
+      return
+    }
+
     const next = payload?.isMinimized === true || payload?.isVisible === false
 
     if (windowPaused === next) {
@@ -78,34 +89,47 @@ export function createRendererLoopPauseController(
   }
 
   if (pauseOnBattery) {
+    const getOnBattery = window.hermesDesktop?.getOnBattery
+    const hasDesktopBatteryIpc = typeof getOnBattery === 'function'
+
     offDesktopBattery = window.hermesDesktop?.onBatteryChanged?.((next: boolean) => {
+      hasDesktopBatteryPush = true
       setBatteryState(Boolean(next))
     })
 
-    if (typeof window.hermesDesktop?.getOnBattery === 'function') {
-      void Promise.resolve(window.hermesDesktop.getOnBattery())
-        .then(next => {
-          setBatteryState(Boolean(next))
-        })
-        .catch(() => undefined)
-    }
-
-    if (typeof navigator !== 'undefined') {
-      const nav = navigator as BatteryNavigator
-
-      if (typeof nav.getBattery === 'function') {
-        void nav
-          .getBattery()
-          .then(battery => {
-            if (disposed || !battery) {
+    if (hasDesktopBatteryIpc) {
+      try {
+        void Promise.resolve(getOnBattery())
+          .then(next => {
+            if (disposed || hasDesktopBatteryPush) {
               return
             }
 
-            batteryRef = battery
-            onBatteryChange()
-            battery.addEventListener?.('chargingchange', onBatteryChange)
+            setBatteryState(Boolean(next))
           })
           .catch(() => undefined)
+      } catch {
+        // Ignore synchronous preload bridge throw so listeners stay healthy.
+      }
+    } else if (typeof navigator !== 'undefined') {
+      const nav = navigator as BatteryNavigator
+
+      if (typeof nav.getBattery === 'function') {
+        try {
+          void Promise.resolve(nav.getBattery())
+            .then(battery => {
+              if (disposed || !battery) {
+                return
+              }
+
+              batteryRef = battery
+              onBatteryChange()
+              battery.addEventListener?.('chargingchange', onBatteryChange)
+            })
+            .catch(() => undefined)
+        } catch {
+          // Ignore synchronous Web Battery API throw.
+        }
       }
     }
   }
@@ -136,15 +160,21 @@ export function createRendererLoopPauseController(
  */
 export function installRendererAnimationPauseState(): () => void {
   const root = document.documentElement
-  let controller: ReturnType<typeof createRendererLoopPauseController>
+  let controller: ReturnType<typeof createRendererLoopPauseController> | null = null
 
-  const sync = () => root.toggleAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE, controller.isPaused())
+  const sync = () => {
+    if (!controller) {
+      return
+    }
+
+    root.toggleAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE, controller.isPaused())
+  }
 
   controller = createRendererLoopPauseController(sync, { pauseOnBattery: true })
   sync()
 
   return () => {
-    controller.dispose()
+    controller?.dispose()
     root.removeAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE)
   }
 }
