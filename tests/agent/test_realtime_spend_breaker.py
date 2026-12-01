@@ -1839,6 +1839,128 @@ def test_flash_lite_rates_and_jan12_gemini4_write_surcharge():
     assert abs(eur_flex - (rsb.VERTEX_FLASH_LITE_UNCACHED_IN_EUR_PER_M * 0.5)) < 1e-5
 
 
+def test_interactive_subagent_parallel_errors_decoupled_from_tier3_and_stall_hardened(tmp_path, monkeypatch):
+    from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
+
+    db_file = tmp_path / "ai-spend-realtime.db"
+    status_file = tmp_path / "ai-cost-realtime-status.json"
+    monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
+    monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+
+    # Push estate spend far above €195/day via normal Desktop traffic
+    rsb.record_realtime_llm_call(
+        session_id="desk_heavy_parent",
+        source="desktop",
+        provider="vertex",
+        model="google/gemini-4-neon",
+        prompt_tokens=100_000_000,
+        uncached_input_tokens=100_000_000,
+        cache_read_tokens=0,
+        output_tokens=100_000,
+        request_id="rid_heavy_desktop_tier3",
+    )
+
+    # 1) Subagent config enables selective hard stops without enabling generic same-tool halts
+    cfg = ToolCallGuardrailConfig.from_mapping({}, platform="subagent")
+    assert cfg.hard_stop_enabled is False
+    assert cfg.selective_hard_stop_enabled is True
+    ctrl = ToolCallGuardrailController(cfg)
+
+    # 2) Single parallel turn with 2 distinct failing diagnostic probes (the 2026-12-01 roq pattern)
+    #    MUST NOT flip spend-breaker progress to False or trip tier3_daily_hard_cap.
+    ctrl.after_call("terminal", {"command": "roq -c 'SELECT orgId FROM tender_type'"}, '{"exit_code": 1, "output": "ROQ_SQLGLOT_BLOCKED"}')
+    ctrl.after_call("terminal", {"command": "roq -c 'SELECT bad_col FROM tender_type'"}, '{"exit_code": 1, "output": "column does not exist"}')
+    ctrl.finish_tool_round()
+    assert ctrl.is_making_spend_breaker_progress() is True
+
+    v_ok = rsb.evaluate_realtime_spend_breaker(
+        session_id="sub_par_probe_1",
+        source="subagent",
+        parent_session_id="desk_heavy_parent",
+        parent_source="desktop",
+        making_productive_progress=ctrl.is_making_spend_breaker_progress(),
+        consecutive_calls_since_user=6,
+    )
+    assert v_ok["allowed"] is True
+    assert v_ok["reason"] == "interactive_subagent_allowed"
+
+    # 3) 4 consecutive completely-failed turns MUST trip stall progress -> tier1_interactive_subagent_stall_cap
+    #    (never tier3_daily_hard_cap) and quarantine the child for 1800s.
+    for turn in range(2, 5):
+        ctrl.after_call("terminal", {"command": f"roq -c 'SELECT bad_{turn}'"}, '{"exit_code": 1, "output": "syntax error"}')
+        ctrl.finish_tool_round()
+    assert ctrl.is_making_spend_breaker_progress() is False
+
+    v_stalled = rsb.evaluate_realtime_spend_breaker(
+        session_id="sub_par_probe_1",
+        source="subagent",
+        parent_session_id="desk_heavy_parent",
+        parent_source="desktop",
+        making_productive_progress=False,
+        consecutive_calls_since_user=10,
+    )
+    assert v_stalled["allowed"] is False
+    assert v_stalled["reason"].startswith("tier1_interactive_subagent_stall_cap")
+    assert "tier3_daily_hard_cap" not in v_stalled["reason"]
+
+    # Immediate re-check is blocked by quarantine even if progress flips back
+    v_q = rsb.evaluate_realtime_spend_breaker(
+        session_id="sub_par_probe_1",
+        source="subagent",
+        parent_session_id="desk_heavy_parent",
+        parent_source="desktop",
+        making_productive_progress=True,
+        consecutive_calls_since_user=11,
+    )
+    assert v_q["allowed"] is False
+    assert v_q["reason"].startswith("quarantined:tier1_interactive_subagent_stall_cap")
+
+    # 4) Mixed-batch bypass: repeating a cheap unchanged read_file alongside a failing tool across
+    #    4 turns without new-info/mutation progress MUST still flip spend-breaker progress to False.
+    ctrl_mix = ToolCallGuardrailController(cfg)
+    ctrl_mix.after_call("read_file", {"path": "/repo/x.py"}, '{"content": "same"}', failed=False)
+    ctrl_mix.finish_tool_round()
+    for turn in range(4):
+        ctrl_mix.after_call("read_file", {"path": "/repo/x.py"}, '{"content": "same"}', failed=False)
+        ctrl_mix.after_call("terminal", {"command": f"roq -c 'SELECT mix_{turn}'"}, '{"exit_code": 1, "output": "err"}')
+        ctrl_mix.finish_tool_round()
+    assert ctrl_mix.is_making_spend_breaker_progress() is False
+
+    # 5) Parent-family stall budget: after 3 distinct stalled children, parent family is quarantined
+    for idx in (2, 3):
+        v_s = rsb.evaluate_realtime_spend_breaker(
+            session_id=f"sub_par_probe_{idx}",
+            source="subagent",
+            parent_session_id="desk_heavy_parent",
+            parent_source="desktop",
+            making_productive_progress=False,
+            consecutive_calls_since_user=6,
+        )
+        assert v_s["allowed"] is False
+        assert v_s["reason"].startswith("tier1_interactive_subagent_stall_cap")
+
+    v_4th = rsb.evaluate_realtime_spend_breaker(
+        session_id="sub_par_probe_4_fresh",
+        source="subagent",
+        parent_session_id="desk_heavy_parent",
+        parent_source="desktop",
+        making_productive_progress=True,
+        consecutive_calls_since_user=1,
+    )
+    assert v_4th["allowed"] is False
+    assert "tier1_interactive_subagent_family_stall_cap" in v_4th["reason"]
+
+    # 6) Selective hard stops on subagent catch auth-wall loops immediately
+    ctrl_auth = ToolCallGuardrailController(cfg)
+    dec = None
+    for attempt in range(3):
+        dec = ctrl_auth.after_call("terminal", {"command": f"bq query {attempt}"}, '{"exit_code": 1, "error": "invalid_grant: rapt_required"}')
+    assert dec is not None
+    assert dec.action == "halt"
+    assert dec.code == "auth_wall_failure_halt"
+
+
+
 
 
 

@@ -221,6 +221,9 @@ def run_tool_round(
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
+    _tg_round = getattr(agent, "_tool_guardrails", None)
+    if _tg_round is not None and callable(getattr(_tg_round, "finish_tool_round", None)):
+        _tg_round.finish_tool_round()
 
     if getattr(agent, "_incremental_persistence_failed", False):
         # Tool result could not be made canonical: never send the in-memory result to

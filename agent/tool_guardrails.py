@@ -57,7 +57,12 @@ PROGRESS_RESET_TOOL_NAMES = frozenset({
     "cronjob_manage", "todo", "todo_list", "memory", "skill_manage",
 })
 
-_BOOL_FIELDS = ("warnings_enabled", "hard_stop_enabled", "non_interactive_hard_stop_enabled")
+_BOOL_FIELDS = (
+    "warnings_enabled",
+    "hard_stop_enabled",
+    "non_interactive_hard_stop_enabled",
+    "selective_hard_stop_enabled",
+)
 # Threshold field -> (nested section, nested key). The flat legacy key is the field name itself.
 _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
     "exact_failure_warn_after": ("warn_after", "exact_failure"),
@@ -134,6 +139,7 @@ class ToolCallGuardrailConfig:
     warnings_enabled: bool = True
     hard_stop_enabled: bool = False
     non_interactive_hard_stop_enabled: bool = True
+    selective_hard_stop_enabled: bool = False
     exact_failure_warn_after: int = 2
     exact_failure_block_after: int = 5
     same_tool_failure_warn_after: int = 3
@@ -156,6 +162,13 @@ class ToolCallGuardrailConfig:
         flags = {name: _as_bool(data.get(name), getattr(d, name)) for name in _BOOL_FIELDS}
         if flags["non_interactive_hard_stop_enabled"] and _is_non_interactive_platform(platform):
             flags["hard_stop_enabled"] = True
+        elif (
+            flags["non_interactive_hard_stop_enabled"]
+            and isinstance(platform, str)
+            and platform.strip().lower() == "subagent"
+            and "selective_hard_stop_enabled" not in data
+        ):
+            flags["selective_hard_stop_enabled"] = True
 
         def threshold(name: str, section_name: str, key: str) -> int:
             section = data.get(section_name)
@@ -370,10 +383,46 @@ class ToolCallGuardrailController:
         self._auth_wall_failure_count = 0
         self._turn_productive_calls = 0
         self._consecutive_failure_count = 0
+        self._consecutive_failed_turns = 0
+        self._cross_turn_tool_failure_streaks: dict[str, int] = {}
+        self._round_tracking_active = False
+        self._round_had_calls = False
+        self._round_had_success = False
+        self._round_had_new_info_or_mutation = False
+        self._round_failed_tools: set[str] = set()
         self._cross_compaction_no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
         self._compaction_epoch = 0
         self._last_idempotent_repeat_count = 0
         self._awaiting_first_post_compaction_call = False
+
+    def finish_tool_round(self) -> None:
+        """Roll up per-round failure/progress state after all parallel tool calls in one assistant turn finish."""
+        if not getattr(self, "_round_had_calls", False):
+            return
+        self._round_tracking_active = True
+        if self._round_had_success:
+            self._consecutive_failed_turns = 0
+        else:
+            self._consecutive_failed_turns = getattr(self, "_consecutive_failed_turns", 0) + 1
+
+        streaks = getattr(self, "_cross_turn_tool_failure_streaks", None)
+        if not isinstance(streaks, dict):
+            streaks = {}
+            self._cross_turn_tool_failure_streaks = streaks
+        failed_tools = set(getattr(self, "_round_failed_tools", set()))
+        if getattr(self, "_round_had_new_info_or_mutation", False):
+            streaks.clear()
+        else:
+            for tool in list(streaks.keys()):
+                if tool not in failed_tools:
+                    streaks.pop(tool, None)
+            for tool in failed_tools:
+                streaks[tool] = streaks.get(tool, 0) + 1
+
+        self._round_had_calls = False
+        self._round_had_success = False
+        self._round_had_new_info_or_mutation = False
+        self._round_failed_tools = set()
 
     def reset_after_compaction(self) -> None:
         """Clear single-epoch no-progress, identical-streak, and cycle history across a compaction boundary,
@@ -425,12 +474,17 @@ class ToolCallGuardrailController:
 
         # Loop caps apply regardless of hard_stop_enabled (which only governs the detector).
         cap_block = self._check_loop_cap(tool_name, args, signature)
-        if cap_block is not None or not self.config.hard_stop_enabled:
-            return cap_block or allow
+        if cap_block is not None:
+            return cap_block
+        selective_hard_stop = bool(getattr(self.config, "selective_hard_stop_enabled", False))
+        if not (self.config.hard_stop_enabled or selective_hard_stop):
+            return allow
         # A mutation since this call last failed makes the retry a new experiment.
         exact_count = 0 if self._progress_since_failure.get(signature) else self._exact_failure_counts.get(signature, 0)
         if exact_count >= self.config.exact_failure_block_after:
             return self._decide("block", "repeated_exact_failure_block", tool_name, exact_count, signature)
+        if not self.config.hard_stop_enabled:
+            return allow
         record = self._no_progress.get(signature) if self._is_idempotent(tool_name) else None
         if record is not None and record[1] >= self.config.no_progress_block_after:
             return self._decide("block", "idempotent_no_progress_block", tool_name, record[1], signature)
@@ -454,12 +508,16 @@ class ToolCallGuardrailController:
         args = _coerce_args(args)
         signature = ToolCallSignature.from_call(tool_name, args)
         self._awaiting_first_post_compaction_call = False
+        self._round_had_calls = True
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
         warnings = self.config.warnings_enabled
+        selective_hard_stop = bool(getattr(self.config, "selective_hard_stop_enabled", False))
 
         if failed:
             self._consecutive_failure_count = getattr(self, "_consecutive_failure_count", 0) + 1
+            if isinstance(getattr(self, "_round_failed_tools", None), set):
+                self._round_failed_tools.add(tool_name)
             # An identical failing call is only a REPLAY if nothing landed in between;
             # a mutation since the last identical failure restarts the exact-args streak.
             if self._progress_since_failure.pop(signature, False):
@@ -478,7 +536,7 @@ class ToolCallGuardrailController:
                 self._auth_wall_failure_count = getattr(self, "_auth_wall_failure_count", 0) + 1
                 auth_wall_halt_after = getattr(self.config, "auth_wall_halt_after", 3)
                 auth_wall_warn_after = getattr(self.config, "auth_wall_warn_after", 2)
-                if self.config.hard_stop_enabled and self._auth_wall_failure_count >= auth_wall_halt_after:
+                if (self.config.hard_stop_enabled or selective_hard_stop) and self._auth_wall_failure_count >= auth_wall_halt_after:
                     return self._decide(
                         "halt", "auth_wall_failure_halt", tool_name, self._auth_wall_failure_count, signature
                     )
@@ -513,12 +571,14 @@ class ToolCallGuardrailController:
         self._same_tool_failure_counts.pop(tool_name, None)
         self._auth_wall_failure_count = 0
         self._consecutive_failure_count = 0
+        self._round_had_success = True
         # A successful mutation is progress for every failing signature still counted
         # this turn. Pure loops never mutate between attempts, so the replay detector keeps its teeth.
         mutation_landed = file_mutation_result_landed(tool_name, result)
         if tool_name in PROGRESS_RESET_TOOL_NAMES or mutation_landed:
             self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
             self._same_tool_failure_counts.clear()
+            self._round_had_new_info_or_mutation = True
         if mutation_landed:
             cross_map_mut = getattr(self, "_cross_compaction_no_progress", None)
             if isinstance(cross_map_mut, dict):
@@ -532,6 +592,7 @@ class ToolCallGuardrailController:
             if isinstance(cross_map_non_id, dict):
                 cross_map_non_id.pop(signature, None)
             self._last_idempotent_repeat_count = 0
+            self._round_had_new_info_or_mutation = True
             self._turn_productive_calls = getattr(self, '_turn_productive_calls', 0) + 1
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
@@ -551,6 +612,7 @@ class ToolCallGuardrailController:
             effective_repeat = max(repeat_count, cross_count)
         self._last_idempotent_repeat_count = effective_repeat
         if repeat_count == 1 and effective_repeat < 3:
+            self._round_had_new_info_or_mutation = True
             self._turn_productive_calls = getattr(self, '_turn_productive_calls', 0) + 1
         if warnings and effective_repeat >= self.config.no_progress_warn_after:
             return self._decide("warn", "idempotent_no_progress_warning", tool_name, effective_repeat, signature)
@@ -583,20 +645,14 @@ class ToolCallGuardrailController:
 
         Unlike ``is_making_productive_progress`` (which gates +1 IterationBudget extensions and
         requires the most recent tool call to have succeeded in the current compaction epoch),
-        spend-breaker progress remains True:
-        1. Immediately after mid-turn compaction (before the first post-compaction tool call runs)
-           when the turn was progressing prior to compaction.
-        2. After a single one-off non-auth-wall tool failure (``_consecutive_failure_count == 1``
-           such as ``diff -u`` exit 1, a failing test/gate check, or a first file probe) when no
-           halt/repeat-failure/no-progress streak is active, so the model gets one LLM call to
-           inspect the tool output instead of aborting with ``pending_tool_result``.
+        spend-breaker progress uses per-turn stall tracking (``_consecutive_failed_turns < 4``)
+        plus cross-turn per-tool failure streaks (closing mixed-batch bypasses) while keeping
+        auth-wall, exact-replay, idempotent no-progress, and identical-streak checks active.
         """
-        if self.is_making_productive_progress():
-            return True
         if self._halt_decision is not None:
             return False
-        if getattr(self, "_awaiting_first_post_compaction_call", False):
-            return True
+        if getattr(self, "_auth_wall_failure_count", 0) > 0:
+            return False
         exact_warn = getattr(self.config, "exact_failure_warn_after", 2)
         same_warn = getattr(self.config, "same_tool_failure_warn_after", 3)
         no_prog_warn = getattr(self.config, "no_progress_warn_after", 2)
@@ -606,12 +662,23 @@ class ToolCallGuardrailController:
             and not self._progress_since_failure.get(sig)
             for sig, count in self._exact_failure_counts.items()
         )
+        if (
+            getattr(self, "_last_idempotent_repeat_count", 0) >= no_prog_warn
+            or active_exact_streak
+            or self._identical_streak_count >= STALL_GUARD_IDENTICAL_CALL_THRESHOLD
+        ):
+            return False
+        if getattr(self, "_awaiting_first_post_compaction_call", False):
+            return True
+        if getattr(self, "_round_tracking_active", False):
+            failed_turns = int(getattr(self, "_consecutive_failed_turns", 0) or 0)
+            streaks = getattr(self, "_cross_turn_tool_failure_streaks", None) or {}
+            max_cross_turn_streak = max(streaks.values(), default=0)
+            return failed_turns < 4 and max_cross_turn_streak < 4
+        if self.is_making_productive_progress():
+            return True
         return (
             getattr(self, "_consecutive_failure_count", 0) == 1
-            and getattr(self, "_last_idempotent_repeat_count", 0) < no_prog_warn
-            and not active_exact_streak
-            and getattr(self, "_auth_wall_failure_count", 0) == 0
-            and self._identical_streak_count < STALL_GUARD_IDENTICAL_CALL_THRESHOLD
             and max(self._same_tool_failure_counts.values(), default=0) < same_warn
         )
 
@@ -643,13 +710,14 @@ class ToolCallGuardrailController:
             self._identical_streak_first_call_id = tool_call_id or ""
         count = self._identical_streak_count
 
+        selective_hard_stop = bool(getattr(self.config, "selective_hard_stop_enabled", False))
         notice = kind = None
         if not is_stall_guard_repeatable(tool_name) and count >= STALL_GUARD_IDENTICAL_CALL_THRESHOLD:
             notice, kind = _IDENTICAL_CALL_NOTICE.format(ordinal=_ordinal(count), tool_name=tool_name), "identical_call_streak"
             # The no-progress BLOCK in before_call only covers idempotent_tools; this streak
             # is tool-agnostic, so with hard stops on, halt at the same threshold (a model
             # replaying a successful `terminal` call otherwise runs to the budget).
-            if self.config.hard_stop_enabled and count >= self.config.no_progress_block_after and self._halt_decision is None:
+            if (self.config.hard_stop_enabled or selective_hard_stop) and count >= self.config.no_progress_block_after and self._halt_decision is None:
                 self._decide("halt", "identical_call_streak_halt", tool_name, count, signature)
 
         # Batch-cycle detection (oh-my-pi#10521): a repeating multi-call cycle resets the
@@ -663,7 +731,7 @@ class ToolCallGuardrailController:
             if cycle is not None:
                 period, laps = cycle
                 notice, kind = _IDENTICAL_CYCLE_NOTICE.format(count=laps, period=period, tool_name=tool_name), "identical_cycle"
-                if self.config.hard_stop_enabled and laps >= self.config.no_progress_block_after and self._halt_decision is None:
+                if (self.config.hard_stop_enabled or selective_hard_stop) and laps >= self.config.no_progress_block_after and self._halt_decision is None:
                     self._decide("halt", "identical_cycle_halt", tool_name, laps, signature, period=period)
 
         stub = None

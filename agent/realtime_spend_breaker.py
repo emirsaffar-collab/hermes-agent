@@ -184,6 +184,7 @@ TIER1_INTERACTIVE_SUBAGENT_FAMILY_1H_BASE_EUR = 6.00
 TIER1_INTERACTIVE_SUBAGENT_FAMILY_1H_PER_CHILD_EUR = 3.00
 TIER1_INTERACTIVE_SUBAGENT_FAMILY_1H_MAX_EUR = 20.00
 TIER1_INTERACTIVE_SUBAGENT_ACTIVE_CHILD_MIN_EUR = 0.05
+TIER1_INTERACTIVE_SUBAGENT_FAMILY_MAX_STALLED_CHILDREN = 3
 TIER1_NON_INTERACTIVE_CACHE_RESET_COUNT = 4
 TIER1_NON_INTERACTIVE_CACHE_RESET_MIN_EUR = 0.60
 TIER0_CRITICAL_CACHE_RESET_COUNT = 8
@@ -1776,19 +1777,59 @@ def evaluate_realtime_spend_breaker(
         }
 
     # Bounded subagents spawned by an active interactive Desktop/Mobile/TUI parent
-    # (already vetted by Tier 1A per-session and family €4/15m & €10/1h caps above)
-    # are allowed so the 190k-token parent does not have to run child work inline.
-    # Note: on iteration 0 (before the first LLM/tool round), ToolGuardrailController
-    # has _turn_productive_calls == 0 so making_productive_progress is False; allow
-    # initial turn entry (consecutive_calls_since_user <= 1) while blocking stalled loops.
-    if is_interactive_subagent and (
-        making_productive_progress
-        or int(consecutive_calls_since_user or 0) <= 1
-    ):
+    # (already vetted by Section 0A/0B and Tier 1A per-child €3/15m & dynamic family caps above)
+    # are permanently decoupled from estate-wide Tier 3 daily hard caps so normal Desktop traffic
+    # crossing €195/day never kills productive interactive delegation.
+    # Stalled interactive subagents (making_productive_progress=False after iteration 1) trip the
+    # dedicated Tier 1 stall cap regardless of estate_today, quarantine the stalled child (1800s),
+    # and quarantine the parent subagent family after >= 3 stalled children within 1800s.
+    if is_interactive_subagent:
+        if making_productive_progress or int(consecutive_calls_since_user or 0) <= 1:
+            return {
+                "allowed": True,
+                "reason": "interactive_subagent_allowed",
+                "session_net_eur_15m": s_eur_15m,
+                "estate_net_eur_today": estate_today,
+            }
+        reason = (
+            f"tier1_interactive_subagent_stall_cap (parent={canonical_parent_root}, "
+            f"calls={int(consecutive_calls_since_user or 0)}, €{own_eur_15m:.2f} in 15m)"
+        )
+        for l_sid in own_subagent_sids:
+            quarantine_session(l_sid, reason, own_eur_15m, ttl_s=1800.0, now=ts_now)
+        if family_quarantine_key and canonical_parent_root:
+            try:
+                con_stall = _connect()
+                try:
+                    stalled_count = int(
+                        (
+                            con_stall.execute(
+                                """
+                                SELECT COUNT(DISTINCT session_id)
+                                FROM quarantined_sessions
+                                WHERE expires_at > ?
+                                  AND reason LIKE ?
+                                """,
+                                (ts_now, f"tier1_interactive_subagent_stall_cap (parent={canonical_parent_root},%"),
+                            ).fetchone()
+                            or (0,)
+                        )[0]
+                        or 0
+                    )
+                finally:
+                    con_stall.close()
+                if stalled_count >= TIER1_INTERACTIVE_SUBAGENT_FAMILY_MAX_STALLED_CHILDREN:
+                    fam_reason = (
+                        f"tier1_interactive_subagent_family_stall_cap "
+                        f"(parent={canonical_parent_root}, stalled_children={stalled_count})"
+                    )
+                    quarantine_session(family_quarantine_key, fam_reason, s_eur_15m, ttl_s=1800.0, now=ts_now)
+            except Exception as exc:
+                logger.debug("interactive subagent family stall count check failed: %s", exc)
         return {
-            "allowed": True,
-            "reason": "interactive_subagent_allowed",
-            "session_net_eur_15m": s_eur_15m,
+            "allowed": False,
+            "reason": reason,
+            "session_net_eur_15m": own_eur_15m,
             "estate_net_eur_today": estate_today,
         }
 

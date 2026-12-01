@@ -265,7 +265,7 @@ def test_interactive_desktop_subagent_allowed_under_tier3_but_capped_by_tier1_fa
         consecutive_calls_since_user=12,
     )
     assert v_desk_sub_stalled["allowed"] is False
-    assert "tier3_daily_hard_cap" in v_desk_sub_stalled["reason"]
+    assert v_desk_sub_stalled["reason"].startswith("tier1_interactive_subagent_stall_cap")
 
     # 3) 3 healthy parallel interactive siblings (~€1.61 each = €4.85 < N=3 dynamic cap €6.50)
     #    MUST remain allowed even while estate_today >= €195 (normal Desktop daily spend).
