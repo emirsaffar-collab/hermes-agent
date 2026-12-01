@@ -1447,15 +1447,57 @@ _ANCHOR_NOISE = frozenset({
     "@teknium", "@teknium1",  # session owner, in every transcript
 })
 
+# RCA 2026-12-01 (Bolagsverket /foretagsform/AB 404): WAF/CAPTCHA interstitials
+# and 404/error fetch outputs echo the probed URL without proving it exists.
+# Never promote URLs from blocked/failed fetches into Anchor Index ("exact").
+_UNVERIFIED_FETCH_TOOLS = frozenset({
+    "web_extract", "browser_exec", "browser_navigate", "browser_snapshot",
+})
+_UNVERIFIED_FETCH_CONTENT_RE = re.compile(
+    r"this question is for testing whether you are a human visitor"
+    r"|what code is in the image\?"
+    r"|\byour support id is\s*:\s*\d+"
+    r"|\bcf-challenge\b"
+    r"|cdn-cgi/challenge-platform"
+    r"|attention required!\s*\|\s*cloudflare"
+    r"|\b(?:verify you are human|checking your browser before accessing)\b"
+    r"|\bsidan kan inte hittas\b"
+    r"|\bsidan du söker efter finns inte\b"
+    r"|<title[^>]*>[^<]*(?:page not found|404\s*[-–—:|]?\s*(?:not found|error)|just a moment\.\.\.)[^<]*</title>"
+    r'|\"error\"\s*:\s*\"[^\"]*(?:404|403|timeout|timed out|failed|blocked|captcha)[^\"]*\"',
+    re.I | re.S,
+)
+_SCRUB_URL_RE = re.compile(r"https?://[^\s)\"'\\]{10,110}")
+
+
+def _is_unverified_fetch_content(content: str) -> bool:
+    if not isinstance(content, str) or not content:
+        return False
+    return bool(_UNVERIFIED_FETCH_CONTENT_RE.search(content[:16384]))
+
 
 def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
     """Regex-harvest exact identifiers from the compacted region (LLM-free); per-category caps, most-frequent first."""
-    contents = (
-        (_typed_user_text(m["content"]) if m.get("role") == "user" and isinstance(m.get("content"), str) else (m.get("content") if isinstance(m.get("content"), str) else ""))
-        + ("\n" + "\n".join(m["_anchor_urls"]) if m.get("_anchor_urls") else "")
-        + ("\n" + "\n".join(m["_anchor_tokens"]) if m.get("_anchor_tokens") else "")
-        for m in turns
-    )
+    def _msg_anchor_text(m: dict[str, Any]) -> str:
+        raw = m.get("content")
+        if m.get("role") == "user" and isinstance(raw, str):
+            base = _typed_user_text(raw)
+        elif isinstance(raw, str):
+            if m.get("_suppress_anchor_urls") or (
+                m.get("role") in ("tool", "function") and _is_unverified_fetch_content(raw)
+            ):
+                base = _SCRUB_URL_RE.sub("", raw)
+            else:
+                base = raw
+        else:
+            base = ""
+        if m.get("_anchor_urls"):
+            base += "\n" + "\n".join(m["_anchor_urls"])
+        if m.get("_anchor_tokens"):
+            base += "\n" + "\n".join(m["_anchor_tokens"])
+        return base
+
+    contents = (_msg_anchor_text(m) for m in turns)
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
     if not text:
         return ""
@@ -3753,12 +3795,16 @@ class ContextCompressor(
             _web = (_pl.get("data") or {}).get("web") if isinstance(_pl, dict) else None
             if isinstance(_web, list):
                 payload_urls = [r["url"] for r in _web if isinstance(r, dict) and isinstance(r.get("url"), str)]
-        raw_urls = list(dict.fromkeys(
-            payload_urls + [
-                m.group(0).strip().rstrip(".,;:")
-                for m in re.finditer(r"https?://[^\s)\"'\\]{10,110}", content[:65536])
-            ]
-        ))[:10]
+        unverified_fetch = tool_name in _UNVERIFIED_FETCH_TOOLS and _is_unverified_fetch_content(content)
+        if unverified_fetch:
+            raw_urls: list[str] = []
+        else:
+            raw_urls = list(dict.fromkeys(
+                payload_urls + [
+                    m.group(0).strip().rstrip(".,;:")
+                    for m in re.finditer(r"https?://[^\s)\"'\\]{10,110}", content[:65536])
+                ]
+            ))[:10]
         raw_tokens: list[str] = []
         if tool_name != "skill_view":
             _slice = content[:65536]
@@ -3787,6 +3833,8 @@ class ContextCompressor(
                     )[:_cap]
                 )
         updated = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content)}
+        if unverified_fetch:
+            updated["_suppress_anchor_urls"] = True
         if raw_urls:
             updated["_anchor_urls"] = raw_urls
         if raw_tokens:

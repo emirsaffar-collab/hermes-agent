@@ -238,3 +238,90 @@ def test_demote_tool_result_preserves_identity_anchors_in_serialized_records():
     assert "users/109947836594006947151" in serialized_tool
 
 
+def test_demote_and_anchor_index_suppress_captcha_and_404_fetch_urls():
+    """RCA 2026-12-01: CAPTCHA-blocked or soft-404 web_extract/browser_exec
+    outputs must NOT launder unverified probe URLs into Anchor Index."""
+    bad_url = "https://foretagsinfo.bolagsverket.se/sok-foretagsinformation-web/foretag/5564386950/foretagsform/AB"
+    captcha_wrapped = _wrap_untrusted(
+        {
+            "results": [
+                {
+                    "url": bad_url,
+                    "title": "Sok Foretagsinformation Web",
+                    "content": (
+                        "This question is for testing whether you are a human visitor and to "
+                        "prevent automated spam submission.\nWhat code is in the image?\n"
+                        "Your support ID is: 6208046055803453876 ."
+                    ),
+                    "error": None,
+                }
+            ]
+        },
+        source="web_extract",
+    )
+    # 1. Undemoted tool message in compacted turns -> _build_anchor_index scrubs URL
+    undemoted = [{"role": "tool", "tool_call_id": "call_we_1", "content": captcha_wrapped}]
+    assert bad_url not in _build_anchor_index(undemoted)
+
+    # 2. Demoted web_extract tool message -> _anchor_urls is NOT populated
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_we_1",
+                    "function": {"name": "web_extract", "arguments": json.dumps({"urls": [bad_url]})},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_we_1", "content": captcha_wrapped + (" " * 200)},
+    ]
+    ContextCompressor._demote_tool_result_at(
+        messages,
+        1,
+        {"call_we_1": ("web_extract", json.dumps({"urls": [bad_url]}))},
+        200,
+    )
+    assert not messages[1].get("_anchor_urls")
+    assert bad_url not in _build_anchor_index(messages)
+
+    # 3. Positive control: normal live web_extract output STILL retains its URL
+    good_url = "https://bolagsverket.se/sokforetagsinformation/registreringsbevispasvenskaochengelska.5660.html"
+    good_wrapped = _wrap_untrusted(
+        {
+            "results": [
+                {
+                    "url": good_url,
+                    "title": "Registreringsbevis på svenska och engelska",
+                    "content": "Beställ ett registreringsbevis på engelska för 250 kr." + (" " * 220),
+                    "error": None,
+                }
+            ]
+        },
+        source="web_extract",
+    )
+    good_messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_we_2",
+                    "function": {"name": "web_extract", "arguments": json.dumps({"urls": [good_url]})},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_we_2", "content": good_wrapped},
+    ]
+    ContextCompressor._demote_tool_result_at(
+        good_messages,
+        1,
+        {"call_we_2": ("web_extract", json.dumps({"urls": [good_url]}))},
+        200,
+    )
+    assert good_url in good_messages[1].get("_anchor_urls", [])
+    assert good_url in _build_anchor_index(good_messages)
+
+
+
