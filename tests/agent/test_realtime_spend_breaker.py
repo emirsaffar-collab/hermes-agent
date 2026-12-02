@@ -740,6 +740,10 @@ def test_spend_breaker_progress_survives_compaction_and_single_diagnostic_exit(t
     # 3) Parallel interactive subagents: 2 cluster-hop resets in child_a + 2 in child_b do NOT
     #    falsely trip tier1_cache_reset_storm (4 resets) on the parent Desktop session, whereas
     #    4 resets inside a single subagent still trips tier1_cache_reset_storm.
+    #    Pin pre-Dec-1 Argon promo timestamp so token counts match the original €1.40/€2.65 fixtures.
+    import datetime as _dt
+    _pre_cliff = _dt.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
+    monkeypatch.setattr(rsb.time, "time", lambda: _pre_cliff)
     rids = (
         "K3P8aqzEB_Cxg7QP5O6x-AI",
         "CN_3atLcDrqFg7QPgvDv8QM",
@@ -868,6 +872,10 @@ def test_background_review_and_subagent_never_quarantine_desktop_parent_and_upda
     status_file = tmp_path / "ai-cost-realtime-status.json"
     monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
     monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+    # Pin pre-Dec-1 Argon promo timestamp so fixture token counts match documented €2.25/€0.28/€2.65 totals.
+    import datetime as _dt
+    _pre_cliff = _dt.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
+    monkeypatch.setattr(rsb.time, "time", lambda: _pre_cliff)
 
     # 1) update-autorescue and checkpoints-prune are Tier-0 critical crons (exempt from tier1_cache_reset_storm)
     assert rsb.is_tier0_critical_cron("update-autorescue", "local-635eaaf0") is True
@@ -1278,6 +1286,7 @@ def test_tier0_critical_cache_reset_ceiling_and_flash_keepalive_pool_rotation(tm
 
 
 def test_budget_cap_daily_tier2_tier3_override_lifts_builder_owner_crons(tmp_path, monkeypatch):
+    import datetime
     import json
     import time
 
@@ -1288,7 +1297,7 @@ def test_budget_cap_daily_tier2_tier3_override_lifts_builder_owner_crons(tmp_pat
     monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
     monkeypatch.setenv("HERMES_AI_BUDGET_CAP_PATH", str(cap_file))
 
-    now = time.time()
+    now = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
     # Record €205 of cron spend earlier today, then evaluate 2 hours later so 15m/1h session window is 0
     rsb.record_realtime_llm_call(
         session_id="cron_earlier_today",
@@ -1301,6 +1310,7 @@ def test_budget_cap_daily_tier2_tier3_override_lifts_builder_owner_crons(tmp_pat
         cache_read_tokens=0,
         output_tokens=15_000_000,
         request_id="rid_day_205",
+        ts=now,
     )
     eval_now = now + 7200.0
     summary_blocked = rsb.get_realtime_spend_summary(now=eval_now)
@@ -1446,6 +1456,7 @@ def test_desktop_turn_usage_records_ledger_and_non_tier0_0cache_breaker_at_060_e
 
 
 def test_cron_job_name_aggregates_across_fresh_local_session_ids_and_caps_budget_override_ttl(tmp_path, monkeypatch):
+    import datetime
     import json
     import time
     from types import SimpleNamespace
@@ -1458,7 +1469,8 @@ def test_cron_job_name_aggregates_across_fresh_local_session_ids_and_caps_budget
     monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
     monkeypatch.setenv("HERMES_AI_BUDGET_CAP_PATH", str(cap_file))
 
-    now = time.time()
+    now = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
+    monkeypatch.setattr(rsb.time, "time", lambda: now)
 
     # 1) Multi-day budget cap override (>24h from ts) is bounded to 24h max TTL
     cap_file.write_text(
@@ -1572,6 +1584,7 @@ def test_cron_job_name_aggregates_across_fresh_local_session_ids_and_caps_budget
 
 
 def test_desktop_background_review_does_not_starve_cron_tier2_daily_soft_cap(tmp_path, monkeypatch):
+    import datetime
     import time
 
     db_file = tmp_path / "ai-spend-realtime.db"
@@ -1581,7 +1594,8 @@ def test_desktop_background_review_does_not_starve_cron_tier2_daily_soft_cap(tmp
     monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
     monkeypatch.setenv("HERMES_AI_BUDGET_CAP_PATH", str(cap_file))
 
-    now = time.time()
+    # Pin pre-Dec-1 midday CET so Argon promo fixtures match documented €105/€50 and now + 7200s stays on same CET day
+    now = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
     # 1) Cron spend earlier today is ~€105 (< €150 TIER2_DAILY_SOFT_CAP_EUR)
     rsb.record_realtime_llm_call(
         session_id="local-87eb84d3cd09784835b92c88a9eb541fc13ce6fed0016072046e4fe4c4058b0e",
@@ -1594,6 +1608,7 @@ def test_desktop_background_review_does_not_starve_cron_tier2_daily_soft_cap(tmp
         cache_read_tokens=0,
         output_tokens=8_000_000,
         request_id="rid_cron_105",
+        ts=now,
     )
     # 2) Interactive Desktop background_review spend today is ~€50 (making cron + desktop bg_review > €150)
     rsb.record_realtime_llm_call(
@@ -1607,6 +1622,7 @@ def test_desktop_background_review_does_not_starve_cron_tier2_daily_soft_cap(tmp
         cache_read_tokens=0,
         output_tokens=4_000_000,
         request_id="rid_desk_bg_50",
+        ts=now,
     )
     eval_now = now + 7200.0
     summary = rsb.get_realtime_spend_summary(now=eval_now)
@@ -1640,6 +1656,7 @@ def test_tier0_critical_cron_spend_does_not_starve_tier2_builder_owner_crons(tmp
     keeps Tier-2 non-Tier-0 pool at €75 (< €150 soft cap) and total non-interactive at €160
     (< €195 Tier-3 hard cap), so newintra-builder-owner is allowed; once non-Tier-0 cron
     spend reaches >= €150, tier2_daily_soft_cap trips."""
+    import datetime
     import time
 
     db_file = tmp_path / "ai-spend-realtime.db"
@@ -1649,7 +1666,7 @@ def test_tier0_critical_cron_spend_does_not_starve_tier2_builder_owner_crons(tmp
     monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
     monkeypatch.setenv("HERMES_AI_BUDGET_CAP_PATH", str(cap_file))
 
-    now = time.time()
+    now = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
     # Record ~€32.33 on Tier-0 critical cron chat247-owner
     rsb.record_realtime_llm_call(
         session_id="local-tier0-chat247",
@@ -1662,6 +1679,7 @@ def test_tier0_critical_cron_spend_does_not_starve_tier2_builder_owner_crons(tmp
         cache_read_tokens=0,
         output_tokens=2_000_000,
         request_id="rid_tier0_32",
+        ts=now,
     )
     # Record ~€134.72 on non-Tier-0 newintra-builder-owner (total non-interactive ~€167.05: >= €150 soft cap, < €195 hard cap)
     rsb.record_realtime_llm_call(
@@ -1675,6 +1693,7 @@ def test_tier0_critical_cron_spend_does_not_starve_tier2_builder_owner_crons(tmp
         cache_read_tokens=0,
         output_tokens=8_000_000,
         request_id="rid_tier2_135",
+        ts=now,
     )
     eval_now = now + 3700.0
     summary = rsb.get_realtime_spend_summary(now=eval_now)
@@ -1705,6 +1724,7 @@ def test_tier0_critical_cron_spend_does_not_starve_tier2_builder_owner_crons(tmp
         cache_read_tokens=0,
         output_tokens=1_000_000,
         request_id="rid_tier2_19_more",
+        ts=now,
     )
     summary_tripped = rsb.get_realtime_spend_summary(now=eval_now)
     assert summary_tripped["breaker_state"] == "TIER2_DAILY_SOFT_CAP"
