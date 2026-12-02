@@ -316,3 +316,38 @@ def test_live_hooks_hermes_suites_agree_with_fast_accept(
         f"Guard block test cases wrongly fast-accepted (guard skipped) — totals={totals}:\n"
         + "\n".join(failures)
     )
+
+
+def test_payload_fields_emits_parent_session_id_without_altering_session_id():
+    from agent.shell_hooks import _payload_fields
+
+    sub = _payload_fields(
+        {
+            "tool_name": "terminal",
+            "args": {"command": "echo hi"},
+            "session_id": "child-sess-1",
+            "parent_session_id": "parent-sess-9",
+        }
+    )
+    assert sub["session_id"] == "child-sess-1"
+    assert sub["parent_session_id"] == "parent-sess-9"
+
+    top = _payload_fields(
+        {
+            "tool_name": "terminal",
+            "args": {"command": "echo hi"},
+            "session_id": "solo-sess-1",
+        }
+    )
+    assert top["session_id"] == "solo-sess-1"
+    assert top["parent_session_id"] == ""
+
+    fallback = _payload_fields(
+        {
+            "tool_name": "terminal",
+            "args": {"command": "echo hi"},
+            "parent_session_id": "parent-only-7",
+        }
+    )
+    assert fallback["session_id"] == "parent-only-7"
+    assert fallback["parent_session_id"] == "parent-only-7"
