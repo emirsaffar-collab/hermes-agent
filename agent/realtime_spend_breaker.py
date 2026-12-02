@@ -196,6 +196,14 @@ TIER1_RUNAWAY_DESKTOP_TURN_MAX_CALLS = 90
 TIER1_RUNAWAY_DESKTOP_15M_CAP_EUR = 10.00
 TIER1_RUNAWAY_DESKTOP_1H_CAP_EUR = 20.00
 
+# C9: Paired desktop daily metering (warn at 80%, ask Emir at 100%) + decoupled verify/deploy pool.
+DESKTOP_DAILY_BUDGET_EUR = 200.0
+DESKTOP_DAILY_WARN_RATIO = 0.80
+_DESKTOP_BUDGET_SOURCES: tuple[str, ...] = ("desktop", "desktop_ui", "webui", "tui", "cli")
+_DECOUPLED_NON_INTERACTIVE_SOURCES: frozenset[str] = frozenset(
+    {"cron", "background_review", "oneshot", "verify", "deploy", "google_chat", "webhook", "api"}
+)
+
 _SESSION_PARENT_MAP: dict[str, str] = {}
 _SESSION_PARENT_EDGE_KIND: dict[str, str] = {}
 
@@ -546,6 +554,13 @@ def get_active_budget_cap(now: float | None = None) -> dict[str, Any] | None:
             or data.get("non_interactive_15m_burst_eur")
             or TIER2_ESTATE_15M_BURST_EUR
         )
+        desktop_budget_eur = float(
+            data.get("desktop_daily_budget_eur")
+            or os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_EUR")
+            or DESKTOP_DAILY_BUDGET_EUR
+        )
+        desktop_override_day = str(data.get("desktop_budget_override_day_cet") or "").strip()
+        desktop_override_until = float(data.get("desktop_budget_override_until") or 0.0)
         return {
             "has_hourly_cap": has_hourly_cap,
             "cap_usd_hr": cap_usd_hr,
@@ -554,6 +569,9 @@ def get_active_budget_cap(now: float | None = None) -> dict[str, Any] | None:
             "tier2_daily_soft_cap_eur": tier2_soft_eur,
             "tier3_daily_hard_cap_eur": tier3_hard_eur,
             "tier2_estate_15m_burst_eur": tier2_burst_15m_eur,
+            "desktop_daily_budget_eur": desktop_budget_eur,
+            "desktop_budget_override_day_cet": desktop_override_day,
+            "desktop_budget_override_until": desktop_override_until,
             "expires_at": exp,
             "operator": str(data.get("operator") or "ui"),
         }
@@ -1533,6 +1551,12 @@ def evaluate_realtime_spend_breaker(
                 (day_cet,),
             )
             non_interactive_today = float(cur.fetchone()[0] or 0.0)
+            _desk_ph = ",".join("?" for _ in _DESKTOP_BUDGET_SOURCES)
+            cur.execute(
+                f"SELECT COALESCE(SUM(net_eur), 0.0) FROM llm_call_ledger WHERE day_cet = ? AND source IN ({_desk_ph})",
+                (day_cet, *_DESKTOP_BUDGET_SOURCES),
+            )
+            desktop_today = float(cur.fetchone()[0] or 0.0)
             tier2_non_tier0_today, tier2_non_tier0_15m = _sum_tier2_non_tier0_spend(cur, day_cet, ts_now - 900.0)
         finally:
             con.close()
@@ -1576,15 +1600,21 @@ def evaluate_realtime_spend_breaker(
         cap_15m_eur = float(active_cap["cap_eur_15m"])
         cap_usd_hr = float(active_cap["cap_usd_hr"])
         if not is_interactive:
-            if estate_15m >= cap_15m_eur:
+            _cap_15m_pool = (
+                non_interactive_15m
+                if src in ("oneshot", "verify", "deploy", "google_chat", "webhook", "api")
+                else estate_15m
+            )
+            if _cap_15m_pool >= cap_15m_eur:
                 return {
                     "allowed": False,
                     "reason": (
-                        f"manual_budget_cap_15m (estate €{estate_15m:.2f} >= €{cap_15m_eur:.2f} "
+                        f"manual_budget_cap_15m (pool €{_cap_15m_pool:.2f} >= €{cap_15m_eur:.2f} "
                         f"under ${cap_usd_hr:.0f}/h UI cap)"
                     ),
                     "session_net_eur_15m": s_eur_15m,
                     "estate_net_eur_15m": estate_15m,
+                    "non_interactive_net_eur_15m": non_interactive_15m,
                 }
         elif (
             int(consecutive_calls_since_user or 0) >= 6
@@ -1751,10 +1781,66 @@ def evaluate_realtime_spend_breaker(
             for l_sid in all_lineage_sids:
                 quarantine_session(l_sid, reason, s_eur_1h, ttl_s=900.0, now=ts_now)
             return {"allowed": False, "reason": reason, "session_net_eur_15m": s_eur_15m, "session_net_eur_1h": s_eur_1h}
-        # Interactive Desktop sessions with productive progress are NEVER blocked by Tier 2 or Tier 3
+        # C9: Paired desktop daily budget metering (warn at 80%, ask Emir at 100%).
+        # Default €200/day net (overridable via ai-budget-cap.json desktop_daily_budget_eur or
+        # HERMES_DESKTOP_DAILY_BUDGET_EUR). Emir confirms continuing via desktop_budget_override_day_cet
+        # or desktop_budget_override_until in ai-budget-cap.json (or HERMES_DESKTOP_BUDGET_OVERRIDE_DAY).
+        _env_desk_budget = os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_EUR", "").strip()
+        desktop_budget_eur = (
+            float(active_cap.get("desktop_daily_budget_eur") or DESKTOP_DAILY_BUDGET_EUR)
+            if active_cap is not None
+            else (float(_env_desk_budget) if _env_desk_budget else DESKTOP_DAILY_BUDGET_EUR)
+        )
+        desktop_override_active = bool(
+            os.environ.get("HERMES_DESKTOP_BUDGET_OVERRIDE_DAY", "").strip() == day_cet
+            or (
+                active_cap is not None
+                and (
+                    str(active_cap.get("desktop_budget_override_day_cet") or "").strip() == day_cet
+                    or float(active_cap.get("desktop_budget_override_until") or 0.0) > ts_now
+                )
+            )
+        )
+        if desktop_budget_eur > 0 and not desktop_override_active:
+            pct_used = (desktop_today / desktop_budget_eur) * 100.0
+            if desktop_today >= desktop_budget_eur:
+                reason = (
+                    f"desktop_daily_budget_100_ask_emir (desktop today €{desktop_today:.2f} >= "
+                    f"€{desktop_budget_eur:.2f} [{pct_used:.0f}%]; ask Emir to confirm continuing "
+                    f"or set desktop_budget_override_day_cet='{day_cet}' in ai-budget-cap.json)"
+                )
+                return {
+                    "allowed": False,
+                    "reason": reason,
+                    "requires_emir_approval": True,
+                    "desktop_budget_status": "blocked_100",
+                    "desktop_net_eur_today": desktop_today,
+                    "desktop_daily_budget_eur": desktop_budget_eur,
+                    "session_net_eur_15m": s_eur_15m,
+                    "estate_net_eur_today": estate_today,
+                }
+            if desktop_today >= desktop_budget_eur * DESKTOP_DAILY_WARN_RATIO:
+                warn_msg = (
+                    f"⚠️ Desktop AI spend today €{desktop_today:.2f} / €{desktop_budget_eur:.2f} "
+                    f"({pct_used:.0f}% of daily desktop budget — will pause & ask Emir at 100%)"
+                )
+                return {
+                    "allowed": True,
+                    "reason": "interactive_allowed_warn_80",
+                    "desktop_budget_status": "warn_80",
+                    "desktop_budget_warning": warn_msg,
+                    "desktop_net_eur_today": desktop_today,
+                    "desktop_daily_budget_eur": desktop_budget_eur,
+                    "session_net_eur_15m": s_eur_15m,
+                    "estate_net_eur_today": estate_today,
+                }
+        # Interactive Desktop sessions below daily budget (or with Emir's same-day override) are allowed
         return {
             "allowed": True,
-            "reason": "interactive_allowed",
+            "reason": "interactive_allowed_override" if desktop_override_active else "interactive_allowed",
+            "desktop_budget_status": "override_approved" if desktop_override_active else "ok",
+            "desktop_net_eur_today": desktop_today,
+            "desktop_daily_budget_eur": desktop_budget_eur,
             "session_net_eur_15m": s_eur_15m,
             "estate_net_eur_today": estate_today,
         }
@@ -1854,7 +1940,7 @@ def evaluate_realtime_spend_breaker(
     )
     tier3_pool_today = (
         non_interactive_today
-        if src in ("cron", "background_review")
+        if src in _DECOUPLED_NON_INTERACTIVE_SOURCES
         else max(non_interactive_today, estate_today)
     )
     if tier3_pool_today >= eff_tier3_hard_eur:

@@ -611,10 +611,47 @@ def _bootout_drain_and_rebootstrap(domain, plist_path, label, old_pid, budget: f
         domain, plist_path, label, deadline=time.monotonic() + budget)
 
 
+def _installed_plist_pins_active_release(plist_path: Path | None = None, hermes_home: Path | None = None) -> bool:
+    """True when ``plist_path`` pins an immutable ``<hermes_home>/releases/<40-hex>`` tree AND
+    this CLI runs from outside ``<hermes_home>/releases/`` (i.e. the workspace checkout).
+
+    Prevents ``hermes gateway restart|start|install`` invoked from the workspace CLI from silently
+    reverting a Boundary-1 release cutover back to ``~/.hermes/hermes-agent``.
+    Escape hatch: ``HERMES_ALLOW_WORKSPACE_REVERT=1``.
+    """
+    import re as _re
+    if os.environ.get("HERMES_ALLOW_WORKSPACE_REVERT") == "1":
+        return False
+    p = plist_path if plist_path is not None else _gw().get_launchd_plist_path()
+    home = hermes_home if hermes_home is not None else _gw().get_hermes_home()
+    if not p.exists():
+        return False
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    releases_root = str((home / "releases").resolve())
+    pat = _re.compile(_re.escape(releases_root) + r"/[0-9a-f]{40}/\.hermes/bin/hermes\b")
+    if not pat.search(text):
+        return False
+    try:
+        my_root = os.path.realpath(str(_gw().PROJECT_ROOT))
+    except Exception:
+        return True  # fail-closed: unknown root must never clobber a release-pinned plist
+    return not (my_root == releases_root or my_root.startswith(releases_root + os.sep))
+
+
 def _rewrite_stale_launchd_plist() -> bool:
     """Write the generated plist over a stale installed one this home owns; True when written."""
     plist_path = _gw().get_launchd_plist_path()
     if not plist_path.exists() or _gw().launchd_plist_is_current():
+        return False
+    # Boundary 1: never let a workspace CLI revert a release-pinned launchd plist.
+    if _installed_plist_pins_active_release(plist_path, _gw().get_hermes_home()):
+        print(
+            "  ℹ Launchd plist pins an immutable release under ~/.hermes/releases/; "
+            "skipping workspace rewrite (use ~/.hermes/releases/current/.hermes/bin/hermes)."
+        )
         return False
     # Runs on every gateway start/restart: a plist pinning another home is another install's gateway.
     from hermes_cli.gateway_service_owner import definition_belongs_to_home
@@ -697,6 +734,12 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     # A plist pinning another home is another install's gateway, --force included; --force-unit-path repoints.
     from hermes_cli.gateway_service_owner import definition_belongs_to_home
     if not force_unit_path and not definition_belongs_to_home(plist_path, _gw().get_hermes_home(), "overwrite"):
+        sys.exit(1)
+    if not force_unit_path and _installed_plist_pins_active_release(plist_path, _gw().get_hermes_home()):
+        _gw().print_error(
+            "Refusing to overwrite release-pinned launchd plist from workspace checkout. "
+            "Run ~/.hermes/releases/current/.hermes/bin/hermes gateway install, or pass --force-unit-path / HERMES_ALLOW_WORKSPACE_REVERT=1."
+        )
         sys.exit(1)
     # Loading the plist starts the gateway (RunAtLoad), so a no-start install writes it without
     # loading it. A gateway that launchd already runs is still reloaded; this install did not start it.
@@ -933,7 +976,12 @@ def launchd_restart() -> int | None:
                 if leave_restart_pending(pid, f"Gateway PID {pid}", start_time=born):
                     return pid  # the budget bounds the wait, never the work: KeepAlive relaunches it once idle
                 print(f"⚠ Gateway drain timed out after {wait_budget:.0f}s — forcing launchd restart")
-        if not refresh_ok and _gw().get_launchd_plist_path().exists() and not _gw().launchd_plist_is_current():
+        if (
+            not refresh_ok
+            and _gw().get_launchd_plist_path().exists()
+            and not _gw().launchd_plist_is_current()
+            and not _installed_plist_pins_active_release()
+        ):
             # The refresh attempted a reload and launchd never re-registered
             # the (rewritten) job: kickstart would hang on the same wall. The
             # bootout already happened inside the refresh — bootstrap is the

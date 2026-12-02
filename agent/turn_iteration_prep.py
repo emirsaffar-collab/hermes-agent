@@ -490,13 +490,24 @@ def begin_iteration(
             parent_source=_rt_parent_src,
             lineage_session_ids=tuple(_rot_sids) if isinstance(_rot_sids, set) and _rot_sids else (),
         )
-        if not _rt_verdict.get("allowed", True):
-            _turn_exit_reason = f"realtime_spend_breaker:{_rt_verdict.get('reason', 'cap_exceeded')}"
+        if _rt_verdict.get("desktop_budget_warning") and not getattr(agent, "_desktop_budget_warned_80", False):
+            agent._desktop_budget_warned_80 = True
             if not agent.quiet_mode:
-                agent._safe_print(
-                    f"\n🛑 Realtime AI spend breaker tripped ({_rt_verdict.get('reason')}) — stopping loop.",
-                    diagnostic=True,
-                )
+                agent._safe_print(f"\n{_rt_verdict['desktop_budget_warning']}", diagnostic=True)
+        if not _rt_verdict.get("allowed", True):
+            _rt_reason = str(_rt_verdict.get("reason") or "cap_exceeded")
+            _turn_exit_reason = f"realtime_spend_breaker:{_rt_reason}"
+            if not agent.quiet_mode:
+                if _rt_verdict.get("requires_emir_approval"):
+                    agent._safe_print(
+                        f"\n🛑 Daily desktop AI budget reached (100%): {_rt_reason}",
+                        diagnostic=True,
+                    )
+                else:
+                    agent._safe_print(
+                        f"\n🛑 Realtime AI spend breaker tripped ({_rt_reason}) — stopping loop.",
+                        diagnostic=True,
+                    )
             return _verdict("break")
 
     api_call_count += 1
