@@ -115,6 +115,7 @@ def _payload_fields(kwargs: dict[str, Any]) -> dict[str, Any]:
         "tool_name": kwargs.get("tool_name"),
         "tool_input": kwargs.get("args") if isinstance(kwargs.get("args"), dict) else None,
         "session_id": kwargs.get("session_id") or kwargs.get("parent_session_id") or "",
+        "parent_session_id": kwargs.get("parent_session_id") or "",
         "cwd": cwd,
         # Resolved at fire time: a multiplexed gateway's hook script must know which profile fired it.
         "profile": get_active_profile_name(),
