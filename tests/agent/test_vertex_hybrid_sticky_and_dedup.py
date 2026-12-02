@@ -404,7 +404,7 @@ def test_active_europe_west2_session_ttl_expires_stale_sessions_while_preserving
         vertex_adapter._record_session_vertex_region_affinity(f"ew2_sess_{i}", "europe-west2")
     assert vertex_adapter.get_active_europe_west2_session_count() == 8
 
-    # While all 8 are fresh (<180s), a 9th new session routes to asia-southeast1
+    # While all 8 are fresh (<180s), a 9th new session spills to global (asia-southeast1/us-central1 disabled)
     reg_9, slot_9 = vertex_adapter.acquire_vertex_hybrid_region(
         "google/gemini-4-argon",
         configured_region="global",
@@ -412,8 +412,7 @@ def test_active_europe_west2_session_ttl_expires_stale_sessions_while_preserving
         session_id="ew2_sess_8",
         sticky_wait_seconds=0.0,
     )
-    assert (reg_9, slot_9) == ("asia-southeast1", True)
-    vertex_adapter._ASIA_SOUTHEAST1_ARGON_SEMAPHORE.release()
+    assert (reg_9, slot_9) == ("global", False)
 
     # Age 5 of the 8 europe-west2 sessions beyond EUROPE_WEST2_ACTIVE_SESSION_TTL_SECONDS
     with vertex_adapter._EUROPE_WEST2_STATE_LOCK:
@@ -492,7 +491,7 @@ def test_deep_ew2_waits_out_full_cooldown_and_sheds_over_cap_only_at_compaction(
         if slot:
             vertex_adapter._EUROPE_WEST2_ARGON_SEMAPHORE.release()
 
-    # When >8 sessions are active on europe-west2, a session hitting compaction (-1) rebalances to asia-southeast1
+    # When >8 sessions are active on europe-west2, a session hitting compaction (-1) spills to global (asia-southeast1 disabled)
     for i in range(9):
         vertex_adapter._record_session_vertex_region_affinity(f"herd_{i}", "europe-west2")
     assert vertex_adapter.get_active_europe_west2_session_count() > vertex_adapter.EUROPE_WEST2_MAX_ACTIVE_SESSIONS
@@ -503,12 +502,8 @@ def test_deep_ew2_waits_out_full_cooldown_and_sheds_over_cap_only_at_compaction(
         session_id="herd_8",
         last_prompt_tokens=-1,
     )
-    try:
-        assert (reg_rebal, slot_rebal) == ("asia-southeast1", True)
-        assert vertex_adapter.get_session_vertex_region_affinity("herd_8") == "asia-southeast1"
-    finally:
-        if slot_rebal:
-            vertex_adapter._ASIA_SOUTHEAST1_ARGON_SEMAPHORE.release()
+    assert (reg_rebal, slot_rebal) == ("global", False)
+    assert vertex_adapter.get_session_vertex_region_affinity("herd_8") == "global"
 
 
 def test_deep_regional_session_survives_overlapping_cooldown_and_clears_recovered_strike():
@@ -568,16 +563,35 @@ def test_deep_regional_session_survives_overlapping_cooldown_and_clears_recovere
 
 
 def test_overnight_peak_burst_12_concurrent_deep_sessions_zero_cold_spills():
-    """Stress-tests the overnight 00:00-06:30 CET peak burst profile: 12 concurrent deep-cache
-    (180k-token) sessions (6 on europe-west2 across 5 slots, 6 on asia-southeast1 across 8 slots)
-    executing 3 turns each (36 acquisitions) while overlapping regional 429 cooldown waves fire."""
+    """Stress-tests the overnight 00:00-06:30 CET peak burst profile: 6 concurrent deep-cache
+    (180k-token) sessions on europe-west2 across 5 slots executing 3 turns each (18 acquisitions)
+    while overlapping regional 429 cooldown waves fire, and verifies asia-southeast1/us-central1
+    cannot be selected even when explicitly requested."""
     import threading
     import time
 
     vertex_adapter.reset_vertex_hybrid_router_state()
+    for disabled_reg in (
+        vertex_adapter.ASIA_SOUTHEAST1_VERTEX_REGION,
+        vertex_adapter.US_CENTRAL1_VERTEX_REGION,
+    ):
+        r_dis, s_dis = vertex_adapter.acquire_vertex_hybrid_region(
+            "google/gemini-4-argon",
+            configured_region=disabled_reg,
+            interactive=True,
+            session_id=f"dis_{disabled_reg}",
+            sticky_wait_seconds=0.0,
+        )
+        assert r_dis not in (
+            vertex_adapter.ASIA_SOUTHEAST1_VERTEX_REGION,
+            vertex_adapter.US_CENTRAL1_VERTEX_REGION,
+        )
+        if s_dis:
+            vertex_adapter._EUROPE_WEST2_ARGON_SEMAPHORE.release()
+
+    vertex_adapter.reset_vertex_hybrid_router_state()
     for i in range(6):
         vertex_adapter._record_session_vertex_region_affinity(f"ew2_batch_{i}", "europe-west2")
-        vertex_adapter._record_session_vertex_region_affinity(f"ase1_batch_{i}", "asia-southeast1")
 
     results = []
     lock = threading.Lock()
@@ -602,24 +616,20 @@ def test_overnight_peak_burst_12_concurrent_deep_sessions_zero_cold_spills():
                 with lock:
                     results.append((sid, turn, reg, slot, expected_reg))
             finally:
-                if slot:
-                    if reg == "asia-southeast1":
-                        vertex_adapter._ASIA_SOUTHEAST1_ARGON_SEMAPHORE.release()
-                    elif reg == "europe-west2":
-                        vertex_adapter._EUROPE_WEST2_ARGON_SEMAPHORE.release()
+                if slot and reg == "europe-west2":
+                    vertex_adapter._EUROPE_WEST2_ARGON_SEMAPHORE.release()
 
     threads = []
     for i in range(6):
         threads.append(threading.Thread(target=_worker, args=(f"ew2_batch_{i}", "europe-west2")))
-        threads.append(threading.Thread(target=_worker, args=(f"ase1_batch_{i}", "asia-southeast1")))
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=5.0)
 
-    assert len(results) == 36
+    assert len(results) == 18
     cold_spills = [r for r in results if r[2] != r[4] or not r[3]]
-    assert cold_spills == [], f"Expected 0 cold spills across 36 burst turns, got: {cold_spills}"
+    assert cold_spills == [], f"Expected 0 cold spills across 18 burst turns, got: {cold_spills}"
 
 
 

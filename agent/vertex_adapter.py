@@ -65,9 +65,12 @@ MULTI_REGION_VERTEX_REGIONS = (
 EUROPE_WEST2_VERTEX_REGION = "europe-west2"
 ASIA_SOUTHEAST1_VERTEX_REGION = "asia-southeast1"
 US_CENTRAL1_VERTEX_REGION = "us-central1"
+_DISABLED_NON_EU_REGIONAL_REGIONS = frozenset({
+    ASIA_SOUTHEAST1_VERTEX_REGION,
+    US_CENTRAL1_VERTEX_REGION,
+})
 REGIONAL_VERTEX_REGIONS = (
     EUROPE_WEST2_VERTEX_REGION,
-    ASIA_SOUTHEAST1_VERTEX_REGION,
 )
 EUROPE_WEST2_ARGON_MAX_CONCURRENCY = 5
 REGIONAL_COLD_PREFILL_MAX_CONCURRENCY = 2
@@ -654,7 +657,13 @@ def acquire_vertex_hybrid_region(
         and not raw_sid.startswith(("cron_", "subagent_"))
         and not (bool(canon_sid) and canon_sid in _non_interactive_session_ids)
     )
-    if is_vertex_argon_model(model) and reg in (GLOBAL_VERTEX_REGION, *REGIONAL_VERTEX_REGIONS):
+    if is_vertex_argon_model(model) and reg in (
+        GLOBAL_VERTEX_REGION,
+        *REGIONAL_VERTEX_REGIONS,
+        *_DISABLED_NON_EU_REGIONAL_REGIONS,
+    ):
+        if reg in _DISABLED_NON_EU_REGIONAL_REGIONS:
+            reg = GLOBAL_VERTEX_REGION
         if interactive and canon_sid:
             with _EUROPE_WEST2_STATE_LOCK:
                 _non_interactive_session_ids.discard(canon_sid)
@@ -826,8 +835,23 @@ def _env_or_config(env_var: str, config_key: str) -> str:
 
 
 def _resolve_region(explicit: Optional[str] = None) -> str:
-    """Region precedence: explicit arg > VERTEX_REGION env > config.yaml > default."""
-    return explicit or _env_or_config("VERTEX_REGION", "region") or DEFAULT_REGION
+    """Region precedence: explicit arg > VERTEX_REGION env > config.yaml > default.
+
+    Disabled non-EU regional endpoints (asia-southeast1, us-central1) are remapped
+    to ``global`` unless ``HERMES_VERTEX_ALLOW_NON_EU_REGIONAL=1`` is explicitly set.
+    """
+    region = explicit or _env_or_config("VERTEX_REGION", "region") or DEFAULT_REGION
+    if (
+        region in _DISABLED_NON_EU_REGIONAL_REGIONS
+        and os.environ.get("HERMES_VERTEX_ALLOW_NON_EU_REGIONAL", "").strip() != "1"
+    ):
+        logger.warning(
+            "Vertex non-EU regional endpoint '%s' is disabled; routing to '%s' instead",
+            region,
+            GLOBAL_VERTEX_REGION,
+        )
+        return GLOBAL_VERTEX_REGION
+    return region
 
 
 def _resolve_project_override() -> Optional[str]:

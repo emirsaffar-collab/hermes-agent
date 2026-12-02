@@ -1318,11 +1318,17 @@ def _render_skills_index(
         return ""
     # Demoted categories collapse to one names-only line. NEVER drop entries — agent-created skills are the
     # model's project memory and it won't rediscover them via skills_list. Nested categories follow their parent.
-    demoted = frozenset(cat for cat in skills_by_category if cat.split("/", 1)[0] in (compact_categories or frozenset()))
+    # Wildcard "*" in compact_categories demotes every category (grouping root single-skill entries under
+    # `general [names only]: ...`) so large catalogs stay compact while every skill name remains discoverable.
+    _compact_set = compact_categories or frozenset()
+    _compact_all = "*" in _compact_set
+    demoted = frozenset(
+        cat for cat in skills_by_category
+        if _compact_all or cat.split("/", 1)[0] in _compact_set
+    )
     hidden_note = (
-        "\n(Categories marked [names only] are outside the current coding "
-        "context, so their descriptions are omitted — the skills work "
-        "normally and load with skill_view(name) as usual.)"
+        "\n(Categories marked [names only] omit descriptions to keep the prompt lean — "
+        "every skill works normally and loads with skill_view(name) or skills_list().)"
     ) if demoted else ""
     if unloadable:
         hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
@@ -1331,10 +1337,15 @@ def _render_skills_index(
     # Don't name web_search when the session has no web tools (dangling reference).
     _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
     index_lines = []
+    compact_root_names: list[str] = []
     for category in sorted(skills_by_category):
         entries = skills_by_category[category]
         if category in demoted:
-            index_lines.append(f"  {category} [names only]: {', '.join(sorted({n for n, _ in entries}))}")
+            uniq_names = sorted({n for n, _ in entries})
+            if _compact_all and len(uniq_names) == 1 and uniq_names[0] == category:
+                compact_root_names.append(uniq_names[0])
+            else:
+                index_lines.append(f"  {category} [names only]: {', '.join(uniq_names)}")
             continue
         rows: dict[str, str] = {}
         for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
@@ -1345,6 +1356,8 @@ def _render_skills_index(
         if len(rows) > 1:
             index_lines.append(f"  {category}:")
         index_lines.extend(f"{indent}- {name}: {desc}" if desc else f"{indent}- {name}" for name, desc in rows.items())
+    if compact_root_names:
+        index_lines.insert(0, f"  general [names only]: {', '.join(sorted(compact_root_names))}")
     from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
     if is_single_query_session():
         return (

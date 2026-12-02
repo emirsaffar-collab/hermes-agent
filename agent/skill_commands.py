@@ -276,6 +276,52 @@ def _supporting_files(loaded_skill: dict[str, Any], skill_dir: Path | None) -> l
     return supporting
 
 
+def _max_inline_skill_chars(is_bundle: bool = False) -> int:
+    """Optional ingress char cap for inline skill bodies (`skills.max_inline_chars` /
+    `skills.max_inline_bundle_chars` in config.yaml). 0/unset keeps full inline body."""
+    cfg = _load_skills_config()
+    key = "max_inline_bundle_chars" if is_bundle else "max_inline_chars"
+    raw = cfg.get(key)
+    if raw is None and is_bundle:
+        raw = cfg.get("max_inline_chars")
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+    return val if val >= 500 else 0
+
+
+def _compact_inline_skill_body(
+    content: str,
+    max_chars: int,
+    *,
+    skill_name: str,
+    skill_dir: Path | None,
+) -> str:
+    """Keep the core head of a skill body within *max_chars* plus an outline of omitted
+    headings and an on-disk pointer so the model can load deeper sections on demand."""
+    stripped = content.strip()
+    if max_chars <= 0 or len(stripped) <= max_chars:
+        return stripped
+    cut = stripped.rfind("\n", 0, max_chars)
+    if cut < max_chars // 2:
+        cut = max_chars
+    head = stripped[:cut].rstrip()
+    omitted = stripped[cut:]
+    headings = [
+        ln.strip()
+        for ln in omitted.splitlines()
+        if ln.lstrip().startswith(("# ", "## ", "### "))
+    ][:20]
+    toc = ("\nOmitted headings:\n" + "\n".join(f"  {h}" for h in headings)) if headings else ""
+    disk_hint = f" ({skill_dir / 'SKILL.md'})" if skill_dir else ""
+    pointer = (
+        f"\n\n[... skill body truncated on ingress: kept {len(head):,} of {len(stripped):,} chars."
+        f"{toc}\nLoad full text on demand via skill_view(name=\"{skill_name}\") or read_file{disk_hint}.]"
+    )
+    return head + pointer
+
+
 def _build_skill_message(
     loaded_skill: dict[str, Any],
     skill_dir: Path | None,
@@ -283,6 +329,8 @@ def _build_skill_message(
     user_instruction: str = "",
     runtime_note: str = "",
     session_id: str | None = None,
+    *,
+    is_bundle: bool = False,
 ) -> str:
     """Format a loaded skill into a user/system message payload."""
     from tools.skills_tool import _skills_dir
@@ -290,7 +338,12 @@ def _build_skill_message(
     content = preprocess_skill_content(
         str(loaded_skill.get("content") or ""), skill_dir, session_id, skills_cfg=_load_skills_config(),
     )
-    parts = [activation_note, "", content.strip()]
+    skill_name = str(loaded_skill.get("name") or (skill_dir.name if skill_dir else "skill"))
+    max_inline = _max_inline_skill_chars(is_bundle=is_bundle)
+    rendered_body = _compact_inline_skill_body(
+        content, max_inline, skill_name=skill_name, skill_dir=skill_dir,
+    )
+    parts = [activation_note, "", rendered_body]
     # Absolute skill dir lets the agent run bundled scripts without a skill_view() round-trip.
     if skill_dir:
         parts += ["", f"[Skill directory: {skill_dir}]", _SKILL_DIR_NOTE]
@@ -330,7 +383,7 @@ def _build_skill_message(
 
 
 def _render_skill_block(
-    loaded: tuple[dict[str, Any], Path | None, str], activation_note: str, task_id: str | None, **message_kwargs: str,
+    loaded: tuple[dict[str, Any], Path | None, str], activation_note: str, task_id: str | None, **message_kwargs: Any,
 ) -> str:
     """Bump Curator usage tracking (never fatal) and build the message block for one loaded skill."""
     loaded_skill, skill_dir, skill_name = loaded
@@ -876,7 +929,7 @@ def _load_skill_blocks(
         if already_loaded and skill_name in already_loaded:
             loaded_names.append(skill_name)
             continue
-        blocks.append(_render_skill_block(loaded, activation_note(skill_name), task_id))
+        blocks.append(_render_skill_block(loaded, activation_note(skill_name), task_id, is_bundle=True))
         loaded_names.append(skill_name)
     return loaded_names, missing, disabled, blocks
 

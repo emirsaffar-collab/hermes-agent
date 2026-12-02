@@ -5369,6 +5369,33 @@ Write only the summary body. Do not include any preamble or prefix."""
         task_text = _restated_request_text(inflight.get("content"))
         if not task_text:
             return compressed
+        # Cap oversized restated asks (e.g. 40K cron monitor briefs or stacked prompts) on ingress
+        # after compaction: preserve head + tail + session_search pointer so compaction never
+        # re-inflates the fresh window with tens of thousands of repeated chars.
+        _max_replay = 6_000
+        try:
+            from hermes_cli.config import load_config_readonly
+            _cfg_rep = ((load_config_readonly() or {}).get("compression") or {}).get("inflight_replay_max_chars")
+            if _cfg_rep is not None and int(_cfg_rep) >= 500:
+                _max_replay = int(_cfg_rep)
+        except Exception:
+            pass
+        if len(task_text) > _max_replay:
+            _head_n = int(_max_replay * 0.6)
+            _tail_n = int(_max_replay * 0.32)
+            _elided = len(task_text) - _head_n - _tail_n
+            if _elided > 100:
+                _sid_hint = getattr(self, "_session_id", None) or ""
+                _ptr = (
+                    f"session_search(query='<keywords>', session_id='{_sid_hint}')"
+                    if _sid_hint else "session_search"
+                )
+                task_text = (
+                    task_text[:_head_n].rstrip()
+                    + f"\n\n[... {_elided:,} chars of original prompt elided after compaction; "
+                    + f"recover verbatim via {_ptr} if needed ...]\n\n"
+                    + task_text[-_tail_n:].lstrip()
+                )
 
         if not self.quiet_mode:
             logger.info(

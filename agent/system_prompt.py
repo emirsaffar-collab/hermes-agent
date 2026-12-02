@@ -565,13 +565,28 @@ def _timestamp_line(agent: Any) -> str:
     return timestamp_line + "".join(f"\n{label}: {value}" for label, value in trailer if value)
 
 
+def _cron_user_profile_enabled() -> bool:
+    """Whether scheduled cron sessions include USER PROFILE (`memory.cron_user_profile_enabled`,
+    default True for upstream compatibility; set False to drop personal profile prose on crons)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        mem_cfg = (load_config_readonly() or {}).get("memory")
+        if isinstance(mem_cfg, dict) and "cron_user_profile_enabled" in mem_cfg:
+            return bool(mem_cfg.get("cron_user_profile_enabled"))
+    except Exception:
+        pass
+    return True
+
+
 def _memory_parts(agent: Any) -> list[str]:
     """Built-in memory/USER.md blocks plus the external provider block (gated on
     the same check ``inject_memory_provider_tools`` uses, so we never advertise
     tools the toolset config gated off)."""
     parts: list[str] = []
     if agent._memory_store:
-        for enabled, kind in ((agent._memory_enabled, "memory"), (agent._user_profile_enabled, "user")):
+        is_cron = (getattr(agent, "platform", "") or "").lower().strip() == "cron"
+        user_enabled = bool(agent._user_profile_enabled) and (not is_cron or _cron_user_profile_enabled())
+        for enabled, kind in ((agent._memory_enabled, "memory"), (user_enabled, "user")):
             block = agent._memory_store.format_for_system_prompt(kind) if enabled else None
             if block:
                 parts.append(block)
@@ -809,7 +824,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     skills_prompt = _skills_prompt(agent)
     # Skill-pointer variant requires BOTH skill_view AND the hermes-agent skill
     # in the rendered index (pure string check — inherits the index's stability).
-    if "skill_view" in (agent.valid_tool_names or set()) and "- hermes-agent:" in skills_prompt:
+    if "skill_view" in (agent.valid_tool_names or set()) and (
+        "- hermes-agent:" in skills_prompt
+        or re.search(r"(?:^|[,:\s])hermes-agent(?:[,:\s]|$)", skills_prompt) is not None
+    ):
         stable_parts[_help_guidance_slot] = HERMES_AGENT_HELP_GUIDANCE
     stable_parts.extend(_alibaba_identity_part(agent))
     # Pinned skills are per-agent constants (resolved once), so they live in the stable prefix.

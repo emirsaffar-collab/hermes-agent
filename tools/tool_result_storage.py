@@ -581,7 +581,7 @@ def discard_archives(paths: list[str]) -> None:
 
 
 def generate_preview(content: str, max_chars: int = DEFAULT_PREVIEW_SIZE_CHARS) -> tuple[str, bool]:
-    """Truncate within max_chars while preserving middle Traceback/FAIL/ERROR lines and tail."""
+    """Truncate within max_chars while preserving middle Traceback/FAIL/ERROR lines and head+tail."""
     if len(content) <= max_chars:
         return content, False
     err_re = re.compile(r"(Traceback \(most recent call last\):|\b(?:AssertionError|TypeError|ValueError|KeyError|RuntimeError|SyntaxError)\b|^\s*(?:FAIL|ERROR|FAILED)\b|\berror TS\d+:)", re.MULTILINE)
@@ -600,6 +600,28 @@ def generate_preview(content: str, max_chars: int = DEFAULT_PREVIEW_SIZE_CHARS) 
                     used += len(blk) + 4
         if eblocks:
             return f"{content[:head_b].rstrip()}\n...[middle error anchors]...\n" + "\n---\n".join(eblocks) + f"\n...[tail]...\n{content[-tail_b:].lstrip()}", True
+    # Always preserve both head and tail on raw ingress spills when max_chars gives enough room.
+    # Structured <_TOOL_METADATA_TAG> envelopes place trailing dicts/lists at the end intentionally
+    # so the head preview shows the primary text field cleanly — keep head-first for those.
+    if (
+        max_chars >= 600
+        and len(content) > max_chars + 128
+        and not content.startswith(_TOOL_METADATA_TAG)
+    ):
+        tail_budget = max(200, min(600, max_chars // 4))
+        marker_slack = 48
+        head_budget = max_chars - tail_budget - marker_slack
+        if head_budget >= 200:
+            head = content[:head_budget]
+            last_nl = head.rfind("\n")
+            if last_nl > head_budget // 2:
+                head = head[:last_nl + 1]
+            tail = content[-tail_budget:]
+            if "\n" in tail[:-1]:
+                tail = tail[tail.index("\n") + 1:]
+            hidden = len(content) - len(head) - len(tail)
+            if hidden > 0:
+                return f"{head.rstrip()}\n[... {hidden:,} chars elided ...]\n{tail.lstrip()}", True
     last_nl = content.rfind("\n", 0, max_chars)
     return content[:last_nl + 1 if last_nl > max_chars // 2 else max_chars], True
 
