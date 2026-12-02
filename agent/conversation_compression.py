@@ -3956,6 +3956,66 @@ def _commit_compaction(
     )
 
 
+def _detach_trailing_ephemeral_continuation(messages: list) -> tuple[list, list[dict[str, Any]]]:
+    """Separate trailing in-memory ephemeral continuation scaffolding (stop-gate / retry nudges)
+    from the durable transcript before adoption, summarization, and DB commit.
+
+    Why:
+    1. ``_adopt_grown_durable_parent()`` reloads durable rows from ``state.db``, which omits
+       ``_is_ephemeral_scaffolding`` rows (``session_persistence.py``), silently dropping a
+       trailing synthetic ``user`` nudge and leaving compacted history ending on ``assistant``
+       (causing Vertex AI HTTP 400: ``Requests ending with a model turn are not supported``).
+    2. Without adoption, ``publish_compression_child`` / ``commit_compaction`` would write an
+       un-detached ephemeral nudge directly into ``state.db`` (dropping its in-memory flag and
+       leaking it as a permanent user row).
+
+    Detaching before summary/commit and re-attaching only to the live returned list after commit
+    fixes both failure modes simultaneously. Only detaches when the trailing ephemeral suffix
+    ends with ``role == "user"`` (an active continuation trigger) and leaves >= 1 durable row.
+    """
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from session_rules.turns import _is_ephemeral_scaffolding
+
+    if not messages:
+        return messages, []
+    cut = len(messages)
+    while cut > 0 and _is_ephemeral_scaffolding(messages[cut - 1]):
+        cut -= 1
+    if cut == len(messages) or cut == 0:
+        return messages, []
+    suffix = messages[cut:]
+    if not isinstance(suffix[-1], dict) or suffix[-1].get("role") != "user":
+        return messages, []
+    detached: list[dict[str, Any]] = []
+    for item in suffix:
+        cloned = copy.deepcopy(item)
+        cloned.pop(_DB_PERSISTED_MARKER, None)
+        cloned.pop("_row_id", None)
+        detached.append(cloned)
+    return list(messages[:cut]), detached
+
+
+def _reattach_trailing_ephemeral_continuation(
+    compressed: list, detached_tail: list[dict[str, Any]]
+) -> None:
+    """Re-attach a detached in-memory ephemeral continuation tail after durable commit without
+    breaking role alternation or marking it durable."""
+    if not detached_tail:
+        return
+    last_role = compressed[-1].get("role") if compressed and isinstance(compressed[-1], dict) else None
+    tail = list(detached_tail)
+    if last_role == "assistant":
+        while tail and tail[0].get("role") == "assistant":
+            tail.pop(0)
+    if not tail:
+        return
+    # Never create consecutive user->user rows that would merge ephemeral scaffolding onto a
+    # persisted summary/user row; if compressed already ends on user, it is already valid.
+    if last_role == "user" and tail[0].get("role") == "user":
+        return
+    compressed.extend(tail)
+
+
 @dataclasses.dataclass
 class _SummaryPhase:
     """Outcome of the summary phase; ``abort_prompt`` set means hand ``messages`` back."""
@@ -3966,6 +4026,8 @@ class _SummaryPhase:
     approx_tokens: Optional[int] = None
     pre_msg_count: int = 0
     abort_prompt: Optional[str] = None
+    caller_messages: Optional[list] = None
+    detached_ephemeral_tail: list = dataclasses.field(default_factory=list)
 
 
 def _run_summary_phase(
@@ -3977,6 +4039,8 @@ def _run_summary_phase(
     """Adopt a grown durable parent, gather memory context and run the summarizer.
     A hard cancel restores the compressor snapshot + live list, records a stall backoff while the lease is
     still held, and aborts; any other failure restores the live list, releases the lease and re-raises."""
+    caller_messages = messages
+    messages, detached_ephemeral_tail = _detach_trailing_ephemeral_continuation(messages)
     pre_msg_count = len(messages)
     _activity_heartbeat: Optional[_CompressionActivityHeartbeat] = None
     messages_before_compression = None
@@ -4049,7 +4113,12 @@ def _run_summary_phase(
             STALL_INTERRUPTED_FAILURE_CLASS if _stall_backoff
             else "commit_fence_cancelled" if _host_cancel else "explicit_interrupt", attempt.seed,
         )
-        return _SummaryPhase(messages=messages, abort_prompt=_existing_system_prompt(agent, system_message))
+        return _SummaryPhase(
+            messages=caller_messages if detached_ephemeral_tail else messages,
+            abort_prompt=_existing_system_prompt(agent, system_message),
+            caller_messages=caller_messages,
+            detached_ephemeral_tail=detached_ephemeral_tail,
+        )
     except BaseException as _compress_exc:
         _restore_messages_snapshot(messages, messages_before_compression)
         _stop_heartbeat("context compression failed")
@@ -4063,6 +4132,7 @@ def _run_summary_phase(
     return _SummaryPhase(
         messages=messages, compressed=compressed, messages_before_compression=messages_before_compression,
         approx_tokens=approx_tokens, pre_msg_count=pre_msg_count,
+        caller_messages=caller_messages, detached_ephemeral_tail=detached_ephemeral_tail,
     )
 
 
@@ -4332,6 +4402,8 @@ def compress_context(
     messages, compressed = phase.messages, phase.compressed
     messages_before_compression = phase.messages_before_compression
     approx_tokens, _pre_msg_count = phase.approx_tokens, phase.pre_msg_count
+    detached_ephemeral_tail = phase.detached_ephemeral_tail
+    caller_messages = phase.caller_messages if phase.caller_messages is not None else messages
     effect_messages_before = _snapshot_compression_effect_input(messages_before_compression, verbatim_tail)
     _commit_fence_entered = False
     try:
@@ -4345,7 +4417,9 @@ def compress_context(
         ):
             # Engines may mutate their input in place; a refused candidate must not leak that mutation.
             _restore_messages_snapshot(messages, messages_before_compression)
-            return messages, _existing_system_prompt(agent, system_message)
+            return (caller_messages if detached_ephemeral_tail else messages), _existing_system_prompt(
+                agent, system_message
+            )
         if commit_fence is not None:
             _commit_fence_entered = commit_fence.begin_commit(_hard_cancel_event)
             if not _commit_fence_entered:
@@ -4364,7 +4438,7 @@ def compress_context(
                     agent, attempt.started_at,
                     STALL_INTERRUPTED_FAILURE_CLASS if _stall_backoff else "commit_fence_cancelled", attempt.seed,
                 )
-                return messages, _existing_sp
+                return (caller_messages if detached_ephemeral_tail else messages), _existing_sp
         _warn_summary_or_aux_fallback(agent)
         # A just-delivered reply the engine folded away must stay live or the
         # next render drops it from the surface (#118900). It runs FIRST: the
@@ -4405,10 +4479,10 @@ def compress_context(
         )
         if commit.refused_prompt is not None:
             _restore_messages_snapshot(messages, messages_before_compression)
-            return messages, commit.refused_prompt
+            return (caller_messages if detached_ephemeral_tail else messages), commit.refused_prompt
         compressed = commit.compressed
         split_status = commit.split_status
-        _compressed_est = _finish_compaction_boundary(
+        _finish_compaction_boundary_result = _finish_compaction_boundary(
             agent, compressed, new_system_prompt=new_system_prompt, old_session_id=commit.old_session_id,
             in_place=in_place, compacted_in_place=commit.compacted_in_place,
             session_commit_succeeded=commit.session_commit_succeeded,
@@ -4416,6 +4490,7 @@ def compress_context(
             compression_made_progress=commit.made_progress, compression_used_fallback=_compression_used_fallback,
             compression_feasibility_skip=_compression_feasibility_skip, task_id=task_id,
         )
+        _compressed_est = _finish_compaction_boundary_result
         logger.info(
             "context compression done: session=%s messages=%d->%d rough_tokens=~%s awaiting_real_usage=true",
             agent.session_id or "none", _pre_msg_count, len(compressed), f"{_compressed_est:,}",
@@ -4432,6 +4507,11 @@ def compress_context(
             failure_class=("session_split_failed" if split_status in {"failed_not_indexed", "aborted"} else None),
             commit_started_at=commit.commit_started_at, attempt_seed=attempt.seed, history_rewritten=rewritten,
         )
+        if detached_ephemeral_tail:
+            if lifecycle.commit_status == "committed":
+                _reattach_trailing_ephemeral_continuation(compressed, detached_ephemeral_tail)
+            elif compressed is messages:
+                compressed = caller_messages
         return compressed, new_system_prompt
     finally:
         # Release the old lock after rotation bookkeeping so a waking contender sees the new session id.

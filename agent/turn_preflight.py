@@ -92,7 +92,8 @@ def run_preflight_compression(
     from agent.conversation_loop import (
         _COMPRESSION_TIMEOUT_FINAL_RESPONSE, _HANDOFF_SKIP_FINAL_RESPONSE,
         _compression_deferred_result, _maybe_grow_local_window, _midturn_request_pressure_tokens,
-        _provider_overflow_exhausted_result, _should_skip_model_call_for_reference_handoff,
+        _provider_overflow_exhausted_result, _resolve_trailing_assistant_final_response,
+        _should_skip_model_call_for_reference_handoff, _should_skip_model_call_for_trailing_assistant,
     )
     from agent.model_metadata import estimate_request_tokens_rough
 
@@ -254,6 +255,21 @@ def run_preflight_compression(
                     v.final_response = _HANDOFF_SKIP_FINAL_RESPONSE
                 v._turn_exit_reason = "compaction_handoff_not_actionable"
                 return _done("break")
+            _trailing_assistant = _should_skip_model_call_for_trailing_assistant(
+                v.messages,
+                api_call_count=v.api_call_count,
+                provider_overflow_preflight=provider_overflow_preflight,
+            )
+            if _trailing_assistant is not None:
+                logger.info(
+                    "Skipping post-compaction model call: compacted transcript ends "
+                    "on a completed assistant turn"
+                )
+                v.final_response = _resolve_trailing_assistant_final_response(
+                    agent, _trailing_assistant, v.final_response
+                )
+                v._turn_exit_reason = "compaction_trailing_assistant_complete"
+                return _done("break")
             return _done("continue")
     elif provider_overflow_preflight and _compression_cooldown:
         # Provider proved the request cannot fit and the compressor is unavailable:
@@ -321,7 +337,9 @@ def compress_after_tool_results(
     list (never rebuild ``conversation_history`` for it)."""
     from agent.conversation_loop import (
         _HANDOFF_SKIP_FINAL_RESPONSE, _midturn_request_pressure_tokens,
+        _resolve_trailing_assistant_final_response,
         _should_skip_model_call_for_reference_handoff,
+        _should_skip_model_call_for_trailing_assistant,
     )
     from agent.model_metadata import estimate_request_tokens_rough
 

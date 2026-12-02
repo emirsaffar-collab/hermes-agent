@@ -200,6 +200,58 @@ def _should_skip_model_call_for_reference_handoff(
     )
 
 
+def _should_skip_model_call_for_trailing_assistant(
+    messages: list[dict[str, Any]],
+    *,
+    api_call_count: int = 1,
+    provider_overflow_preflight: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Defense-in-depth post-compaction guard: return the trailing row when preflight
+    compaction ends on a completed non-tool-call ``role="assistant"`` message after at
+    least one model call has already succeeded in this turn.
+
+    Strict providers (Vertex AI / Gemini) reject model-ending payloads with HTTP 400
+    (``Requests ending with a model turn are not supported``). Requiring
+    ``api_call_count >= 1`` and ``not provider_overflow_preflight`` ensures we never
+    swallow a brand-new user turn (``api_call_count == 0``) or short-circuit a
+    provider-overflow retry loop (413/429 recovery) whose stub/summary ends in a
+    synthetic acknowledgment.
+    """
+    if api_call_count < 1 or provider_overflow_preflight or not messages:
+        return None
+    last = messages[-1]
+    if (
+        isinstance(last, dict)
+        and last.get("role") == "assistant"
+        and not last.get("tool_calls")
+    ):
+        return last
+    return None
+
+
+def _resolve_trailing_assistant_final_response(
+    agent: Any, trailing_assistant: dict[str, Any], current_final_response: Any
+) -> str:
+    """Settle ``final_response`` when stopping on a trailing completed assistant row.
+
+    Reuses the already-persisted visible text when present (and marks it previewed/reused so
+    surfaces do not double-render; ``_close_transcript_tail`` skips appending a duplicate row
+    when ``messages[-1]["role"] == "assistant"``), falling back to ``_HANDOFF_SKIP_FINAL_RESPONSE``
+    when the row has no visible text.
+    """
+    if current_final_response:
+        return current_final_response
+    from session_rules.turns import flatten_message_text
+
+    visible = flatten_message_text(trailing_assistant.get("content")).strip()
+    if visible:
+        if getattr(agent, "_hold_stream", False) is not True:
+            agent._response_was_previewed = True
+            agent._reused_response_text = visible
+        return visible
+    return _HANDOFF_SKIP_FINAL_RESPONSE
+
+
 # Fallback final_response for the sole-handoff skip (#80622); finalize_turn appends it as a
 # fresh assistant row, so it must not replay the last assistant text.
 # Deliberately NOT a replay of the last assistant text: finalize_turn's non-assistant-tail chokepoint
