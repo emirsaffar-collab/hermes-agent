@@ -351,3 +351,119 @@ def test_payload_fields_emits_parent_session_id_without_altering_session_id():
     )
     assert fallback["session_id"] == "parent-only-7"
     assert fallback["parent_session_id"] == "parent-only-7"
+
+
+def test_parent_session_id_reaches_shell_hook_via_all_production_dispatch_paths(tmp_path):
+    """End-to-end: a subagent with _parent_session_id flows through tool_hook_ids,
+    _pre_tool_block, _pre_tool_block_message, handle_function_call, plugins._dispatch_pre_tool_call_hooks,
+    and shell_hooks._make_callback into the actual subprocess hook stdin JSON."""
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    import model_tools
+    from agent.agent_runtime_helpers import _pre_tool_block_message
+    from agent.inline_tool_executors import tool_hook_ids
+    from agent.shell_hooks import ShellHookSpec, _make_callback
+    from agent.tool_executor import _ToolCallRef, _pre_tool_block
+    from hermes_cli.plugins import get_plugin_manager
+
+    capture = tmp_path / "hook-stdin.jsonl"
+    hook_script = tmp_path / "capture_hook.py"
+    hook_script.write_text(
+        "import json, sys\n"
+        "raw = sys.stdin.read()\n"
+        f"with open({str(capture)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(raw.strip() + '\\n')\n"
+        "sys.stderr.write('BLOCKED: captured\\n')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+
+    spec = ShellHookSpec(
+        event="pre_tool_call",
+        command=f"{sys.executable} {hook_script}",
+        matcher="terminal",
+        timeout=10,
+        fail_closed=True,
+    )
+    cb = _make_callback(spec)
+
+    fake_subagent = SimpleNamespace(
+        session_id="child-sess-e2e",
+        _parent_session_id="parent-sess-e2e",
+        _current_turn_id="turn-1",
+        _current_api_request_id="req-1",
+    )
+
+    # Verify tool_hook_ids itself exposes both without swapping session_id
+    ids = tool_hook_ids(fake_subagent, "task-e2e", "tc-0")
+    assert ids["session_id"] == "child-sess-e2e"
+    assert ids["parent_session_id"] == "parent-sess-e2e"
+
+    mgr = get_plugin_manager()
+    saved = list(mgr._hooks.get("pre_tool_call", []))
+    mgr._hooks["pre_tool_call"] = [cb]
+    try:
+        # Path 1: agent.tool_executor._pre_tool_block (uses tool_hook_ids)
+        ref = _ToolCallRef(
+            name="terminal",
+            args={"command": "echo path1"},
+            call_id="tc-1",
+            task_id="task-e2e",
+            trace=[],
+        )
+        block1, _ = _pre_tool_block(fake_subagent, ref)
+        assert block1 and "captured" in block1
+
+        # Path 2: agent.agent_runtime_helpers._pre_tool_block_message
+        block2, _ = _pre_tool_block_message(
+            fake_subagent, "terminal", {"command": "echo path2"}, "task-e2e", "tc-2", []
+        )
+        assert block2 and "captured" in block2
+
+        # Path 3: model_tools.handle_function_call (e.g. direct / execute_code RPC)
+        res3 = model_tools.handle_function_call(
+            "terminal",
+            {"command": "echo path3"},
+            task_id="task-e2e",
+            tool_call_id="tc-3",
+            session_id="child-sess-e2e",
+            parent_session_id="parent-sess-e2e",
+        )
+        assert "captured" in res3
+    finally:
+        mgr._hooks["pre_tool_call"] = saved
+
+    rows = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 3, f"Expected 3 hook invocations, got {len(rows)}: {rows}"
+    for idx, row in enumerate(rows, 1):
+        assert row["session_id"] == "child-sess-e2e", f"path {idx}: {row}"
+        assert row["parent_session_id"] == "parent-sess-e2e", f"path {idx}: {row}"
+        assert row["tool_input"]["command"] == f"echo path{idx}"
+
+
+def test_code_kernel_cell_authority_propagates_parent_session_id(monkeypatch):
+    """execute_code session kernel RPC forwards parent_session_id into handle_function_call."""
+    import model_tools
+    from tools.code_kernel import CellAuthority
+
+    seen = {}
+
+    def fake_handle(tool_name, tool_args, **kwargs):
+        seen["tool_name"] = tool_name
+        seen["tool_args"] = tool_args
+        seen.update(kwargs)
+        return '{"ok": true}'
+
+    monkeypatch.setattr(model_tools, "handle_function_call", fake_handle)
+    auth = CellAuthority(
+        "task-k",
+        session_id="child-k",
+        turn_id="turn-k",
+        conversation_id="conv-k",
+        parent_session_id="parent-k",
+    )
+    auth.dispatch("terminal", {"command": "echo hi"})
+    assert seen["session_id"] == "child-k"
+    assert seen["parent_session_id"] == "parent-k"
