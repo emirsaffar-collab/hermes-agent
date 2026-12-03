@@ -314,3 +314,14 @@ def test_cancel_event_books_cron_interrupted_and_session_cron_fallback(monkeypat
     with pytest.raises(RuntimeError, match="interrupted"):
         asyncio.run(session_cron.execute(_FakeAuthority(), ref, row, policy))
     assert ended_fallback == [("fallback-int-sid", "cron_interrupted")]
+
+    # Run 2 truncated-output scenario: run_job returns success=True but job['_run_interrupted']=True.
+    ended_fallback.clear()
+
+    def _fake_run_job_truncated_ok(j, **_kw):
+        j["_run_interrupted"] = True
+        return (True, "partial", "partial", None)
+
+    monkeypatch.setattr("cron.scheduler.run_job", _fake_run_job_truncated_ok)
+    asyncio.run(session_cron.execute(_FakeAuthority(), ref, row, policy))
+    assert ended_fallback == [("fallback-int-sid", "cron_interrupted")]

@@ -158,7 +158,7 @@ CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read
 # Run-side verdicts run_job stamps on the job dict for the firing scheduler's bookkeeping tail
 # (cron/quota_hold.py parks past a closed usage window; cron/unreachable_retry.py re-runs a
 # never-reached model). They cross the authority boundary inside the cron result.
-RUN_JOB_FLAGS = ('_model_unreachable', '_quota_hold_seconds')
+RUN_JOB_FLAGS = ('_model_unreachable', '_quota_hold_seconds', '_run_interrupted')
 
 
 async def operation(authority, name, params, actor=None):
@@ -360,7 +360,7 @@ async def execute(authority, ref, row, policy):
         if not (not result[0] and str(result[3] or '').startswith('Job timed out after ')):
             _end_reason = (
                 'cron_interrupted'
-                if (not result[0] and (stop.is_set() or job.get('_run_interrupted')))
+                if (job.get('_run_interrupted') or (not result[0] and stop.is_set()))
                 else ('cron_complete' if result[0] else 'cron_incomplete_no_output')
             )
             _db = getattr(authority, 'db', None)

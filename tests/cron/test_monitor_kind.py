@@ -763,3 +763,140 @@ def test_monitor_ordinary_exception_and_completed_false_do_not_rollback(hermes_e
     ok, _doc, final, err = run_job(get_job(job["id"]))
     assert ok is True and err is None and final == SILENT_MARKER
     assert observed["agent_runs"] == 2
+
+
+def test_monitor_shutdown_sequence_discarding_stale_completion_and_restart(hermes_env, monkeypatch, caplog):
+    """End-to-end Run 2 shutdown sequence:
+    1) Mid-run gateway shutdown calls mark_running_jobs_interrupted() (token-keyed fire owner).
+    2) monitor_state rolls back immediately on disk (even before worker unwind / on hard exit).
+    3) Worker unwinds with a truncated completed=True response: _run_interrupted is True,
+       rollback_count stays 1 (no double-rollback), and stale mark_job_run returns False with
+       'discarding stale completion' without clobbering rolled-back monitor_state.
+    4) Fresh process boot (module reload) re-fires on the unchanged monitor output."""
+    import importlib
+    import logging
+    import sqlite3
+    import threading
+    import cron.jobs
+    import cron.monitor
+    import cron.scheduler
+
+    job = _make_monitor_job(hermes_env, "echo 'state A'\n")
+    observed: dict = {}
+    entered = threading.Event()
+    release = threading.Event()
+    mode = {"block": False}
+
+    def _on_run(_n, _prompt):
+        if mode["block"]:
+            entered.set()
+            assert release.wait(5), "worker timed out waiting for shutdown signal"
+            # Exact Run 2 scenario: tool subprocess killed, agent still returns completed=True text.
+            return {"completed": True, "failed": False, "interrupted": False, "final_response": "partial", "messages": []}
+        return {"final_response": "agent done", "messages": []}
+
+    _install_configurable_agent_stubs(monkeypatch, observed, _on_run)
+    ok, _doc, _final, err = cron.scheduler.run_job(job)
+    assert ok is True and err is None and observed["agent_runs"] == 1
+    hash_a = cron.monitor.hash_monitor_output("state A")
+    hash_b = cron.monitor.hash_monitor_output("state B")
+    job_after_a = cron.jobs.get_job(job["id"])
+    assert job_after_a is not None
+    assert job_after_a["monitor_state"]["last_output_hash"] == hash_a
+
+    # Transition to "state B" and acquire a real durable fire_claim + token in _running_fire_owners.
+    _write_script(hermes_env, "mon.sh", "echo 'state B'\n")
+    fire_owner = "gw-owner-run2"
+    cron.jobs.update_job(job["id"], {"fire_claim": {"by": fire_owner, "at": "2026-12-02T23:24:25+01:00"}})
+    live_job = cron.jobs.get_job(job["id"])
+    assert live_job is not None
+    key = cron.scheduler._inflight_key(job["id"])
+    tok = object()
+    with cron.scheduler._running_lock:
+        cron.scheduler._running_fire_owners.setdefault(key, {})[tok] = (fire_owner, hermes_env)
+
+    mode["block"] = True
+    worker_result: dict = {}
+
+    def _worker():
+        worker_result["out"] = cron.scheduler.run_job(live_job)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(5), "worker never reached run_conversation"
+        # Step 1: Gateway shutdown marks in-flight cron jobs interrupted mid-turn.
+        marked = cron.scheduler.mark_running_jobs_interrupted("Gateway shutdown killed tool subprocess")
+        assert marked == [job["id"]]
+
+        # Step 2 (pre-unwind / hard-exit check): rollback is ALREADY durable on disk.
+        job_mid = cron.jobs.get_job(job["id"])
+        assert job_mid is not None
+        st_mid = job_mid["monitor_state"]
+        assert st_mid["last_output_hash"] == hash_a
+        assert st_mid["rollback_hash"] == hash_b
+        assert st_mid["rollback_count"] == 1
+        assert job_mid.get("fire_claim") is None
+
+        # Step 3: Worker unwinds with truncated completed=True reply + stale completion discard.
+        release.set()
+        t.join(timeout=5)
+        assert not t.is_alive()
+        assert live_job.get("_run_interrupted") is True
+        # Idempotent: unwinding must NOT increment rollback_count a second time.
+        job_after = cron.jobs.get_job(job["id"])
+        assert job_after is not None
+        st_after = job_after["monitor_state"]
+        assert st_after["last_output_hash"] == hash_a
+        assert st_after["rollback_hash"] == hash_b
+        assert st_after["rollback_count"] == 1
+
+        # Verify Run 2's session row in state.db was booked as 'cron_interrupted' (not 'cron_complete').
+        db_path = hermes_env / "state.db"
+        if db_path.exists():
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                reasons = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT end_reason FROM sessions ORDER BY started_at DESC LIMIT 1"
+                    ).fetchall()
+                ]
+            assert reasons == ["cron_interrupted"], f"expected cron_interrupted, got {reasons}"
+
+        with caplog.at_level(logging.WARNING, logger="cron.jobs"):
+            kept = cron.jobs.mark_job_run(job["id"], True, None, expected_fire_owner=fire_owner)
+        assert kept is False
+        assert any("discarding stale completion" in r.message for r in caplog.records)
+        # Rolled-back monitor_state survives the stale-completion discard.
+        job_post_discard = cron.jobs.get_job(job["id"])
+        assert job_post_discard is not None
+        st_post_discard = job_post_discard["monitor_state"]
+        assert st_post_discard["last_output_hash"] == hash_a
+        assert st_post_discard["rollback_hash"] == hash_b
+        assert st_post_discard["rollback_count"] == 1
+    finally:
+        release.set()
+        with cron.scheduler._running_lock:
+            cron.scheduler._running_fire_owners.pop(key, None)
+            cron.scheduler._interrupted_job_ids.discard(tok)
+            cron.scheduler._interrupted_job_ids.discard(key)
+
+    # Step 4: Simulate new gateway process boot (reload modules, drop all in-memory state).
+    importlib.reload(cron.jobs)
+    importlib.reload(cron.monitor)
+    importlib.reload(cron.scheduler)
+    mode["block"] = False
+    _install_configurable_agent_stubs(monkeypatch, observed, _on_run)
+
+    reloaded_job = cron.jobs.get_job(job["id"])
+    assert reloaded_job is not None
+    ok, _doc, final, err = cron.scheduler.run_job(reloaded_job)
+    assert ok is True and err is None
+    assert final != cron.scheduler.SILENT_MARKER
+    assert observed["agent_runs"] == 3  # baseline + interrupted run + post-restart re-fire
+    # Successful post-restart run advances hash to state B and clears rollback counters.
+    job_final = cron.jobs.get_job(job["id"])
+    assert job_final is not None
+    st_final = job_final["monitor_state"]
+    assert st_final["last_output_hash"] == hash_b
+    assert "rollback_count" not in st_final

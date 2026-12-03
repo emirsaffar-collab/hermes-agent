@@ -699,6 +699,10 @@ def _inflight_home_path(home_key: str) -> Path:
 # ids so host-wide consumers (shutdown drain, idle-exit, metrics) see the union across profiles.
 _running_job_ids: set = set()
 _running_fire_owners: dict[tuple, dict[object, tuple[Optional[str], Path]]] = {}
+# Active monitor-gated job dicts keyed by (_inflight_key(job_id), fire_owner) so gateway shutdown
+# (mark_running_jobs_interrupted) can perform the single-shot bounded monitor_state rollback
+# immediately even if the process exits before the worker thread unwinds run_job().
+_running_monitor_jobs: dict[tuple[tuple, Optional[str]], dict] = {}
 # Parent gateway threads synchronously waiting on restart-safe scope workers.
 # Shutdown must not misclassify these as ownerless in-process runs: the tool
 # process sweep cannot reach the worker's transient scope.
@@ -1241,19 +1245,33 @@ def mark_running_jobs_interrupted(
                 if mark_job_run(
                     job_id, False, reason, expected_fire_owner=fire_owner):
                     marked.append(job_id)
+                with _running_lock:
+                    active_monitor_job = _running_monitor_jobs.pop((key, fire_owner), None)
+                if active_monitor_job is not None:
+                    active_monitor_job["_run_interrupted"] = True
+                    with contextlib.suppress(Exception):
+                        from cron.monitor import rollback_monitor_state
+                        rollback_monitor_state(active_monitor_job, bounded=True)
         except Exception as e:
             logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
     return marked
 
 
-def _is_interrupted(job_id: str, token: Optional[object] = None) -> bool:
+def _is_interrupted(
+    job_id: str, token: Optional[object] = None, *, fire_owner: Optional[str] = None,
+) -> bool:
     """Non-destructive peek: has shutdown marked THIS execution interrupted? Used before deciding
     what to deliver; does not clear the flag (the authoritative pre-``last_status`` check needs it).
-    ``token`` scopes to one execution so a fresh run reusing the job ID isn't poisoned."""
+    ``token`` (or ``fire_owner`` looked up in ``_running_fire_owners``) scopes to one execution so
+    a fresh run reusing the job ID isn't poisoned."""
     key = _inflight_key(job_id)
     with _running_lock:
         if token is not None and token in _interrupted_job_ids:
             return True
+        if fire_owner is not None:
+            for tok, (owner, _home) in _running_fire_owners.get(key, {}).items():
+                if owner == fire_owner and tok in _interrupted_job_ids:
+                    return True
         return key in _interrupted_job_ids
 
 
@@ -2800,13 +2818,19 @@ def run_job(
     _audit: Optional[_FireAudit] = None
     _worker_state: dict = {}
     _run_interrupted = False
+    _claim = job.get("fire_claim")
+    _fire_owner: Optional[str] = (
+        str(_claim.get("by") or "") or None if isinstance(_claim, dict) else None
+    )
+    _monitor_reg_key: Optional[tuple[tuple, Optional[str]]] = None
     scope = None
 
     def _detect_run_interrupted() -> bool:
         return (
             _run_interrupted
+            or bool(job.get("_run_interrupted"))
             or bool(_worker_state.get("interrupted"))
-            or _is_interrupted(job_id)
+            or _is_interrupted(job_id, fire_owner=_fire_owner)
             or (cancel_event is not None and cancel_event.is_set())
         )
 
@@ -2815,6 +2839,10 @@ def run_job(
         if early is not None:
             _stamp_early_owner_session_title(owner_execution, job_id, job_name)
             return early
+        if "_monitor_rollback" in job:
+            _monitor_reg_key = (_inflight_key(job_id), _fire_owner)
+            with _running_lock:
+                _running_monitor_jobs[_monitor_reg_key] = job
         from run_agent import AIAgent
 
         logger.info("Running job '%s' (ID: %s)", job_name, job_id)
@@ -2939,6 +2967,10 @@ def run_job(
         return False, output, "", error_msg
 
     finally:
+        if _monitor_reg_key is not None:
+            with _running_lock:
+                if _running_monitor_jobs.get(_monitor_reg_key) is job:
+                    _running_monitor_jobs.pop(_monitor_reg_key, None)
         _was_interrupted = _detect_run_interrupted()
         if _was_interrupted:
             job["_run_interrupted"] = True
