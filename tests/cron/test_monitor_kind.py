@@ -576,3 +576,190 @@ def test_resolve_cron_max_iterations_hierarchy_and_negative_control():
     # Negative control: non-positive (<= 0) or boolean values must fall through to the next positive ceiling, never sys.maxsize
     assert _resolve_cron_max_iterations({"max_iterations": -5}, {"cron": {"max_iterations": 0}, "agent": {"max_turns": 120}}) == 120
     assert _resolve_cron_max_iterations({"max_iterations": False}, cfg) == 35
+
+
+# ---------------------------------------------------------------------------
+# Bounded monitor_state rollback on interrupted / max_iterations handoff (F-A2)
+# ---------------------------------------------------------------------------
+
+
+def _install_configurable_agent_stubs(monkeypatch, observed: dict, on_run):
+    """Like _install_agent_stubs, but lets each test control what run_conversation returns/raises."""
+    _install_agent_stubs(monkeypatch, observed)
+    fake_mod = sys.modules["run_agent"]
+    orig_cls = fake_mod.AIAgent
+
+    class ConfigurableFakeAgent(orig_cls):
+        def run_conversation(self, prompt, *_a, **_kw):
+            observed["agent_runs"] += 1
+            observed["prompts"].append(prompt)
+            return on_run(observed["agent_runs"], prompt)
+
+    fake_mod.AIAgent = ConfigurableFakeAgent
+
+
+def test_monitor_bounded_rollback_interrupted_refires_and_caps_at_two(hermes_env, monkeypatch):
+    """An interrupted monitor-gated run rolls back monitor_state so the next tick re-fires,
+    capped at MAX_CONSECUTIVE_ROLLBACKS_PER_HASH (=2); a third consecutive interrupt on the same
+    output leaves the hash persisted so the fourth tick stays suppressed, and a new output resets."""
+    from cron.jobs import get_job
+    from cron.monitor import MAX_CONSECUTIVE_ROLLBACKS_PER_HASH, hash_monitor_output
+    from cron.scheduler import SILENT_MARKER, run_job
+
+    assert MAX_CONSECUTIVE_ROLLBACKS_PER_HASH == 2
+
+    # Establish baseline ("state A") with a normal successful run.
+    job = _make_monitor_job(hermes_env, "echo 'state A'\n")
+    observed: dict = {}
+    mode = {"behavior": "ok"}
+
+    def _on_run(_n, _prompt):
+        if mode["behavior"] == "interrupted":
+            return {"interrupted": True, "completed": False, "final_response": "", "messages": []}
+        return {"final_response": "agent done", "messages": []}
+
+    _install_configurable_agent_stubs(monkeypatch, observed, _on_run)
+    ok, _doc, _final, err = run_job(job)
+    assert ok is True and err is None and observed["agent_runs"] == 1
+    hash_a = hash_monitor_output("state A")
+    hash_b = hash_monitor_output("state B")
+    assert get_job(job["id"])["monitor_state"]["last_output_hash"] == hash_a
+
+    # Change output to "state B" and interrupt runs 1, 2, 3.
+    _write_script(hermes_env, "mon.sh", "echo 'state B'\n")
+    mode["behavior"] = "interrupted"
+
+    # Attempt 1 interrupted -> rolls back to hash_a with rollback_count=1.
+    ok, _doc, _final, _err = run_job(get_job(job["id"]))
+    assert ok is False and observed["agent_runs"] == 2
+    st1 = get_job(job["id"])["monitor_state"]
+    assert st1["last_output_hash"] == hash_a
+    assert st1["rollback_hash"] == hash_b
+    assert st1["rollback_count"] == 1
+
+    # Attempt 2 re-fires on next tick, interrupted -> rolls back to hash_a with rollback_count=2.
+    ok, _doc, _final, _err = run_job(get_job(job["id"]))
+    assert ok is False and observed["agent_runs"] == 3
+    st2 = get_job(job["id"])["monitor_state"]
+    assert st2["last_output_hash"] == hash_a
+    assert st2["rollback_hash"] == hash_b
+    assert st2["rollback_count"] == 2
+
+    # Attempt 3 re-fires, interrupted -> rollback cap reached; hash_b stays persisted.
+    ok, _doc, _final, _err = run_job(get_job(job["id"]))
+    assert ok is False and observed["agent_runs"] == 4
+    st3 = get_job(job["id"])["monitor_state"]
+    assert st3["last_output_hash"] == hash_b
+
+    # Tick 4 with unchanged "state B" -> stays suppressed (no 5th LLM run).
+    ok, _doc, final, err = run_job(get_job(job["id"]))
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 4
+
+    # Tick 5 with NEW output "state C" -> gets a fresh rollback budget.
+    _write_script(hermes_env, "mon.sh", "echo 'state C'\n")
+    hash_c = hash_monitor_output("state C")
+    ok, _doc, _final, _err = run_job(get_job(job["id"]))
+    assert ok is False and observed["agent_runs"] == 5
+    st5 = get_job(job["id"])["monitor_state"]
+    assert st5["last_output_hash"] == hash_b
+    assert st5["rollback_hash"] == hash_c
+    assert st5["rollback_count"] == 1
+
+
+def test_monitor_bounded_rollback_max_iteration_handoff_refires_and_caps(hermes_env, monkeypatch):
+    """A max-iteration handoff rolls back monitor_state up to twice for the same output hash,
+    then suppresses on the third consecutive handoff for that unchanged output."""
+    from cron.jobs import get_job
+    from cron.monitor import hash_monitor_output
+    from cron.scheduler import SILENT_MARKER, run_job
+
+    job = _make_monitor_job(hermes_env, "echo 'task 1'\n")
+    observed: dict = {}
+
+    def _on_run(_n, _prompt):
+        return {
+            "completed": False,
+            "failed": False,
+            "interrupted": False,
+            "turn_exit_reason": "max_iterations_reached(35/35)",
+            "final_response": "Hit iteration cap before finishing.",
+            "messages": [],
+        }
+
+    _install_configurable_agent_stubs(monkeypatch, observed, _on_run)
+    hash_1 = hash_monitor_output("task 1")
+
+    # 1st cap -> rolled back (first_run -> last_output_hash=None, rollback_count=1).
+    ok, _doc, _final, err = run_job(get_job(job["id"]))
+    assert ok is True and err is None and observed["agent_runs"] == 1
+    st1 = get_job(job["id"])["monitor_state"]
+    assert st1["last_output_hash"] is None
+    assert st1["rollback_hash"] == hash_1
+    assert st1["rollback_count"] == 1
+
+    # 2nd cap -> rolled back (rollback_count=2).
+    ok, _doc, _final, err = run_job(get_job(job["id"]))
+    assert ok is True and err is None and observed["agent_runs"] == 2
+    st2 = get_job(job["id"])["monitor_state"]
+    assert st2["last_output_hash"] is None
+    assert st2["rollback_count"] == 2
+
+    # 3rd cap -> cap reached; hash_1 stays persisted.
+    ok, _doc, _final, err = run_job(get_job(job["id"]))
+    assert ok is True and err is None and observed["agent_runs"] == 3
+    st3 = get_job(job["id"])["monitor_state"]
+    assert st3["last_output_hash"] == hash_1
+
+    # 4th tick with unchanged output -> suppressed.
+    ok, _doc, final, err = run_job(get_job(job["id"]))
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 3
+
+
+def test_monitor_ordinary_exception_and_completed_false_do_not_rollback(hermes_env, monkeypatch):
+    """Negative polarity: ordinary exceptions and generic completed=False failures must NOT
+    roll back monitor_state, preserving the anti-retry-storm safeguard across all monitor jobs."""
+    from cron.jobs import get_job
+    from cron.monitor import hash_monitor_output
+    from cron.scheduler import SILENT_MARKER, run_job
+
+    # Case 1: ordinary exception raised during run_conversation.
+    job = _make_monitor_job(hermes_env, "echo 'bad payload 1'\n")
+    observed: dict = {}
+    mode = {"behavior": "exc"}
+
+    def _on_run(_n, _prompt):
+        if mode["behavior"] == "exc":
+            raise RuntimeError("broken connector 500")
+        return {
+            "completed": False,
+            "failed": False,
+            "interrupted": False,
+            "turn_exit_reason": "provider_error",
+            "final_response": "upstream error",
+            "messages": [],
+        }
+
+    _install_configurable_agent_stubs(monkeypatch, observed, _on_run)
+    ok, _doc, _final, err = run_job(get_job(job["id"]))
+    assert ok is False and "broken connector 500" in (err or "")
+    assert observed["agent_runs"] == 1
+    assert get_job(job["id"])["monitor_state"]["last_output_hash"] == hash_monitor_output("bad payload 1")
+
+    # Next tick with same output must stay suppressed (no re-fire).
+    ok, _doc, final, err = run_job(get_job(job["id"]))
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 1
+
+    # Case 2: generic completed=False (not interrupted, not max_iterations_reached).
+    _write_script(hermes_env, "mon.sh", "echo 'bad payload 2'\n")
+    mode["behavior"] = "completed_false"
+    ok, _doc, _final, err = run_job(get_job(job["id"]))
+    assert ok is False and observed["agent_runs"] == 2
+    assert get_job(job["id"])["monitor_state"]["last_output_hash"] == hash_monitor_output("bad payload 2")
+
+    # Next tick with same output must also stay suppressed (no re-fire).
+    ok, _doc, final, err = run_job(get_job(job["id"]))
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 2

@@ -2097,6 +2097,8 @@ def _run_agent_with_watchdog(
     def _abort_if_fire_claim_lost() -> None:
         if cancel_event is None or not cancel_event.is_set():
             return
+        if worker_state is not None:
+            worker_state["interrupted"] = True
         reason = cancel_reason(cancel_event)
         if agent is not None and hasattr(agent, "interrupt"):
             agent.interrupt(f"Cron run stopped: {reason}")
@@ -2281,7 +2283,7 @@ def _stamp_early_owner_session_title(owner_execution, job_id: str, job_name: str
 
 
 def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_session_id: str,
-                           workdir: Optional[str] = None) -> None:
+                           workdir: Optional[str] = None, *, interrupted: bool = False) -> None:
     """Title, classify, end and release the cron session after the agent turn has returned. ``session_db`` is
     the run's storage interface handle; the row writes go through its repositories."""
     # Bound every DB op so storage failure cannot hold the dispatch guard.
@@ -2349,18 +2351,21 @@ def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_s
     # SessionLifecycleStatus — keep the tuple below in sync when it grows) downgrades the booking: an unknown value (newer classifier shape, test doubles) keeps the
     # historical reason, and so does a failed probe — the booking itself is FAIL-OPEN on probe errors,
     # because classification is best-effort metadata and must not mislabel a healthy run.
-    _end_reason = "cron_complete"
-    try:
-        _status = _sessions.lifecycle_statuses([_final_cron_session_id]).get(_final_cron_session_id)
-        _lifecycle = _status.value if _status is not None else None
-        if _lifecycle in ("interrupted", "error", "empty"):
-            _end_reason = "cron_incomplete_no_output"
-            logger.warning(
-                "Job '%s': session ended without a final assistant "
-                "message (lifecycle=%s) — booking run as %s",
-                job_id, _lifecycle, _end_reason)
-    except (Exception, KeyboardInterrupt) as e:
-        logger.debug("Job '%s': session lifecycle classification failed: %s", job_id, e)
+    if interrupted:
+        _end_reason = "cron_interrupted"
+    else:
+        _end_reason = "cron_complete"
+        try:
+            _status = _sessions.lifecycle_statuses([_final_cron_session_id]).get(_final_cron_session_id)
+            _lifecycle = _status.value if _status is not None else None
+            if _lifecycle in ("interrupted", "error", "empty"):
+                _end_reason = "cron_incomplete_no_output"
+                logger.warning(
+                    "Job '%s': session ended without a final assistant "
+                    "message (lifecycle=%s) — booking run as %s",
+                    job_id, _lifecycle, _end_reason)
+        except (Exception, KeyboardInterrupt) as e:
+            logger.debug("Job '%s': session lifecycle classification failed: %s", job_id, e)
     # Stamp the job's workdir on the row BEFORE end_session (title-write ordering, #50536): the
     # sidebar groups by cwd prefix and nothing else writes a cron row's cwd (#108205).
     if workdir:
@@ -2794,7 +2799,17 @@ def run_job(
     _session_db = None
     _audit: Optional[_FireAudit] = None
     _worker_state: dict = {}
+    _run_interrupted = False
     scope = None
+
+    def _detect_run_interrupted() -> bool:
+        return (
+            _run_interrupted
+            or bool(_worker_state.get("interrupted"))
+            or _is_interrupted(job_id)
+            or (cancel_event is not None and cancel_event.is_set())
+        )
+
     try:
         early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
         if early is not None:
@@ -2835,6 +2850,8 @@ def run_job(
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
+        if result.get("interrupted") is True:
+            _run_interrupted = True
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
@@ -2851,9 +2868,21 @@ def run_job(
                 from cron.monitor import rollback_monitor_state
                 rollback_monitor_state(job)
             _ping_hc_deadman_slugs(job)
+        elif is_max_iteration_handoff(result) or _detect_run_interrupted():
+            if _detect_run_interrupted():
+                _run_interrupted = True
+                job["_run_interrupted"] = True
+            with contextlib.suppress(Exception):
+                from cron.monitor import rollback_monitor_state
+                rollback_monitor_state(job, bounded=True)
+            if (
+                not _run_interrupted
+                and _cron_failure_marker_error(final_response) is None
+            ):
+                _ping_hc_deadman_slugs(job)
         elif (
             not result.get("interrupted")
-            and (result.get("completed", True) is not False or is_max_iteration_handoff(result))
+            and result.get("completed", True) is not False
             and _cron_failure_marker_error(final_response) is None
         ):
             _ping_hc_deadman_slugs(job)
@@ -2875,6 +2904,12 @@ def run_job(
             # Preparation exceptions historically propagate to the owner, rather than becoming
             # a scheduler result. The finally still owns the admission row's end attempt.
             raise
+        if _detect_run_interrupted():
+            _run_interrupted = True
+            job["_run_interrupted"] = True
+            with contextlib.suppress(Exception):
+                from cron.monitor import rollback_monitor_state
+                rollback_monitor_state(job, bounded=True)
         from storage_user_copy import error_type_name
         error_msg = f"{error_type_name(e)}: {e!s}"
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
@@ -2904,9 +2939,13 @@ def run_job(
         return False, output, "", error_msg
 
     finally:
+        _was_interrupted = _detect_run_interrupted()
+        if _was_interrupted:
+            job["_run_interrupted"] = True
         from cron.scheduler_session_cleanup import finish_cron_run
         finish_cron_run(job, job_name, _cron_session_id, owner_execution, scope, _session_db,
-                        agent, _worker_state.get("future"), defer_agent_teardown)
+                        agent, _worker_state.get("future"), defer_agent_teardown,
+                        interrupted=_was_interrupted)
 
 
 def _teardown_cron_agent(

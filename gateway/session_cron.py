@@ -358,7 +358,11 @@ async def execute(authority, ref, row, policy):
         # Early exits inside run_job (wakeAgent=false, monitor skip, or preflight block) return before
         # opening _session_db, leaving the session row committed by submit() with ended_at IS NULL.
         if not (not result[0] and str(result[3] or '').startswith('Job timed out after ')):
-            _end_reason = 'cron_complete' if result[0] else 'cron_incomplete_no_output'
+            _end_reason = (
+                'cron_interrupted'
+                if (not result[0] and (stop.is_set() or job.get('_run_interrupted')))
+                else ('cron_complete' if result[0] else 'cron_incomplete_no_output')
+            )
             _db = getattr(authority, 'db', None)
             if _db is not None and hasattr(_db, 'end_session'):
                 await asyncio.to_thread(_db.end_session, ref.session_id, _end_reason)

@@ -152,3 +152,165 @@ def test_classification_probe_failure_keeps_historical_reason(monkeypatch, tmp_p
 
     reasons = [reason for _sid, reason in instances[0].ended]
     assert reasons == ["cron_complete"]
+
+
+def test_interrupted_run_books_cron_interrupted(monkeypatch, tmp_path):
+    """An interrupted cron run (result['interrupted']=True or cancel_event set) must book
+    end_reason='cron_interrupted' rather than 'cron_complete' or 'cron_incomplete_no_output'."""
+    import threading
+    import run_agent
+    from persistence_assembly import profile_scope
+
+    class _InterruptedCronAgent(_FakeCronAgent):
+        def run_conversation(self, prompt, *, task_id):
+            return {
+                "completed": False,
+                "failed": False,
+                "interrupted": True,
+                "final_response": "",
+                "turn_exit_reason": "interrupted",
+            }
+
+    db = _RecordingStore()
+    owner = SimpleNamespace(
+        persistence=SimpleNamespace(
+            scope=profile_scope(home=tmp_path),
+            serves_same_store=lambda _store: True,
+        )
+    )
+    monkeypatch.setattr("persistence_assembly.open_persistence", lambda _scope, eager=False: db)
+    monkeypatch.setattr(run_agent, "AIAgent", _InterruptedCronAgent)
+    monkeypatch.setattr("hermes_constants.resolve_reasoning_config", lambda *_a, **_k: None)
+    monkeypatch.setenv("HERMES_TEST_RUNTIME_KEY", "unused-placeholder")
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        lambda **_kw: {
+            "api_key": os.environ.get("HERMES_TEST_RUNTIME_KEY", ""),
+            "base_url": None,
+            "provider": "test-provider",
+            "api_mode": None,
+            "command": None,
+            "args": None,
+        },
+    )
+    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr(cron_scheduler, "_get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(cron_scheduler, "get_fallback_chain", lambda _cfg: [])
+    monkeypatch.setattr(cron_scheduler, "_guard_job_credential_exfil", lambda _job: None)
+
+    job = {
+        "id": "verify-interrupted",
+        "name": "InterruptedVerification",
+        "prompt": "Do the thing",
+        "schedule_display": "manual",
+    }
+    token = session_cron._execution.set((owner, "verify-int-session", "verify-interrupted", "verify-int-fire"))
+    try:
+        result = cron_scheduler.run_job(job, execution_id="verify-int-fire", cancel_event=threading.Event())
+    finally:
+        session_cron._execution.reset(token)
+
+    assert result[0] is False
+    assert job.get("_run_interrupted") is True
+    assert db.ended == [("verify-int-session", "cron_interrupted")]
+
+
+def test_cancel_event_books_cron_interrupted_and_session_cron_fallback(monkeypatch, tmp_path):
+    """F-A5: a cancel_event-triggered stop (gateway shutdown/restart) marks _run_interrupted and
+    books 'cron_interrupted' both in _finalize_cron_session and in gateway/session_cron.py."""
+    import asyncio
+    import threading
+    import run_agent
+    from persistence_assembly import profile_scope
+
+    cancel_ev = threading.Event()
+
+    class _SlowCancelledAgent(_FakeCronAgent):
+        def run_conversation(self, prompt, *, task_id):
+            cancel_ev.set()
+            return {
+                "completed": True,
+                "failed": False,
+                "interrupted": False,
+                "final_response": "partial",
+                "turn_exit_reason": "",
+            }
+
+    db = _RecordingStore()
+    owner = SimpleNamespace(
+        persistence=SimpleNamespace(
+            scope=profile_scope(home=tmp_path),
+            serves_same_store=lambda _store: True,
+        )
+    )
+    monkeypatch.setattr("persistence_assembly.open_persistence", lambda _scope, eager=False: db)
+    monkeypatch.setattr(run_agent, "AIAgent", _SlowCancelledAgent)
+    monkeypatch.setattr("hermes_constants.resolve_reasoning_config", lambda *_a, **_k: None)
+    monkeypatch.setenv("HERMES_TEST_RUNTIME_KEY", "unused-placeholder")
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        lambda **_kw: {
+            "api_key": os.environ.get("HERMES_TEST_RUNTIME_KEY", ""),
+            "base_url": None,
+            "provider": "test-provider",
+            "api_mode": None,
+            "command": None,
+            "args": None,
+        },
+    )
+    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr(cron_scheduler, "_get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(cron_scheduler, "get_fallback_chain", lambda _cfg: [])
+    monkeypatch.setattr(cron_scheduler, "_guard_job_credential_exfil", lambda _job: None)
+
+    job = {
+        "id": "verify-cancel",
+        "name": "CancelVerification",
+        "prompt": "Do the thing",
+        "schedule_display": "manual",
+    }
+    token = session_cron._execution.set((owner, "verify-cancel-session", "verify-cancel", "verify-cancel-fire"))
+    try:
+        cron_scheduler.run_job(job, execution_id="verify-cancel-fire", cancel_event=cancel_ev)
+    finally:
+        session_cron._execution.reset(token)
+
+    assert job.get("_run_interrupted") is True
+    assert db.ended == [("verify-cancel-session", "cron_interrupted")]
+
+    # Verify gateway/session_cron.py fallback also chooses 'cron_interrupted' when job['_run_interrupted'] is set.
+    import json
+    ended_fallback: list[tuple[str, str]] = []
+
+    class _FakeAuthority:
+        db = SimpleNamespace(end_session=lambda sid, reason: ended_fallback.append((sid, reason)))
+        persistence = SimpleNamespace(scope=profile_scope(home=tmp_path))
+        sessions = {"fallback-int-sid": SimpleNamespace(source=SimpleNamespace(user_id="u1"))}
+        pending_results: dict = {}
+
+    def _fake_run_job(j, **_kw):
+        j["_run_interrupted"] = True
+        return (False, "", "", "interrupted")
+
+    monkeypatch.setattr("cron.scheduler.run_job", _fake_run_job)
+    monkeypatch.setattr(session_cron, "_ensure_fresh_cron_modules", lambda: None)
+
+    ref = SimpleNamespace(session_id="fallback-int-sid")
+    row = {
+        "admission_id": "adm-1",
+        "request_id": "fire-1",
+        "principal_id": "u1",
+        "payload": {"text": ""},
+        "owner_epoch": 1,
+        "generation": 1,
+    }
+    policy = SimpleNamespace(
+        request_json=json.dumps({
+            "cron_job": {"id": "j1", "name": "j1", "prompt": "p"},
+            "request_id": "fire-1",
+            "extra_prompt": None,
+        })
+    )
+    with pytest.raises(RuntimeError, match="interrupted"):
+        asyncio.run(session_cron.execute(_FakeAuthority(), ref, row, policy))
+    assert ended_fallback == [("fallback-int-sid", "cron_interrupted")]

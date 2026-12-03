@@ -16,7 +16,7 @@ import difflib
 import hashlib
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,7 @@ MAX_OUTPUT_CHARS = 8000
 URL_TIMEOUT_SECONDS = 30
 MAX_URL_BYTES = 262_144  # 256 KiB
 MAX_URL_REDIRECTS = 5
+MAX_CONSECUTIVE_ROLLBACKS_PER_HASH = 2
 
 _SNAPSHOT_FILENAME = "monitor_last_output.txt"
 
@@ -230,23 +231,64 @@ def check_monitor(job: dict) -> MonitorOutcome:
             f"### Diff (previous → current)\n\n```diff\n{diff}\n```\n\n" + current
         )
 
-    job["_monitor_rollback"] = (prev_state, old_output, first_run)
+    job["_monitor_rollback"] = (prev_state, old_output, first_run, new_hash)
     _persist_monitor_state(job_id, new_hash, output)
     return MonitorOutcome(ok=True, changed=True, first_run=first_run, context_block=context_block)
 
 
-def rollback_monitor_state(job: dict) -> None:
-    """Restore pre-tick monitor_state and snapshot when an LLM cron turn is suppressed
-    (e.g. by realtime_spend_breaker) so the detected diff is re-evaluated on the next tick."""
+def rollback_monitor_state(job: dict, *, bounded: bool = False) -> bool:
+    """Restore pre-tick monitor_state and snapshot so the detected diff is re-evaluated on the next
+    tick.
+
+    Unbounded (default): used for pre-execution suppressions (e.g. ``realtime_spend_breaker``) that
+    never spent an LLM turn.
+    Bounded (``bounded=True``): used for transient incomplete runs (``interrupted`` /
+    ``max_iterations`` handoffs). Allows at most ``MAX_CONSECUTIVE_ROLLBACKS_PER_HASH`` consecutive
+    rollbacks for the same output hash (tracked in ``monitor_state``); once capped, leaves the new
+    hash persisted so subsequent unchanged ticks stay suppressed. Returns True iff rolled back."""
     if not isinstance(job, dict):
-        return
+        return False
     rb = job.pop("_monitor_rollback", None)
     if not rb:
-        return
+        return False
     job_id = str(job.get("id") or "")
     if not job_id:
-        return
-    prev_state, old_output, first_run = rb
+        return False
+    if len(rb) == 4:
+        prev_state, old_output, first_run, rolled_hash = rb
+    else:
+        prev_state, old_output, first_run = rb
+        rolled_hash = None
+    if bounded:
+        prior_count = 0
+        if (
+            isinstance(prev_state, dict)
+            and rolled_hash
+            and prev_state.get("rollback_hash") == rolled_hash
+        ):
+            try:
+                prior_count = int(prev_state.get("rollback_count") or 0)
+            except (TypeError, ValueError):
+                prior_count = 0
+        if prior_count >= MAX_CONSECUTIVE_ROLLBACKS_PER_HASH:
+            logger.warning(
+                "Monitor: rollback cap (%d/%d) reached for job %r hash %s — keeping hash persisted",
+                prior_count,
+                MAX_CONSECUTIVE_ROLLBACKS_PER_HASH,
+                job_id,
+                (rolled_hash or "")[:12],
+            )
+            return False
+        restored_state: Optional[dict[str, Any]] = (
+            dict(prev_state)
+            if isinstance(prev_state, dict)
+            else {"last_output_hash": None}
+        )
+        if rolled_hash:
+            restored_state["rollback_hash"] = rolled_hash
+            restored_state["rollback_count"] = prior_count + 1
+    else:
+        restored_state = prev_state
     try:
         if first_run:
             path = _snapshot_path(job_id)
@@ -256,9 +298,12 @@ def rollback_monitor_state(job: dict) -> None:
             _write_last_output(job_id, old_output)
         from cron.jobs import update_job
 
-        update_job(job_id, {"monitor_state": prev_state})
+        update_job(job_id, {"monitor_state": restored_state})
+        job["monitor_state"] = restored_state
+        return True
     except Exception as exc:
         logger.warning("Monitor: failed to roll back state for %r: %s", job_id, exc)
+        return False
 
 
 def _persist_monitor_state(job_id: str, new_hash: str, output: str) -> None:
