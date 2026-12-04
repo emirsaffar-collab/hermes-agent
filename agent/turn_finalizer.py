@@ -696,6 +696,15 @@ def finalize_turn(
         )
     ):
         final_response = "[SILENT]"
+    elif (
+        str(_turn_exit_reason or "").startswith("realtime_spend_breaker:")
+        and not final_response
+    ):
+        _breaker_detail = str(_turn_exit_reason).split(":", 1)[1].strip()
+        final_response = (
+            f"Paused by realtime AI spend breaker ({_breaker_detail}). "
+            "Do not resend — approve a budget override or wait for the spend window to reset."
+        )
 
     # A non-interrupted turn that fell out of the loop after a tool result, with no
     # follow-up assistant text, is the Desktop/TUI "silent stop" (#55316, #54756): the

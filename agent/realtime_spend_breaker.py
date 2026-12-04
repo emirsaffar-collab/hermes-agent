@@ -1120,7 +1120,7 @@ def get_realtime_spend_summary(now: float | None = None) -> dict[str, Any]:
             cur.execute(
                 """
                 SELECT COUNT(*), COALESCE(SUM(net_eur), 0.0),
-                       COALESCE(SUM(CASE WHEN source NOT IN ('desktop', 'mobile', 'tui', 'tui_gateway', 'gui', 'web', 'cli', 'interactive', 'log_tail') THEN net_eur ELSE 0.0 END), 0.0),
+                       COALESCE(SUM(CASE WHEN source NOT IN ('desktop', 'mobile', 'tui', 'tui_gateway', 'gui', 'web', 'cli', 'interactive', 'google_chat', 'log_tail') THEN net_eur ELSE 0.0 END), 0.0),
                        COALESCE(SUM(CASE WHEN source = 'cron' OR (source = 'background_review' AND (session_id LIKE 'local-%' OR session_id LIKE 'cron%')) THEN net_eur ELSE 0.0 END), 0.0),
                        COALESCE(SUM(uncached_in), 0), COALESCE(SUM(cached_in), 0),
                        COALESCE(SUM(cache_reset), 0)
@@ -1314,11 +1314,11 @@ def evaluate_realtime_spend_breaker(
     src = (source or "unknown").strip().lower()
     p_src = (parent_source or "").strip().lower()
     p_sid = (parent_session_id or "").strip()
-    _interactive_surfaces = ("desktop", "mobile", "tui", "tui_gateway", "gui", "web", "cli", "interactive")
+    _interactive_surfaces = ("desktop", "mobile", "tui", "tui_gateway", "gui", "web", "cli", "interactive", "google_chat")
     is_interactive = src in _interactive_surfaces
     is_interactive_subagent = (
         src == "subagent"
-        and p_src in ("desktop", "mobile", "tui", "tui_gateway", "gui", "web")
+        and p_src in ("desktop", "mobile", "tui", "tui_gateway", "gui", "web", "google_chat")
         and bool(p_sid)
     )
     is_tier0 = is_tier0_critical_cron(job_name, session_id)
@@ -1360,7 +1360,7 @@ def evaluate_realtime_spend_breaker(
                     p_src = str(p_row[0]).strip().lower()
             is_interactive_subagent = (
                 src == "subagent"
-                and p_src in ("desktop", "mobile", "tui", "tui_gateway", "gui", "web")
+                and p_src in ("desktop", "mobile", "tui", "tui_gateway", "gui", "web", "google_chat")
                 and bool(p_sid)
                 and not p_sid.lower().startswith("cron_")
             )

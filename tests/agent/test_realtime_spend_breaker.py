@@ -1980,6 +1980,157 @@ def test_interactive_subagent_parallel_errors_decoupled_from_tier3_and_stall_har
     assert dec.code == "auth_wall_failure_halt"
 
 
+def test_google_chat_is_interactive_and_surfaces_explicit_breaker_notice(tmp_path, monkeypatch):
+    from agent.turn_finalizer import finalize_turn
+
+    db_file = tmp_path / "ai-spend-realtime.db"
+    status_file = tmp_path / "ai-cost-realtime-status.json"
+    monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
+    monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+
+    # Push non-interactive daily spend above Tier-3 hard cap (€195) via cron calls.
+    for i in range(260):
+        rsb.record_realtime_llm_call(
+            session_id=f"cron_heavy_{i}",
+            source="cron",
+            provider="vertex",
+            model="google/gemini-4-neon",
+            prompt_tokens=200_000,
+            uncached_input_tokens=200_000,
+            cache_read_tokens=0,
+            output_tokens=25_000,
+            request_id=f"rid_cron_heavy_{i}",
+        )
+    # Record a google_chat call and confirm it does NOT inflate non-interactive spend.
+    summary_before = rsb.get_realtime_spend_summary()
+    assert summary_before["net_eur_today_non_interactive"] >= rsb.TIER3_DAILY_HARD_CAP_EUR
+    rsb.record_realtime_llm_call(
+        session_id="gchat_dm_2quUcaAAAAE",
+        source="google_chat",
+        provider="vertex",
+        model="google/gemini-4-neon",
+        prompt_tokens=100_000,
+        uncached_input_tokens=100_000,
+        cache_read_tokens=0,
+        output_tokens=10_000,
+        request_id="rid_gchat_1",
+    )
+    summary_after = rsb.get_realtime_spend_summary()
+    assert summary_after["net_eur_today_non_interactive"] == summary_before["net_eur_today_non_interactive"]
+
+    # Interactive google_chat DM MUST be allowed even when Tier-3 non-interactive cap is tripped.
+    v_gchat = rsb.evaluate_realtime_spend_breaker(
+        session_id="gchat_dm_2quUcaAAAAE",
+        source="google_chat",
+        model="google/gemini-4-neon",
+        provider="vertex",
+    )
+    assert v_gchat["allowed"] is True, f"google_chat wrongly blocked: {v_gchat}"
+
+    # Non-interactive cron MUST still be blocked by Tier-3 daily hard cap.
+    v_cron = rsb.evaluate_realtime_spend_breaker(
+        session_id="cron_new_job",
+        source="cron",
+        job_name="atlas-watchdog",
+        model="google/gemini-4-neon",
+        provider="vertex",
+    )
+    assert v_cron["allowed"] is False
+    assert "tier3_daily_hard_cap" in v_cron["reason"]
+
+    # Interactive google_chat turn that DOES trip a breaker must return explicit copy (never empty -> "Send it again").
+    class _DummyInteractiveAgent:
+        platform = "google_chat"
+        cron_job_name = None
+        session_id = "gchat_dm_2quUcaAAAAE"
+        max_iterations = 20
+        iteration_budget = type("B", (), {"used": 1, "max_total": 20, "remaining": 19})()
+        context_compressor = type("C", (), {"last_prompt_tokens": 1000})()
+        _current_streamed_assistant_text = ""
+        _preflight_display_shown = False
+        _turn_origin = None
+        _interrupt_requested = False
+        _interrupt_message = None
+        _tool_guardrail_halt_decision = None
+        _response_was_previewed = False
+        _skill_nudge_interval = 0
+        _iters_since_skill = 0
+        session_input_tokens = 0
+        session_output_tokens = 0
+        session_cache_read_tokens = 0
+        session_cache_write_tokens = 0
+        session_reasoning_tokens = 0
+        session_prompt_tokens = 0
+        session_completion_tokens = 0
+        session_total_tokens = 0
+        session_estimated_cost_usd = 0.0
+        session_cost_status = "ok"
+        session_cost_source = "stub"
+        model = "google/gemini-4-neon"
+        provider = "vertex"
+        base_url = "https://aiplatform.googleapis.com"
+        quiet_mode = True
+        _ephemeral_system_prompt = ""
+        _last_usage = {}
+        _deferred_title_upgrade = None
+        session_db = None
+
+        def _save_trajectory(self, *a, **kw):
+            pass
+
+        def _cleanup_task_resources(self, *a, **kw):
+            pass
+
+        def _drop_trailing_empty_response_scaffolding(self, *a, **kw):
+            pass
+
+        def _persist_session(self, *a, **kw):
+            return None
+
+        def _emit_status(self, *a, **kw):
+            pass
+
+        def _safe_print(self, *a, **kw):
+            pass
+
+        def _file_mutation_verifier_enabled(self):
+            return False
+
+        def _turn_completion_explainer_enabled(self):
+            return False
+
+        def _drain_pending_steer(self):
+            return None
+
+        def clear_interrupt(self):
+            pass
+
+        def _sync_external_memory_for_turn(self, **kw):
+            pass
+
+    messages = [{"role": "user", "content": "status"}]
+    res = finalize_turn(
+        _DummyInteractiveAgent(),
+        final_response=None,
+        api_call_count=1,
+        interrupted=False,
+        failed=False,
+        messages=messages,
+        conversation_history=None,
+        effective_task_id="t_gchat",
+        turn_id="turn_gchat",
+        user_message="status",
+        original_user_message="status",
+        _should_review_memory=False,
+        _turn_exit_reason="realtime_spend_breaker:tier3_daily_hard_cap (pool today €200.00 >= €195.00)",
+    )
+    assert res["final_response"], "interactive spend-breaker exit must not return empty final_response"
+    assert res["final_response"] != "[SILENT]"
+    assert "spend breaker" in res["final_response"].lower()
+    assert "send it again" not in res["final_response"].lower()
+
+
+
 
 
 
