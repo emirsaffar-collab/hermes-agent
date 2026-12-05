@@ -22,10 +22,9 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
-from tools.tts_tool_delivery import (
+from speech.synthesis.delivery import (
     _ffmpeg_run, _origin, _remove_quietly, _section, _wrap_pcm_as_wav, _write_wav_bytes_as,
 )
-from speech.synthesis.delivery import _origin, _section, _wrap_pcm_as_wav, _write_wav_bytes_as
 from hermes_cli.version_info import hermes_user_agent
 
 logger = logging.getLogger("tools.tts_tool")
