@@ -473,6 +473,7 @@ def settle_unrecovered_error(
         _ladder = auto_recover_after_exhaustion(
             agent, api_error, classified, _retry, messages=messages,
             conversation_history=conversation_history, api_call_count=api_call_count,
+            base_url=_base,
         )
         if _ladder is not None:
             if _ladder["action"] == "continue":

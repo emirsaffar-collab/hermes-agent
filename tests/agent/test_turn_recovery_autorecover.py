@@ -173,7 +173,8 @@ def test_terminal_fallback_429_wraps_back_to_primary_runtime_once():
     """CF-60: when already on the terminal fallback provider (_fallback_activated=True,
     no pending fallback left) and retries exhaust on a 429 (e.g. Vertex TPM quota exhausted),
     settle_unrecovered_error restores the primary runtime once and breaks to restart."""
-    agent = _Agent(fallback_left=False)
+    # cycles=0 isolates the CF-60 single-wrap-back invariant from the bounded 429 ladder tested below.
+    agent = _Agent(fallback_left=False, cycles=0)
     agent._fallback_activated = True
     agent._rate_limited_until = 999999999.0
     restored = []
@@ -471,6 +472,53 @@ def test_merge_assistant_into_carries_reasoning_details_for_appended_tool_calls(
     assert len(prev["reasoning_details"]) == 2
     assert any(d.get("id") == "call_1" for d in prev["reasoning_details"])
     assert "_db_persisted" not in prev
+
+
+def test_rate_limit_429_exhaustion_enters_bounded_ladder_and_respects_exclusions():
+    """RCA 2026-12-05: Vertex DSQ / transient 429 (rate_limit & upstream_rate_limit) with no
+    remaining fallback enters the bounded 5-cycle auto-recovery ladder instead of aborting after
+    api_max_retries, while staying bounded and excluding billing walls and attended free-tier
+    long cooldowns."""
+    # Positive A: Vertex DSQ 429 Resource exhausted enters cycle 1/5
+    v_agent = _Agent(fallback_left=False, cycles=5, platform="desktop")
+    v_agent.provider = "vertex"
+    verdict, retry = _settle(v_agent, _Err(429, "Error code: 429 - Resource exhausted. Please try again later."))
+    assert (verdict.action, verdict.retry_count, retry.auto_recovery_cycles_used) == ("continue", 0, 1)
+    assert len(v_agent.statuses) == 1 and "(cycle 1/5)" in v_agent.statuses[0]
+
+    # Positive B: OpenRouter upstream_rate_limit 429 enters cycle 1/5 when no fallback remains
+    or_agent = _Agent(fallback_left=False, cycles=5, platform="cli")
+    or_agent.provider = "openrouter"
+    upstream_err = _Err(429, "Error code: 429 - Provider returned error")
+    upstream_err.body = {
+        "message": "Provider returned error",
+        "code": 429,
+        "metadata": {"provider_name": "Google", "limit_source": "upstream_provider_shared_pool"},
+    }
+    verdict_or, retry_or = _settle(or_agent, upstream_err)
+    assert (verdict_or.action, verdict_or.retry_count, retry_or.auto_recovery_cycles_used) == ("continue", 0, 1)
+
+    # Bounded: once 5 cycles are spent, 429 returns failed without looping
+    spent = TurnRetryState(primary_recovery_attempted=True, auto_recovery_cycles_used=5)
+    v_spent = _Agent(fallback_left=False, cycles=5)
+    v_spent.provider = "vertex"
+    verdict_spent, _ = _settle(v_spent, _Err(429, "Resource exhausted"), retry=spent)
+    assert verdict_spent.action == "return" and verdict_spent.result == {"failed": True}
+    assert any("gave up after 5 cycles" in s for s in v_spent.statuses)
+
+    # Negative A: billing / hard quota wall on 429 never enters ladder
+    bill_agent = _Agent(fallback_left=False, cycles=5)
+    verdict_bill, retry_bill = _settle(bill_agent, _Err(429, "You exceeded your current quota, please check your plan and billing details"))
+    assert verdict_bill.action == "return" and retry_bill.auto_recovery_cycles_used == 0
+
+    # Negative B: attended free-tier long cooldown must not sit through the ladder
+    free_agent = _Agent(fallback_left=False, cycles=5, platform="desktop")
+    free_agent.provider = "nous"
+    with patch("agent.turn_recovery.free_tier_cooldown_ends_turn", return_value=True):
+        verdict_free, retry_free = _settle(free_agent, _Err(429, "Rate limit exceeded", {"Retry-After": "600"}))
+    assert verdict_free.action == "return" and verdict_free.result == {"failed": True}
+    assert retry_free.auto_recovery_cycles_used == 0
+
 
 
 

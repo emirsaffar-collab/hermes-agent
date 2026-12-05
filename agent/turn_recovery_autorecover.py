@@ -16,9 +16,14 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from agent.error_classifier import TRANSIENT_REASONS
+from agent.error_classifier import FailoverReason, TRANSIENT_REASONS
 
 logger = logging.getLogger("agent.conversation_loop")
+
+_RATE_LIMIT_REASONS = frozenset({FailoverReason.rate_limit, FailoverReason.upstream_rate_limit})
+# Transient transport outages + transient rate-limit / capacity bursts (e.g. Vertex DSQ 429).
+# Kept local to the turn ladder so auxiliary_error_policy's TRANSIENT_REASONS semantics stay unchanged.
+_LADDER_ELIGIBLE_REASONS = TRANSIENT_REASONS | _RATE_LIMIT_REASONS
 
 _LADDER_BASE_DELAY_S = 15.0
 _LADDER_CAP_S = 60.0
@@ -51,12 +56,20 @@ def ladder_wait_seconds(cycle: int, api_error: Any) -> float:
     return jittered_backoff(cycle, base_delay=_LADDER_BASE_DELAY_S, max_delay=_LADDER_CAP_S, jitter_ratio=0.2)
 
 
-def ladder_eligible(agent: Any, classified: Any) -> bool:
-    """True when the ladder may engage: cycles configured, a transient transport verdict (auth, format,
-    policy, billing, overflow ... are deterministic for this request), and no answer text streamed to
-    the user yet (delivered text is never replayed by this path)."""
-    if auto_recovery_cycles(agent) <= 0 or classified.reason not in TRANSIENT_REASONS:
+def ladder_eligible(agent: Any, classified: Any, *, api_error: Any = None, base_url: Any = None) -> bool:
+    """True when the ladder may engage: cycles configured, a retryable transient transport or
+    rate-limit verdict (auth, format, policy, billing, overflow ... are deterministic for this
+    request), not an attended free-tier long cooldown, and no answer text streamed to the user yet
+    (delivered text is never replayed by this path)."""
+    if auto_recovery_cycles(agent) <= 0 or classified.reason not in _LADDER_ELIGIBLE_REASONS:
         return False
+    if not getattr(classified, "retryable", True):
+        return False
+    if classified.reason in _RATE_LIMIT_REASONS and api_error is not None:
+        from agent.turn_recovery import free_tier_cooldown_ends_turn
+        effective_base = base_url if base_url is not None else getattr(agent, "base_url", None)
+        if free_tier_cooldown_ends_turn(agent, api_error, effective_base):
+            return False
     streamed = getattr(agent, "_current_streamed_assistant_text", "") or ""
     return not agent._has_content_after_think_block(streamed)
 
@@ -69,7 +82,7 @@ def ladder_notice(agent: Any, *, wait_s: float, cycle: int, total: int) -> str:
 
 def auto_recover_after_exhaustion(
     agent: Any, api_error: Any, classified: Any, _retry: Any, *, messages: Any,
-    conversation_history: Any, api_call_count: int,
+    conversation_history: Any, api_call_count: int, base_url: Any = None,
 ) -> Optional[dict[str, Any]]:
     """Run one recovery cycle after retries + fallback exhausted. Returns ``{"action": "continue"}``
     when the wait completed (caller zeroes ``retry_count`` and re-enters the retry loop),
@@ -77,7 +90,7 @@ def auto_recover_after_exhaustion(
     "result": …}`` when the user interrupted, and ``None`` when the ladder does not apply or is spent."""
     from agent.turn_recovery import interruptible_backoff_sleep
 
-    if not ladder_eligible(agent, classified):
+    if not ladder_eligible(agent, classified, api_error=api_error, base_url=base_url):
         return None
     total = auto_recovery_cycles(agent)
     used = int(getattr(_retry, "auto_recovery_cycles_used", 0) or 0)
