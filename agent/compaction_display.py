@@ -7,7 +7,7 @@ import re
 from typing import Any, Dict, Optional
 
 from agent.context_compressor import _LEAN_RECOVERY_HEADING, _LEAN_USER_MESSAGES_HEADING, ContextCompressor
-from session_rules.turns import flatten_message_text, is_compaction_summary_message
+from session_rules.turns import flatten_message_text, is_compaction_summary_message, shown_without_replay_frame
 from session_rules.turns import _COMPACTION_INTERNAL_FIELDS
 
 
@@ -22,7 +22,7 @@ def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[
     if not isinstance(message, dict):
         return None
     if not is_compaction_summary_message(message):
-        return message.copy()
+        return shown_without_replay_frame(message, message.copy())
 
     from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND
     projected = ContextCompressor._strip_context_summary_handoff_message(message)
@@ -34,7 +34,7 @@ def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[
     if projected is None:
         return None
 
-    projected = projected.copy()
+    projected = shown_without_replay_frame(message, projected.copy())
     for key in _COMPACTION_INTERNAL_FIELDS:
         projected.pop(key, None)
     # A safety-refused ask embedded in a composite carrier keeps its ``content_refused`` tag through

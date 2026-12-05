@@ -30,6 +30,7 @@ const COMPARED_FIELDS = [
   'recovered',
   'asyncResult',
   'asyncResultKind',
+  'pluginCard',
   'id',
   'role',
   'pending',
@@ -57,7 +58,7 @@ const COMPARED_FIELDS = [
   'durationS'
 ] as const
 
-const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'serverRowSpan', 'submissionId'] as const
+const IGNORED_FIELDS = ['attachmentRefs', 'messageUid', 'parts', 'serverRowSpan', 'submissionId'] as const
 
 // Compile-time check: every ChatMessagePart discriminant must be handled by
 // chatPartsEquivalent. If @assistant-ui adds a new part type, this fails tsc.
@@ -169,6 +170,7 @@ export function chatReactionsEquivalent(a: ChatMessage['reactions'], b: ChatMess
 const FLAG_FIELDS = ['interim', 'queuedTurnStarted', 'continued'] as const
 
 const flagsDiffer = (a: ChatMessage, b: ChatMessage) =>
+  a.pluginCard?.cardId !== b.pluginCard?.cardId ||
   FLAG_FIELDS.some(field => (a[field] ?? false) !== (b[field] ?? false))
 
 // Structured display descriptors — the error card (errorSurface) and the

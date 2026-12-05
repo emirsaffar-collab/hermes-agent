@@ -73,6 +73,9 @@ describe('installRendererAnimationPauseState', () => {
 
   it('pauses continuous decorative animations via Electron hermesDesktop battery IPC on file:// protocol', async () => {
     let batteryListener: ((onBattery: boolean) => void) | null = null
+    const triggerBattery = (onBattery: boolean) => {
+      batteryListener?.(onBattery)
+    }
     const prevDesktop = window.hermesDesktop
     window.hermesDesktop = {
       ...(prevDesktop ?? {}),
@@ -91,10 +94,10 @@ describe('installRendererAnimationPauseState', () => {
       await Promise.resolve()
       expect(document.documentElement.hasAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE)).toBe(true)
 
-      batteryListener?.(false)
+      triggerBattery(false)
       expect(document.documentElement.hasAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE)).toBe(false)
 
-      batteryListener?.(true)
+      triggerBattery(true)
       expect(document.documentElement.hasAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE)).toBe(true)
 
       dispose()

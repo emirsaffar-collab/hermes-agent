@@ -82,7 +82,7 @@ class TestRealProfileBinaryOverride:
         """Drift guard: the real-profile launch path must consult the override (and only fall
         back to chromium_executable). Catches a refactor silently reverting to the real binary."""
         import inspect
-        import tools.browser_session_real_profile as tool
+        import browser.session_real_profile as tool
 
         # Re-pointed 24/10 by the v52 browser refactor: the launch path moved from
         # tools/browser_tool_real_profile._real_profile_cdp (deleted upstream) to

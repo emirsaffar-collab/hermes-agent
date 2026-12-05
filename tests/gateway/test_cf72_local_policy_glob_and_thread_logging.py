@@ -14,11 +14,11 @@ import hermes_logging
 from gateway import run_runtime, session_local_recovery
 from gateway.session_viewer_close import CLOSE_PREFIX
 from persistence.sqlite.gateway import _local_lineage as hermes_state_local
-from tools.thread_context import propagate_context_to_thread
+from tools.context import propagate_context_to_thread
 
 
 def test_boot_receipts_sql_and_moved_receipts_use_glob_and_skip_local_oneshots():
-    assert "m.key GLOB ?" in _authority_local._BOOT_RECEIPTS_SQL
+    assert "m.key GLOB 'gateway.local_policy.v1:*'" in _authority_local._BOOT_RECEIPTS_SQL
     assert "m.key NOT GLOB 'gateway.local_policy.v1:local-*'" in _authority_local._BOOT_RECEIPTS_SQL
     src_moved = inspect.getsource(hermes_state_local.moved_receipts)
     assert "NONDEFAULT_POLICY_WHERE" in src_moved
@@ -54,7 +54,7 @@ def test_boot_receipts_sql_and_moved_receipts_use_glob_and_skip_local_oneshots()
         r[0][len(prefix):]
         for r in conn.execute(
             _authority_local._BOOT_RECEIPTS_SQL,
-            (prefix + "*", start, CLOSE_PREFIX, start),
+            (start, CLOSE_PREFIX, start),
         )
     ]
     assert rows == ["20261110_014015_008491"]

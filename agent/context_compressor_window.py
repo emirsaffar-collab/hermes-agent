@@ -48,7 +48,7 @@ class CompactionWindowMixin:
 
     # Set by agent_init when compression.prepare_ahead is on; None leaves compress() inline as before.
     prepared_compaction: Optional[PreparedCompaction] = None
-    # Set on delegated children (tools/delegate_tool.py): their first user turn is the whole brief.
+    # Set on delegated children (agent/subagents/spawn.py): their first user turn is the whole brief.
     pin_task_turn: bool = False
 
     def _restart_handoff_probe_bounds(self, messages: list[dict[str, Any]]) -> tuple[int, int]:
@@ -135,7 +135,7 @@ class CompactionWindowMixin:
         ``(rows to assemble from, pruned_count)``. *originals* is the unpruned transcript without blank echoes
         (index-aligned with *plan*). The boundaries stay as summarized even when a failed write keeps an
         original whole."""
-        from tools.tool_result_storage import archive_compaction_drops
+        from tools.results import archive_compaction_drops
 
         session_id = getattr(self, "_session_id", "") or ""
         if pruned_count:
@@ -164,11 +164,10 @@ class CompactionWindowMixin:
         prefixes): its own archive list stays on that stored row, which the sweep still reads, so lists never
         re-stack. An unstored handoff (no session store) is the list's only copy, so it carries over."""
         from agent.context_compressor import _DB_PERSISTED_MARKER
-        from tools.tool_result_storage import (
-            ancestor_archive_prefix_counts,
-            archive_list_for_summary,
-            pruned_archive_refs,
-        )
+        import tools.results as _results_mod
+        archive_list_for_summary = _results_mod.archive_list_for_summary
+        pruned_archive_refs = _results_mod.pruned_archive_refs
+        ancestor_archive_prefix_counts = getattr(_results_mod, "ancestor_archive_prefix_counts", None)
 
         summary_indices = getattr(scan, "summary_indices", None) or set()
         stored_summary_rows: list[dict[str, Any]] = []
@@ -184,12 +183,24 @@ class CompactionWindowMixin:
             else:
                 named_rows.append(msg)
         named = pruned_archive_refs(named_rows)
-        ancestor_counts = ancestor_archive_prefix_counts(stored_summary_rows, exclude_refs=named)
+        ancestor_counts = (
+            ancestor_archive_prefix_counts(stored_summary_rows, exclude_refs=named)
+            if callable(ancestor_archive_prefix_counts)
+            else {}
+        )
         # What the committed transcript really keeps: assembly drops standalone handoffs from the head and tail.
         kept = [*self._assemble_head(messages, start), {"content": summary},
                 *self._assemble_tail(messages, end, scan.tail_start, scan.summary_indices)]
+        try:
+            archive_suffix = (
+                archive_list_for_summary(named, kept, ancestor_counts)
+                if ancestor_counts
+                else archive_list_for_summary(named, kept)
+            )
+        except TypeError:
+            archive_suffix = archive_list_for_summary(named, kept)
         return self._assemble_compressed(
-            messages, start, end, scan, summary + archive_list_for_summary(named, kept, ancestor_counts),
+            messages, start, end, scan, summary + archive_suffix,
         )
 
     def _offload_window_results(
@@ -200,7 +211,7 @@ class CompactionWindowMixin:
         open the exact output. Only where ``read_file`` opens archives (local, or a backend that publishes
         ``cache/pruned``). Returns ``(rows, stubbed, written paths, failed writes)``."""
         from agent.context_compressor import _PRUNE_MIN_CHARS, _rewritten, _tool_calls_by_id
-        from tools.tool_result_storage import _archive_backend, archive_pruned_originals, has_archive_pointer
+        from tools.results import _archive_backend, archive_pruned_originals, has_archive_pointer
 
         if _archive_backend() is None:
             return plan, 0, [], 0

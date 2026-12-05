@@ -60,7 +60,10 @@ def _safe_frontmatter(path: Path | None = None, *, content: str | None = None) -
             cached = _SAFE_FRONTMATTER_CACHE.get(cache_key)
             if cached is not None:
                 return dict(cached)
-            parsed = _st._parse_frontmatter(_read_skill_text(path))[0]
+            text = _read_skill_text(path)
+            if text is None:
+                return {}
+            parsed = _st._parse_frontmatter(text)[0]
             if isinstance(parsed, dict):
                 if len(_SAFE_FRONTMATTER_CACHE) > 4096:
                     _SAFE_FRONTMATTER_CACHE.clear()
@@ -91,7 +94,7 @@ def _serve_skill_file(
     decorates traversal/containment errors; ``list_available`` adds the available-files listing
     on not-found (local); ``read_error_prefix`` wraps non-decode read errors (plugin) instead
     of propagating to the caller's handler."""
-    from tools.path_security import has_traversal_component, validate_within_dir
+    from utils.path_safety import has_traversal_component, validate_within_dir
     extra = {"hint": hint} if hint else {}
     if has_traversal_component(file_path):
         return _fail("Path traversal ('..') is not allowed.", **extra)
@@ -182,7 +185,7 @@ def _serve_plugin_skill(
 
 
 def _plugin_skill_linked_files(skill_root: Path) -> dict[str, list[str]] | None:
-    from tools.path_security import validate_within_dir
+    from utils.path_safety import validate_within_dir
     linked: dict[str, list[str]] = {}
     for category in _SUPPORT_DIRS:
         files = [

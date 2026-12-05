@@ -22,6 +22,7 @@ from __future__ import annotations
 import concurrent.futures
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -251,7 +252,7 @@ class TestF4CooldownClearOrdering:
 
 
 class TestF6ExecutorSaturation:
-    def test_saturated_pool_fails_fast_and_never_runs_stale_job(self):
+    def test_saturated_pool_fails_fast_and_never_runs_stale_job(self, monkeypatch):
         """All pool workers blocked + next submission fails fast; recovery does not
         run the refused job."""
         _drain_admission_slots()
@@ -259,6 +260,9 @@ class TestF6ExecutorSaturation:
         assert max_workers == 8
         release = threading.Event()
         started = threading.Barrier(max_workers + 1, timeout=10)  # N workers + main
+        # Pin the compression module's monotonic clock until all workers reach the barrier so a
+        # slow worker start under CI load cannot trip the 0.1s ceiling before entering blocked_worker.
+        clock = [1000.0]
 
         def blocked_worker(fence: CompressionCommitFence):
             started.wait()
@@ -278,14 +282,17 @@ class TestF6ExecutorSaturation:
             )
 
         try:
-            for i in range(max_workers):
-                t = threading.Thread(target=host, args=(i,), name=f"sat-{i}")
-                t.start()
-                hosts.append(t)
-            started.wait()  # all workers occupy the pool
-            for t in hosts:
-                t.join(timeout=5)  # hosts time out; workers stay wedged
-                assert not t.is_alive()
+            with monkeypatch.context() as mp:
+                mp.setattr(cc, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep))
+                for i in range(max_workers):
+                    t = threading.Thread(target=host, args=(i,), name=f"sat-{i}")
+                    t.start()
+                    hosts.append(t)
+                started.wait()  # all workers occupy the pool
+                clock[0] += 1.0  # expire the 0.1s ceiling once all workers are wedged
+                for t in hosts:
+                    t.join(timeout=5)  # hosts time out; workers stay wedged
+                    assert not t.is_alive()
 
             # All slots still admitted (workers blocked).
             with cc._compress_admission_lock:

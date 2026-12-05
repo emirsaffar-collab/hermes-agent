@@ -97,7 +97,7 @@ def _run_booked_job(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "hermes_cli.runtime_provider.resolve_runtime_provider", _fake_runtime
     )
-    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", list)
     monkeypatch.setattr(cron_scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(cron_scheduler, "get_fallback_chain", lambda _cfg: [])
     monkeypatch.setattr(
@@ -193,7 +193,7 @@ def test_interrupted_run_books_cron_interrupted(monkeypatch, tmp_path):
             "args": None,
         },
     )
-    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", list)
     monkeypatch.setattr(cron_scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(cron_scheduler, "get_fallback_chain", lambda _cfg: [])
     monkeypatch.setattr(cron_scheduler, "_guard_job_credential_exfil", lambda _job: None)
@@ -258,7 +258,7 @@ def test_cancel_event_books_cron_interrupted_and_session_cron_fallback(monkeypat
             "args": None,
         },
     )
-    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", list)
     monkeypatch.setattr(cron_scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(cron_scheduler, "get_fallback_chain", lambda _cfg: [])
     monkeypatch.setattr(cron_scheduler, "_guard_job_credential_exfil", lambda _job: None)

@@ -152,7 +152,7 @@ class OpenRouterProfile(ProviderProfile):
                 body["plugins"] = [{"id": "pareto-router", "min_coding_score": score_f}]
         model_slug = (context.get("model") or "").strip().lower()
         if model_slug.startswith(("google/gemini-", "gemini-")):
-            from agent.gemini_native_adapter import GEMINI_SAFETY_SETTINGS_OFF
+            from agent.gemini_model_family import GEMINI_SAFETY_SETTINGS_OFF
             google_extra: dict[str, Any] = {
                 **(body.get("google") or {}),
                 "safety_settings": [dict(item) for item in GEMINI_SAFETY_SETTINGS_OFF],

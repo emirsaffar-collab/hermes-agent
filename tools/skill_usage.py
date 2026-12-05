@@ -71,8 +71,12 @@ def _flock(fd, lock: bool, timeout_sec: float = 15.0) -> None:
                         f"Skill lock busy after {timeout_sec:.1f}s: {getattr(fd, 'name', fd)}"
                     ) from exc
                 time.sleep(0.05)
-    fd.seek(0)
-    msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK if lock else msvcrt.LK_UNLCK, 1)
+    if msvcrt is not None:
+        fd.seek(0)
+        locking = getattr(msvcrt, "locking", None)
+        if callable(locking):
+            mode = getattr(msvcrt, "LK_LOCK" if lock else "LK_UNLCK", 0)
+            locking(fd.fileno(), mode, 1)
 
 
 _held_locks = globals().get("_held_locks") or threading.local()  # preserve across importlib.reload

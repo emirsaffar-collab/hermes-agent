@@ -11,6 +11,15 @@ from providers import register_provider
 from providers.base import ProviderProfile
 
 
+_GEMINI_SAFETY_SETTINGS_OFF: tuple[dict[str, str], ...] = (
+    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "OFF"},
+)
+
+
 class VertexProfile(ProviderProfile):
     """Vertex AI — reuse Gemini's thinking_config translation for extra_body."""
 
@@ -29,13 +38,16 @@ class VertexProfile(ProviderProfile):
 
     def build_extra_body(self, *, session_id: str | None = None, **context: Any) -> dict[str, Any]:
         """Emit ``extra_body.google.{thinking_config,safety_settings}`` like the ``gemini`` provider's OpenAI-compat subpath."""
-        from agent.gemini_native_adapter import GEMINI_SAFETY_SETTINGS_OFF
+        from agent.gemini_model_family import (
+            GEMINI_SAFETY_SETTINGS_OFF,
+            build_gemini_thinking_config,
+            snake_case_gemini_thinking_config,
+        )
         from agent.reasoning_effort import gemini_top_thinking_level
-        from agent.transports.chat_completions import _build_gemini_thinking_config, _snake_case_gemini_thinking_config
 
-        raw = _build_gemini_thinking_config(context.get("model") or "", context.get("reasoning_config"))
+        raw = build_gemini_thinking_config(context.get("model") or "", context.get("reasoning_config"))
         raw = gemini_top_thinking_level(context.get("model"), context.get("reasoning_config"), raw) if raw else raw
-        thinking_config = _snake_case_gemini_thinking_config(raw) if raw else None
+        thinking_config = snake_case_gemini_thinking_config(raw) if raw else None
         google_extra: dict[str, Any] = {
             "safety_settings": [dict(item) for item in GEMINI_SAFETY_SETTINGS_OFF],
         }

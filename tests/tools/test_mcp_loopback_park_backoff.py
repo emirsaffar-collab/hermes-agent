@@ -3,7 +3,7 @@ import pytest
 
 
 def _make_task(url: str | None, command: str | None = None):
-    from tools.mcp_tool import MCPServerTask
+    from tools.mcp.connection import MCPServerTask
 
     cfg = {}
     if url is not None:
@@ -58,9 +58,9 @@ def test_remote_and_stdio_park_backoff_unchanged():
 
 def test_loopback_respects_lower_monkeypatched_interval(monkeypatch):
     """Existing fast tests that monkeypatch _PARKED_RETRY_INTERVAL=0.05 stay fast on loopback."""
-    from tools import mcp_tool
+    from tools.mcp import models as mcp_models
 
-    monkeypatch.setattr(mcp_tool, "_PARKED_RETRY_INTERVAL", 0.05)
+    monkeypatch.setattr(mcp_models, "_PARKED_RETRY_INTERVAL", 0.05)
     task = _make_task(url="http://127.0.0.1:8082/mcp")
     task._parked_probe_failures = 0
     assert task._next_park_probe_timeout() == 0.05

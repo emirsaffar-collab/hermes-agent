@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 
 from tui_gateway import server
 
@@ -147,5 +148,41 @@ def test_state_meta_local_policy_partial_indexes_prevent_full_scans(tmp_path):
     assert any("idx_state_meta_local_policy_lineage" in str(tuple(row)) for row in plan_lineage), [tuple(r) for r in plan_lineage]
     assert any("idx_state_meta_local_policy_special" in str(tuple(row)) for row in plan_special), [tuple(r) for r in plan_special]
     assert any("idx_state_meta_local_policy_special" in str(tuple(row)) for row in plan_union), [tuple(r) for r in plan_union]
+
+
+def test_current_store_notifies_on_committed_list_changes_without_scanning_history(tmp_path, monkeypatch):
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
+
+    def count_digest(self, **kwargs):
+        digests.append(True)
+        return original_digest(self, **kwargs)
+
+    original_digest = SQLiteSessionMaintenance.session_projection_digest
+    digests = []
+    monkeypatch.setattr(SQLiteSessionMaintenance, "session_projection_digest", count_digest)
+    monkeypatch.setattr(server, "_watcher_home", lambda: tmp_path)
+    monkeypatch.setattr(server, "_served_profile_homes", [])
+    with open_persistence(profile_scope(home=tmp_path), eager=True):
+        before = server._sessions_sig()
+        with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
+            writer.execute("INSERT INTO sessions (id, source, started_at) VALUES ('session-1', 'cli', 1)")
+            writer.rollback()
+            assert server._sessions_sig() == before
+            writer.execute("INSERT INTO sessions (id, source, started_at) VALUES ('session-1', 'cli', 1)")
+            writer.commit()
+            added = server._sessions_sig()
+            assert added != before
+            writer.execute("UPDATE sessions SET last_activity_at = 200 WHERE id = 'session-1'")
+            writer.commit()
+            assert server._sessions_sig() == added
+            writer.execute("UPDATE sessions SET title = 'Renamed' WHERE id = 'session-1'")
+            writer.commit()
+            renamed = server._sessions_sig()
+            assert renamed != added
+            writer.execute("DELETE FROM sessions WHERE id = 'session-1'")
+            writer.commit()
+            assert server._sessions_sig() != renamed
+    assert not digests, 'watcher scanned the full session projection on a current schema'
 
 

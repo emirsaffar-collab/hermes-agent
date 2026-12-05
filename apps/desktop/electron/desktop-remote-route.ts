@@ -37,6 +37,8 @@ export type DesktopRemoteRoute =
   | {
       connectionId?: string
       kind: 'ssh'
+      /** Registry routes: per-owner reuse tokens (see RegistryConnection). */
+      ownerTokens?: Record<string, unknown>
       source: Exclude<RouteSource, 'env'>
       ssh: SshRouteConfig
       token?: unknown
@@ -171,7 +173,7 @@ export function resolveDesktopRemoteRoute({
     return resolveRegistryPrimaryRoute(registry, profile)
   }
 
-  const kind = config.mode === 'cloud' ? 'cloud' : 'remote'
+  const kind: 'cloud' | 'remote' = config.mode === 'cloud' ? 'cloud' : 'remote'
   const authMode = normAuthMode(config.remote?.authMode)
   const route = { ...config.remote, kind } as StoredRoute
 
@@ -220,6 +222,7 @@ function resolveRegistryPrimaryRoute(
     return {
       connectionId: entry.id,
       kind: 'ssh',
+      ownerTokens: entry.ownerTokens,
       source: 'registry',
       ssh,
       token: resolveSshRegistryTokenEnvelope(entry, profile)

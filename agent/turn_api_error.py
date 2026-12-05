@@ -19,8 +19,9 @@ from agent.api_error_summary import is_provider_stream_parse_error
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
+from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_recovery import (
-    _NONRETRYABLE_LABELS, abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
+    abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
     interruptible_backoff_sleep, log_api_error_attempt,
     max_retries_exhausted_result, nonretryable_client_error_result, recover_after_classification,
     recover_before_classification, route_classified_error, settle_delivered_partial,
@@ -105,7 +106,7 @@ def handle_api_error(
 
     # Process is exiting mid-flight: retries/rotation/fallbacks are futile and the
     # retry trace spams the shell. One log line.
-    from tools.interpreter_shutdown import interpreter_shutting_down
+    from agent.interpreter_shutdown import interpreter_shutting_down
 
     if interpreter_shutting_down(api_error):
         logger.warning(
@@ -349,6 +350,7 @@ def settle_unrecovered_error(
         classified.reason == FailoverReason.reasoning_mandatory
         and getattr(_retry, "reasoning_mandatory_retry_visit", None) == route_visit(agent)
     )
+    _hook_declines_fallback = bool((getattr(classified, "error_context", None) or {}).get("hook_declines_fallback"))
     is_client_error = (
         is_local_validation_error
         or shrink_spent
@@ -356,7 +358,7 @@ def settle_unrecovered_error(
         or (
             not classified.retryable
             and not classified.should_compress
-            and classified.reason not in RETRYABLE_CLIENT_REASONS
+            and (classified.reason not in RETRYABLE_CLIENT_REASONS or _hook_declines_fallback)
         )
     ) and not is_context_length_error
 
@@ -387,8 +389,11 @@ def settle_unrecovered_error(
         # model's own malformed tool-call JSON, #12770; MoA preset/adapter faults, #55933): skip
         # the cascade. An UNCLASSIFIED local ValueError/TypeError keeps its historical fallback;
         # a recognised verdict that opts out wins even when the exception is a ValueError subclass.
+        # A provider error-classifier hook that declined fallback vetoes every eager reason below.
         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
-        if classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent:
+        if not _hook_declines_fallback and (
+            classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
+        ):
             # Announce the fallback only when a chain exists, else "trying fallback..." lies
             # before a silent abort.
             if agent._has_pending_fallback():
@@ -431,36 +436,37 @@ def settle_unrecovered_error(
             agent._fallback_index = 0
             agent._fallback_activated = False
             return _verdict("continue")
-        if agent._has_pending_fallback():
-            agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-        reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
-        if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
-            # Direct ``return _verdict("break")`` is load-bearing: the restart handler
-            # re-runs the pre-API preflight against the fallback's context window.
-            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
-            retry_count = compression_attempts = 0
-            return _verdict("break")
-        if (
-            getattr(agent, "_fallback_activated", False)
-            and not getattr(_retry, "primary_fallback_wrap_attempted", False)
-            and callable(getattr(agent, "_restore_primary_runtime", None))
-        ):
-            # CF-61 / CF-76: when all retries on the terminal fallback provider are exhausted
-            # (e.g. Vertex 429 TPM quota exhausted after an earlier OpenRouter failover),
-            # clear the primary cooldown and wrap back to the primary runtime once before giving up.
-            # If fallback was sticky due to a content-filter refusal, arm low thinking + steer
-            # so the wrap-back request bypasses OpenRouter's 168 ms prompt cache.
-            _was_cf_sticky = bool(getattr(agent, "_content_filter_fallback_sticky", False))
-            _retry.primary_fallback_wrap_attempted = True
-            agent._rate_limited_until = 0
-            if agent._restore_primary_runtime():
-                if _was_cf_sticky:
-                    agent._content_filter_fallback_sticky = False
-                    agent._ephemeral_reasoning_off = True
-                    agent._pending_content_filter_steer = True
+        if not _hook_declines_fallback:
+            if agent._has_pending_fallback():
+                agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
+            reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+            if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
+                # Direct ``return _verdict("break")`` is load-bearing: the restart handler
+                # re-runs the pre-API preflight against the fallback's context window.
                 active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
                 retry_count = compression_attempts = 0
                 return _verdict("break")
+            if (
+                getattr(agent, "_fallback_activated", False)
+                and not getattr(_retry, "primary_fallback_wrap_attempted", False)
+                and callable(getattr(agent, "_restore_primary_runtime", None))
+            ):
+                # CF-61 / CF-76: when all retries on the terminal fallback provider are exhausted
+                # (e.g. Vertex 429 TPM quota exhausted after an earlier OpenRouter failover),
+                # clear the primary cooldown and wrap back to the primary runtime once before giving up.
+                # If fallback was sticky due to a content-filter refusal, arm low thinking + steer
+                # so the wrap-back request bypasses OpenRouter's 168 ms prompt cache.
+                _was_cf_sticky = bool(getattr(agent, "_content_filter_fallback_sticky", False))
+                _retry.primary_fallback_wrap_attempted = True
+                agent._rate_limited_until = 0
+                if agent._restore_primary_runtime():
+                    if _was_cf_sticky:
+                        agent._content_filter_fallback_sticky = False
+                        agent._ephemeral_reasoning_off = True
+                        agent._pending_content_filter_steer = True
+                    active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+                    retry_count = compression_attempts = 0
+                    return _verdict("break")
         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).
         from agent.turn_recovery_autorecover import auto_recover_after_exhaustion
@@ -502,3 +508,14 @@ def settle_unrecovered_error(
         # instead of re-firing the stale request.
         return _verdict("break")
     return _verdict("fallthrough")
+
+
+def recover_with_pool_unless_declined(
+    agent: Any, classified: Any, has_retried_429: bool, *, status_code: Any, error_context: Any,
+) -> tuple[bool, bool]:
+    """Pool rotation unless a provider error-classifier hook explicitly declined rotation."""
+    if (getattr(classified, "error_context", None) or {}).get("hook_declines_rotation"):
+        return False, has_retried_429
+    return agent._recover_with_credential_pool(
+        status_code=status_code, has_retried_429=has_retried_429, classified_reason=classified.reason,
+        error_context=error_context, billing_unverified=classified.billing_unverified)
