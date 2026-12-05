@@ -1547,7 +1547,13 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
             else:
                 result = await list_method(cursor=cursor)
         if cache_meta_out is not None and not items:
+            fields_set = getattr(result, "model_fields_set", None)
             for key, snake, camel in (("ttl_ms", "ttl_ms", "ttlMs"), ("cache_scope", "cache_scope", "cacheScope")):
+                # mcp 2.0's ListToolsResult defaults ttl_ms=0 / cache_scope='private' even when
+                # the server sent no SEP-2549 hint; writing default ttl_ms=0 expires every cache
+                # entry immediately and silently disables lazy:true startup.
+                if isinstance(fields_set, set) and snake not in fields_set and camel not in fields_set:
+                    continue
                 hint = mcp_field(result, snake, camel)
                 if hint is not None:
                     cache_meta_out[key] = hint

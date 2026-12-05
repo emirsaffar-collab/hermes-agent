@@ -110,6 +110,33 @@ def test_lazy_schema_cache_cold_registers_and_connects_on_first_call(hermes_home
     assert "lazy_srv" in mcp_servers_ready()
 
 
+def test_list_tools_ignores_pydantic_default_ttl_zero_but_honors_explicit() -> None:
+    import asyncio
+    import mcp.types as mcp_types
+    from tools.mcp.connection import _paginate_full_list
+
+    async def _run(payload: dict) -> dict:
+        res = mcp_types.ListToolsResult.model_validate(payload)
+        meta: dict = {}
+
+        async def _list():
+            return res
+
+        await _paginate_full_list(_list, "tools", "test_srv", cache_meta_out=meta)
+        return meta
+
+    default_meta = asyncio.run(_run({"tools": []}))
+    assert "ttl_ms" not in default_meta
+    assert "cache_scope" not in default_meta
+
+    explicit_zero = asyncio.run(_run({"tools": [], "ttlMs": 0}))
+    assert explicit_zero["ttl_ms"] == 0
+
+    explicit_pos = asyncio.run(_run({"tools": [], "ttlMs": 60000, "cacheScope": "public"}))
+    assert explicit_pos["ttl_ms"] == 60000
+    assert explicit_pos["cache_scope"] == "public"
+
+
 def test_cost_policy_enforces_spend_limit_on_real_tool_calls(hermes_home) -> None:
     assert _parse_cost(5, "demo") is not None
     assert _parse_cost([2, 10], "demo") is not None
