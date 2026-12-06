@@ -4787,9 +4787,11 @@ def _build_vertex_client(
     """Google Vertex AI: Gemini via the OpenAI-compatible endpoint with an OAuth2 bearer (standard OpenAI client)."""
     try:
         from agent.vertex_adapter import (
+            _resolve_multi_region_policy,
             get_vertex_config,
             has_vertex_credentials,
             is_vertex_global_only_model,
+            is_vertex_multi_region_supported_model,
             vertex_access_token,
         )
     except ImportError:
@@ -4799,7 +4801,13 @@ def _build_vertex_client(
         logger.debug("resolve_provider_client: vertex requested but no GCP credentials found")
         return None, None
     final_model = _normalize_resolved_model(model or "google/gemini-3-flash-preview", provider)
-    region_override = "global" if is_vertex_global_only_model(final_model) else None
+    if is_vertex_multi_region_supported_model(final_model):
+        _mr_policy = _resolve_multi_region_policy()
+        region_override = _mr_policy if _mr_policy in ("eu", "us") else "global"
+    elif is_vertex_global_only_model(final_model):
+        region_override = "global"
+    else:
+        region_override = None
     token, base_url = get_vertex_config(region=region_override)
     if not token or not base_url:
         logger.warning("resolve_provider_client: vertex requested but could not mint token / resolve project")

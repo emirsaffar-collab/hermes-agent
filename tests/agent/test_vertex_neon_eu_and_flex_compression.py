@@ -523,3 +523,31 @@ def test_warmer_vertex_gemini4_4096_implicit_cache_floor():
     assert _split("google/gemini-4-hydrogen", 4200) == (4096, 104)
     # Gemini 3.8 retains the 2,048-token implicit cache floor
     assert _split("google/gemini-3.8-flash", 3000) == (2816, 184)
+
+
+def test_aux_vertex_client_honors_eu_multi_region_policy(monkeypatch):
+    """Auxiliary Gemini 4 Hydrogen/Neon calls (approval, goal_judge, fallbacks) must honor
+    vertex.neon_region='eu' for EU DRZ instead of leaking to locations/global when vertex.region='global'."""
+    monkeypatch.setattr(va, "has_vertex_credentials", lambda: True)
+    monkeypatch.setattr(va, "_vertex_config", lambda: {"project_id": "uop-atlas", "region": "global", "neon_region": "eu"})
+    monkeypatch.delenv("HERMES_VERTEX_NEON_REGION", raising=False)
+    monkeypatch.setattr(
+        va,
+        "get_vertex_config",
+        lambda region=None, **kw: ("ya29.tok", va.build_vertex_base_url("uop-atlas", region or "global")),
+    )
+
+    c_appr, m_appr = _build_vertex_client("vertex", "google/gemini-4-hydrogen", task="approval")
+    assert c_appr is not None and m_appr == "google/gemini-4-hydrogen"
+    assert "aiplatform.eu.rep.googleapis.com" in str(c_appr.base_url)
+    assert "/locations/eu/" in str(c_appr.base_url)
+
+    c_neon, m_neon = _build_vertex_client("vertex", "google/gemini-4-neon", task="web_extract")
+    assert c_neon is not None and m_neon == "google/gemini-4-neon"
+    assert "aiplatform.eu.rep.googleapis.com" in str(c_neon.base_url)
+    assert "/locations/eu/" in str(c_neon.base_url)
+
+    # Global-only model (gemini-3.8-flash) must still route to locations/global
+    c_flash, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+    assert c_flash is not None
+    assert "/locations/global/" in str(c_flash.base_url)
