@@ -336,10 +336,11 @@ def record_vertex_regional_429(
             _europe_west2_cooldown_until = max(_europe_west2_cooldown_until, target)
             tripped_region = EUROPE_WEST2_VERTEX_REGION
         if force_demote_to_global and tripped_region:
-            for _sid_k, _reg_v in list(_session_region_affinity.items()):
-                if _reg_v == tripped_region:
-                    _session_region_affinity[_sid_k] = GLOBAL_VERTEX_REGION
-                    _session_regional_429_strikes.pop(_sid_k, None)
+            if not (tripped_region == EU_MULTI_REGION_VERTEX_REGION and not _allow_eu_global_spill()):
+                for _sid_k, _reg_v in list(_session_region_affinity.items()):
+                    if _reg_v == tripped_region:
+                        _session_region_affinity[_sid_k] = GLOBAL_VERTEX_REGION
+                        _session_regional_429_strikes.pop(_sid_k, None)
         if canon_sid and pinned_before in REGIONAL_VERTEX_REGIONS:
             prev_count, first_ts = _session_regional_429_strikes.get(canon_sid, (0, now))
             if (now - first_ts) > REGIONAL_429_STRIKE_WINDOW_SECONDS:
@@ -357,6 +358,7 @@ def record_vertex_regional_429(
         raw_sid
         and ":bg-review:" not in raw_sid
         and ":bg_review" not in raw_sid
+        and not (is_eu_rep_session and not _allow_eu_global_spill())
         and (
             int(last_prompt_tokens or 0) < GLOBAL_STICKY_EPOCH_MIN_TOKENS
             or demote_repeat_striker
@@ -624,6 +626,13 @@ def acquire_vertex_hybrid_region(
                     target_mr = EU_MULTI_REGION_VERTEX_REGION if bucket == 0 else GLOBAL_VERTEX_REGION
                     _record_session_vertex_region_affinity(session_id, target_mr)
         if target_mr in MULTI_REGION_VERTEX_REGIONS:
+            if target_mr == EU_MULTI_REGION_VERTEX_REGION and not _allow_eu_global_spill():
+                # Strict EU data-residency + prefix-cache preservation: never spill
+                # EU-pinned Neon/Hydrogen sessions to global on transient 429/cooldown.
+                # Callers stay on `eu` and use bounded in-region 429 backoff.
+                if session_id:
+                    _record_session_vertex_region_affinity(session_id, target_mr)
+                return (target_mr, False)
             if _region_cooldown_remaining(target_mr) > 0.0:
                 if session_id:
                     _record_session_vertex_region_affinity(session_id, GLOBAL_VERTEX_REGION)
@@ -989,6 +998,19 @@ def get_vertex_credentials(
             logger.info("ADC failed, retrying with service account: %s", sa_path)
             return get_vertex_credentials(sa_path, force_refresh=force_refresh)
         return None, None
+
+
+def _allow_eu_global_spill() -> bool:
+    """Return True only when explicit opt-in allows EU multi-region sessions to spill to global.
+
+    Default is False: spilling `eu`-pinned Neon/Hydrogen requests to `global` both violates
+    EU Data Residency Zones (DRZ) and wipes warm EU prompt caches on transient 429 bursts.
+    """
+    return os.environ.get("HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def _resolve_multi_region_policy() -> str:

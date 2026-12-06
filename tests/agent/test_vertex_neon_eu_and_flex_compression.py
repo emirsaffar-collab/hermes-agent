@@ -41,6 +41,7 @@ def test_vertex_multi_region_rep_url_build_and_parse():
 def test_neon_and_hydrogen_multi_region_policy_and_cooldown_fallback(monkeypatch):
     # Default (unset): stays global
     monkeypatch.delenv("HERMES_VERTEX_NEON_REGION", raising=False)
+    monkeypatch.delenv("HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL", raising=False)
     monkeypatch.setattr(va, "_vertex_config", dict)
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s1") == ("global", False)
 
@@ -50,9 +51,22 @@ def test_neon_and_hydrogen_multi_region_policy_and_cooldown_fallback(monkeypatch
     assert va.acquire_vertex_hybrid_region("google/gemini-4-hydrogen", session_id="s_hy") == ("eu", False)
     assert va.acquire_vertex_hybrid_region("google/gemini-3.8-flash", session_id="s_fl") == ("global", False)
 
-    # Tripping eu cooldown demotes cleanly to global
+    # Strict EU data-residency + cache preservation: tripping eu cooldown keeps BOTH
+    # the 429-hit session and sibling sessions pinned on eu (zero global spill).
     va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_eu")
     assert va.vertex_eu_multi_region_cooldown_remaining() > 0.0
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_eu") == ("eu", False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_eu2") == ("eu", False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-hydrogen", session_id="s_hy") == ("eu", False)
+    assert va.get_session_vertex_region_affinity("s_eu") == "eu"
+
+    # Even force_demote_to_global does not leak EU-pinned sessions to global without opt-in
+    va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_eu", force_demote_to_global=True)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_eu") == ("eu", False)
+    assert va.get_session_vertex_region_affinity("s_eu") == "eu"
+
+    # Polarity (explicit opt-in escape hatch): HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL=1 spills during cooldown
+    monkeypatch.setenv("HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL", "1")
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_eu2") == ("global", False)
 
 
