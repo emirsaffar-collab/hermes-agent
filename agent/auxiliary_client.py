@@ -1827,20 +1827,62 @@ class AsyncBedrockAuxiliaryClient(_AsyncAuxiliaryClientBase):
     pass
 
 
+_BACKGROUND_COMPRESSION_SOURCES = frozenset({"cron", "subagent"})
+_INTERACTIVE_COMPRESSION_SOURCES = frozenset({"desktop", "tui", "webui", "mobile"})
+
+
+def _current_compression_session_source() -> str:
+    source = ""
+    try:
+        from gateway.session_context import get_session_env
+        source = str(get_session_env("HERMES_SESSION_SOURCE", "") or "").strip().lower()
+    except Exception:
+        source = ""
+    if not source:
+        source = str(os.environ.get("HERMES_SESSION_SOURCE", "") or "").strip().lower()
+    return source
+
+
+def _is_background_compression_session() -> bool:
+    return _current_compression_session_source() in _BACKGROUND_COMPRESSION_SOURCES
+
+
+def _vertex_compression_flex_enabled() -> bool:
+    """Whether Vertex Sync Flex (0.50x global) is enabled for the active session's compression call.
+
+    - ``0``/``false``/``off``/``no``/empty -> disabled everywhere.
+    - ``background``/``bg``/``cron``/``non-interactive`` -> enabled ONLY for ``cron`` and ``subagent``
+      sessions (never interactive ``desktop``/``tui``/``cli``/``webui`` turns, preserving EU DRZ & latency).
+    - ``1``/``true``/``yes`` -> enabled for non-interactive callers, still guarding interactive UI surfaces
+      unless ``HERMES_VERTEX_COMPRESSION_FLEX_ALLOW_INTERACTIVE=1`` is explicitly set.
+    """
+    flag = os.environ.get("HERMES_VERTEX_COMPRESSION_FLEX", "0").strip().lower()
+    if flag in ("", "0", "false", "off", "no"):
+        return False
+    source = _current_compression_session_source()
+    if flag in ("background", "bg", "cron", "non-interactive"):
+        return source in _BACKGROUND_COMPRESSION_SOURCES
+    if source in _INTERACTIVE_COMPRESSION_SOURCES:
+        allow_interactive = os.environ.get("HERMES_VERTEX_COMPRESSION_FLEX_ALLOW_INTERACTIVE", "0").strip().lower()
+        return allow_interactive in ("1", "true", "yes", "on")
+    return True
+
+
 class _VertexFlexCompletionsAdapter:
     """Calls Vertex native ``:generateContent`` with Sync Flex (0.50x) for ``aux:compression``
     on eligible models (``gemini-3.8-flash``), falling back transparently to the standard
     OpenAI-compatible Vertex client on any transport/API/empty-content error.
 
-    The Flex attempt is strictly timeout-capped (default 25s, never inheriting
-    ``_COMPRESSION_TIMEOUT_FLOOR_SECONDS = 300.0``) and guarded by a process-local
-    circuit breaker (default 2 consecutive failures -> 15 min direct-to-standard bypass)
+    The Flex attempt is strictly timeout-capped (default 25s, or 75s for background cron/subagent
+    sessions; never inheriting ``_COMPRESSION_TIMEOUT_FLOOR_SECONDS = 300.0``) and guarded by a
+    process-local circuit breaker (default 2 consecutive failures -> 15 min direct-to-standard bypass)
     so peak-hour Flex saturation cannot stall compression until the 300s watchdog aborts.
     """
 
     _DEFAULT_FLEX_TIMEOUT_S = 25.0
+    _DEFAULT_BACKGROUND_FLEX_TIMEOUT_S = 75.0
     _MIN_FLEX_TIMEOUT_S = 5.0
-    _MAX_FLEX_TIMEOUT_S = 60.0
+    _MAX_FLEX_TIMEOUT_S = 120.0
     _DEFAULT_BREAKER_THRESHOLD = 2
     _DEFAULT_BREAKER_COOLDOWN_S = 900.0
 
@@ -1861,7 +1903,11 @@ class _VertexFlexCompletionsAdapter:
     @classmethod
     def _resolve_flex_timeout(cls, caller_timeout: Any) -> float:
         raw_cap = os.environ.get("HERMES_VERTEX_FLEX_TIMEOUT_S", "").strip()
-        cap = cls._DEFAULT_FLEX_TIMEOUT_S
+        cap = (
+            cls._DEFAULT_BACKGROUND_FLEX_TIMEOUT_S
+            if _is_background_compression_session()
+            else cls._DEFAULT_FLEX_TIMEOUT_S
+        )
         if raw_cap:
             try:
                 parsed = float(raw_cap)
@@ -1928,6 +1974,14 @@ class _VertexFlexCompletionsAdapter:
         if isinstance(stop, str):
             stop = [stop]
         flex_timeout = self._resolve_flex_timeout(kwargs.get("timeout"))
+        raw_extra = kwargs.get("extra_body")
+        extra_body: dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
+        reasoning_effort = (
+            kwargs.get("reasoning_effort")
+            or extra_body.get("reasoning_effort")
+            or os.environ.get("HERMES_VERTEX_FLEX_REASONING_EFFORT", "low").strip()
+            or "low"
+        )
         flex_failed = False
         try:
             resp = call_vertex_native_flex(
@@ -1937,6 +1991,7 @@ class _VertexFlexCompletionsAdapter:
                 temperature=kwargs.get("temperature"),
                 top_p=kwargs.get("top_p"),
                 stop=stop,
+                reasoning_effort=str(reasoning_effort),
                 timeout=flex_timeout,
             )
             content = getattr(resp.choices[0].message, "content", "") if getattr(resp, "choices", None) else ""
@@ -4819,12 +4874,11 @@ def _build_vertex_client(
     except Exception as exc:
         logger.warning("resolve_provider_client: cannot create Vertex client: %s", exc)
         return None, None
-    _flex_flag = os.environ.get("HERMES_VERTEX_COMPRESSION_FLEX", "0").strip().lower()
     if (
         task == "compression"
         and isinstance(final_model, str)
         and "gemini-3.8-flash" in final_model.lower()
-        and _flex_flag not in ("0", "false", "off", "no")
+        and _vertex_compression_flex_enabled()
     ):
         client = VertexFlexCompressionAuxiliaryClient(client, final_model)
         logger.debug("resolve_provider_client: vertex Sync Flex compression wrapper (%s)", final_model)
@@ -5751,7 +5805,11 @@ def _client_cache_key(
     runtime_key = tuple(_runtime_cache_discriminator(f, runtime.get(f, "")) for f in _MAIN_RUNTIME_FIELDS) if provider == "auto" else ()
     _norm_provider = _normalize_aux_provider(provider)
     _is_vertex_compression = _norm_provider == "vertex" and str(task or "").strip().lower() == "compression"
-    task_key = (task or "", _task_prefers_fast_model(task)) if provider == "auto" else ("compression" if _is_vertex_compression else "")
+    task_key = (
+        (task or "", _task_prefers_fast_model(task))
+        if provider == "auto"
+        else (("compression", _vertex_compression_flex_enabled()) if _is_vertex_compression else "")
+    )
     pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime)
     # Model MUST be in the key: concurrent calls to the same endpoint with different models would
     # share an entry, and the second builder's _store_cached_client would close the first's client.

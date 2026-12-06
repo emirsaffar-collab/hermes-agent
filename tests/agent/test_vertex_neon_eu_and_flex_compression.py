@@ -551,3 +551,106 @@ def test_aux_vertex_client_honors_eu_multi_region_policy(monkeypatch):
     c_flash, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
     assert c_flash is not None
     assert "/locations/global/" in str(c_flash.base_url)
+
+
+def test_vertex_flex_thinking_config_and_background_scoping(monkeypatch):
+    """Wave 1.3:
+    1) call_vertex_native_flex emits generationConfig.thinkingConfig with thinkingLevel='low'
+       and includeThoughts=False (clamping 'minimal' -> 'low' since gemini-3.8-flash 400s on MINIMAL).
+    2) HERMES_VERTEX_COMPRESSION_FLEX='background' enables Flex ONLY for cron/subagent sessions,
+       never interactive desktop/cli/unset sessions.
+    3) Even with HERMES_VERTEX_COMPRESSION_FLEX='1', interactive desktop stays on Standard Vertex.
+    4) _client_cache_key isolates cron (Flex) vs desktop (Standard) compression slots.
+    5) Background cron/subagent Flex timeout defaults to 75s and allows overrides up to 120s.
+    """
+    import json
+    from agent.auxiliary_client import (
+        VertexFlexCompressionAuxiliaryClient,
+        _VertexFlexCompletionsAdapter,
+        _client_cache_key,
+    )
+
+    # 1. Verify thinkingConfig payload emitted by call_vertex_native_flex
+    captured_payloads: list[dict] = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return json.dumps({
+                "responseId": "resp-tc-1",
+                "candidates": [{"content": {"parts": [{"text": "summary ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 10,
+                    "thoughtsTokenCount": 0,
+                    "trafficType": "ON_DEMAND_FLEX",
+                },
+            }).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=None):
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr(va, "get_vertex_credentials", lambda: ("ya29.tok", "uop-atlas"))
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    resp = va.call_vertex_native_flex(
+        messages=[{"role": "user", "content": "compress"}],
+        model="google/gemini-3.8-flash",
+        reasoning_effort="minimal",
+        timeout=75.0,
+    )
+    assert resp.service_tier == "flex"
+    assert captured_payloads[0]["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": False,
+        "thinkingLevel": "low",
+    }
+
+    # 2 & 3. Verify background-only scoping and interactive desktop guard
+    monkeypatch.setattr(va, "has_vertex_credentials", lambda: True)
+    monkeypatch.setattr(
+        va,
+        "get_vertex_config",
+        lambda region=None, **kw: ("ya29.tok", va.build_vertex_base_url("uop-atlas", region or "global")),
+    )
+    monkeypatch.setattr(va, "vertex_access_token", lambda: "ya29.tok")
+    monkeypatch.delenv("HERMES_VERTEX_COMPRESSION_FLEX_ALLOW_INTERACTIVE", raising=False)
+
+    monkeypatch.setenv("HERMES_VERTEX_COMPRESSION_FLEX", "background")
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "cron")
+    c_cron, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+    k_cron = _client_cache_key("vertex", async_mode=False, task="compression", model="google/gemini-3.8-flash")
+    assert isinstance(c_cron, VertexFlexCompressionAuxiliaryClient)
+
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "subagent")
+    c_sub, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+    assert isinstance(c_sub, VertexFlexCompressionAuxiliaryClient)
+
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "desktop")
+    c_desk, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+    k_desk = _client_cache_key("vertex", async_mode=False, task="compression", model="google/gemini-3.8-flash")
+    assert not isinstance(c_desk, VertexFlexCompressionAuxiliaryClient)
+    assert k_cron != k_desk, "cron Flex and desktop Standard compression must not collide in _client_cache"
+
+    monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
+    c_unset, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+    assert not isinstance(c_unset, VertexFlexCompressionAuxiliaryClient)
+
+    # Even with legacy HERMES_VERTEX_COMPRESSION_FLEX=1, interactive desktop must stay Standard
+    monkeypatch.setenv("HERMES_VERTEX_COMPRESSION_FLEX", "1")
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "desktop")
+    c_desk_legacy, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+    assert not isinstance(c_desk_legacy, VertexFlexCompressionAuxiliaryClient)
+
+    # 5. Background cron timeout defaults to 75s and supports 90s override (above old 60s clamp)
+    monkeypatch.delenv("HERMES_VERTEX_FLEX_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "cron")
+    assert _VertexFlexCompletionsAdapter._resolve_flex_timeout(300.0) == 75.0
+    monkeypatch.setenv("HERMES_VERTEX_FLEX_TIMEOUT_S", "90")
+    assert _VertexFlexCompletionsAdapter._resolve_flex_timeout(300.0) == 90.0
+    monkeypatch.delenv("HERMES_VERTEX_FLEX_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
+    assert _VertexFlexCompletionsAdapter._resolve_flex_timeout(300.0) == 25.0

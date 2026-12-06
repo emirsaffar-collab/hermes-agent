@@ -1122,6 +1122,7 @@ def call_vertex_native_flex(
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     stop: Optional[list[str]] = None,
+    reasoning_effort: Optional[str] = None,
     timeout: float = 90.0,
 ) -> Any:
     """Call Vertex native ``:generateContent`` with Sync Flex (0.50x list price).
@@ -1173,6 +1174,14 @@ def call_vertex_native_flex(
         gen_cfg["topP"] = float(top_p)
     if stop:
         gen_cfg["stopSequences"] = list(stop)
+    if reasoning_effort:
+        from agent.gemini_model_family import build_gemini_thinking_config
+
+        thinking_cfg = build_gemini_thinking_config(bare_model, {"effort": str(reasoning_effort).strip().lower()})
+        if thinking_cfg:
+            # Compression handoffs strip thought parts; suppress returned thoughts to avoid output bloat.
+            thinking_cfg["includeThoughts"] = False
+            gen_cfg["thinkingConfig"] = thinking_cfg
 
     payload: dict[str, Any] = {
         "contents": contents,
