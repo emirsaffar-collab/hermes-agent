@@ -67,7 +67,7 @@ def _bot_chat_terminal(job_id: Optional[str]) -> Optional[tuple[str, Optional[st
         return None
     from cron.jobs import get_job
     from hermes_constants import get_hermes_home
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
 
     job = get_job(str(job_id)) or {}
     ldq = job.get("last_delivery_queued")

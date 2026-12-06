@@ -811,7 +811,7 @@ def _await_admission(home, delivery_id: str, timeout: float) -> Optional[dict]:
     state a late admit starts in is exactly "no file yet". Polling the store keeps that distinction:
     absence is pending, a record's status is the disposition.
     """
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
 
     deadline = time.monotonic() + max(0.0, timeout)
     while True:

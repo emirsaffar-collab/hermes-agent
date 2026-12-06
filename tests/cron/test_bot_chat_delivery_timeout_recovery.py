@@ -78,7 +78,7 @@ def _receipts(job) -> dict:
 def test_timeout_after_admission_is_not_a_delivery_failure(tmp_path, monkeypatch):
     """Admission survives a lost answer: the job carries a queued receipt, and the caller's
     ``delivery_errors`` rule therefore keeps it out of ``delivery_failed``."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox)
@@ -95,7 +95,7 @@ def test_timeout_after_admission_is_not_a_delivery_failure(tmp_path, monkeypatch
 def test_timeout_without_a_receipt_is_unknown_not_a_failure(tmp_path, monkeypatch):
     """Nothing on disk after the grace is not proof of non-delivery: the authority may still be
     mid-turn. The job carries ``unknown`` so the caller books it as unverified, not as failed."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, write_receipt=False)
@@ -112,7 +112,7 @@ def test_timeout_without_a_receipt_is_unknown_not_a_failure(tmp_path, monkeypatc
 
 def test_pre_dial_failure_stays_definite(tmp_path, monkeypatch):
     """``PreDialError`` means nothing reached the authority: that is a real delivery failure."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, write_receipt=False,
@@ -128,7 +128,7 @@ def test_pre_dial_failure_stays_definite(tmp_path, monkeypatch):
 
 def test_settled_receipt_recovered_after_a_raise_reads_as_delivered(tmp_path, monkeypatch):
     """The owner settled inside the grace: no error at all."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, status="settled")
@@ -141,7 +141,7 @@ def test_settled_receipt_recovered_after_a_raise_reads_as_delivered(tmp_path, mo
 def test_a_receipt_for_a_different_payload_is_never_recovered(tmp_path, monkeypatch):
     """The delivery id is deterministic per run; a record holding another payload is a
     different admission and must not launder this failure."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, message="some other payload")
@@ -158,7 +158,7 @@ def test_a_receipt_for_a_different_payload_is_never_recovered(tmp_path, monkeypa
 def test_a_diagnostic_receipt_does_not_admit_a_result_payload(tmp_path, monkeypatch):
     """Same text, different category = different admission. The success path compares both, so
     the recovery must too, or a muted notice would vouch for a result that never went out."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, category="diagnostic")
@@ -177,7 +177,7 @@ def test_a_receipt_that_appears_late_is_still_recognised(tmp_path, monkeypatch):
     This is the live shape — a 30 s rpc budget lapsing while the owner is mid-turn. An instant
     re-read (design v1) sees an empty store here and calls a delivered payload a failure.
     """
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, write_after=0.2)
@@ -202,7 +202,7 @@ def test_the_grace_waits_instead_of_reading_once(tmp_path, monkeypatch):
     already own a receipt), so using it here made the grace a no-op — measured at 0.00 s by
     scripts/probe-late-admit.py. This case pins the wait itself, not just the verdict.
     """
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, write_receipt=False)
@@ -222,7 +222,7 @@ def test_the_grace_waits_instead_of_reading_once(tmp_path, monkeypatch):
 def test_an_unreadable_receipt_is_unknown_not_a_failure(tmp_path, monkeypatch):
     """A receipt the grace could not read is a blind spot, not proof of non-delivery: the class
     of the read error is logged, and the job still reports ``unknown``."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _install_authority(monkeypatch, mailbox, write_receipt=False)
