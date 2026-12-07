@@ -263,6 +263,7 @@ def apply_stop_gates(
             _platform in _NON_STREAMING_GATEWAY_PLATFORMS
             and not agent._interim_content_was_streamed(final_response or "")
         )
+        final_msg["_verify_interim_withheld"] = not _emit_interim
         _append_interim_answer(
             agent, final_msg, messages, conversation_history, "pre_verify interim flush failed",
             final_response=final_response, emit_interim=_emit_interim,

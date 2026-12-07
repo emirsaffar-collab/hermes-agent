@@ -4037,6 +4037,7 @@ class _SummaryPhase:
     abort_prompt: Optional[str] = None
     caller_messages: Optional[list] = None
     detached_ephemeral_tail: list = dataclasses.field(default_factory=list)
+    ephemeral_modified: bool = False
 
 
 def _run_summary_phase(
@@ -4051,6 +4052,7 @@ def _run_summary_phase(
     caller_messages = messages
     messages, detached_ephemeral_tail = _detach_trailing_ephemeral_continuation(messages)
     messages = _strip_interior_ephemeral_scaffolding(messages)
+    _ephemeral_modified = bool(detached_ephemeral_tail) or (messages is not caller_messages)
     pre_msg_count = len(messages)
     _activity_heartbeat: Optional[_CompressionActivityHeartbeat] = None
     messages_before_compression = None
@@ -4124,10 +4126,11 @@ def _run_summary_phase(
             else "commit_fence_cancelled" if _host_cancel else "explicit_interrupt", attempt.seed,
         )
         return _SummaryPhase(
-            messages=caller_messages if detached_ephemeral_tail else messages,
+            messages=caller_messages if _ephemeral_modified else messages,
             abort_prompt=_existing_system_prompt(agent, system_message),
             caller_messages=caller_messages,
             detached_ephemeral_tail=detached_ephemeral_tail,
+            ephemeral_modified=_ephemeral_modified,
         )
     except BaseException as _compress_exc:
         _restore_messages_snapshot(messages, messages_before_compression)
@@ -4143,6 +4146,7 @@ def _run_summary_phase(
         messages=messages, compressed=compressed, messages_before_compression=messages_before_compression,
         approx_tokens=approx_tokens, pre_msg_count=pre_msg_count,
         caller_messages=caller_messages, detached_ephemeral_tail=detached_ephemeral_tail,
+        ephemeral_modified=_ephemeral_modified,
     )
 
 
@@ -4413,6 +4417,7 @@ def compress_context(
     messages_before_compression = phase.messages_before_compression
     approx_tokens, _pre_msg_count = phase.approx_tokens, phase.pre_msg_count
     detached_ephemeral_tail = phase.detached_ephemeral_tail
+    ephemeral_modified = phase.ephemeral_modified or bool(detached_ephemeral_tail)
     caller_messages = phase.caller_messages if phase.caller_messages is not None else messages
     effect_messages_before = _snapshot_compression_effect_input(messages_before_compression, verbatim_tail)
     _commit_fence_entered = False
@@ -4427,7 +4432,7 @@ def compress_context(
         ):
             # Engines may mutate their input in place; a refused candidate must not leak that mutation.
             _restore_messages_snapshot(messages, messages_before_compression)
-            return (caller_messages if detached_ephemeral_tail else messages), _existing_system_prompt(
+            return (caller_messages if ephemeral_modified else messages), _existing_system_prompt(
                 agent, system_message
             )
         if commit_fence is not None:
@@ -4448,7 +4453,7 @@ def compress_context(
                     agent, attempt.started_at,
                     STALL_INTERRUPTED_FAILURE_CLASS if _stall_backoff else "commit_fence_cancelled", attempt.seed,
                 )
-                return (caller_messages if detached_ephemeral_tail else messages), _existing_sp
+                return (caller_messages if ephemeral_modified else messages), _existing_sp
         _warn_summary_or_aux_fallback(agent)
         # A just-delivered reply the engine folded away must stay live or the
         # next render drops it from the surface (#118900). It runs FIRST: the
@@ -4489,7 +4494,7 @@ def compress_context(
         )
         if commit.refused_prompt is not None:
             _restore_messages_snapshot(messages, messages_before_compression)
-            return (caller_messages if detached_ephemeral_tail else messages), commit.refused_prompt
+            return (caller_messages if ephemeral_modified else messages), commit.refused_prompt
         compressed = commit.compressed
         split_status = commit.split_status
         _finish_compaction_boundary_result = _finish_compaction_boundary(

@@ -180,31 +180,56 @@ def _absorb_continuation_fragments(final_response: Any, parts: Any, messages: An
     return _join_truncated_parts([*parts, (final_response, False)]), True
 
 
-def _supersede_pending_verify_interims(agent: Any, final_response: Any) -> int:
+def _supersede_pending_verify_interims(agent: Any, final_response: Any) -> tuple[int, Any]:
     """Hide superseded ``verify_hook_continue`` interim drafts in memory and SQLite
     right BEFORE the final replacement row is appended and flushed.
+
+    Returns ``(superseded_count, effective_final_response)``.
 
     Gated by ``is_superseding_replacement`` so genuine short addenda keep their draft
     visible (and folded on replay), while complete replacement replies (including
     chained N>=2 retries) leave exactly one clean user-visible assistant bubble.
+    On non-streaming gateway platforms where the interim draft was withheld from the
+    user, a short addendum is folded after the latest withheld draft so the user never
+    loses the withheld content.
     """
     pending = getattr(agent, "_pending_verify_interims", None)
     if not pending:
-        return 0
+        return 0, final_response
     interims = list(pending)
     agent._pending_verify_interims = []
     final_text = final_response if isinstance(final_response, str) else ""
     if not final_text.strip():
-        return 0
+        return 0, final_response
 
     from session_rules.turns import flatten_message_text, is_superseding_replacement
 
+    # Non-streaming gateway data-loss guard: if an interim draft was withheld from the user
+    # and the model answered with a short addendum instead of a self-contained replacement,
+    # prepend the latest withheld draft so the user receives what the model believes they saw.
+    withheld_fallback = None
+    for interim_msg in reversed(interims):
+        if not isinstance(interim_msg, dict) or not interim_msg.get("_verify_interim_withheld"):
+            continue
+        interim_text = flatten_message_text(interim_msg.get("content"))
+        if interim_text.strip() and not is_superseding_replacement(interim_text, final_text):
+            withheld_fallback = interim_text.strip()
+            break
+    effective_final = final_response
+    if withheld_fallback is not None:
+        final_text = f"{withheld_fallback}\n\n{final_text.strip()}"
+        effective_final = final_text
+
     store = None
     session_id = getattr(agent, "session_id", None)
-    if session_id:
+    if session_id and not getattr(agent, "_persist_disabled", False):
         try:
             from agent.agent_init_session import agent_interface, stand_in_interface
-            store = agent_interface(agent) or stand_in_interface(getattr(agent, "_session_db", None))
+            store = (
+                agent_interface(agent)
+                or getattr(agent, "persistence", None)
+                or stand_in_interface(getattr(agent, "_session_db", None))
+            )
         except Exception:
             store = None
 
@@ -214,7 +239,7 @@ def _supersede_pending_verify_interims(agent: Any, final_response: Any) -> int:
             continue
         interim_content = interim_msg.get("content")
         interim_text = flatten_message_text(interim_content)
-        if not is_superseding_replacement(interim_text, final_text):
+        if withheld_fallback is None and not is_superseding_replacement(interim_text, final_text):
             continue
         meta = dict(interim_msg.get("display_metadata") or {})
         meta["model_only"] = True
@@ -222,7 +247,12 @@ def _supersede_pending_verify_interims(agent: Any, final_response: Any) -> int:
         interim_msg["display_kind"] = "hidden"
         interim_msg["display_metadata"] = meta
         superseded += 1
-        if store is not None and session_id and isinstance(interim_content, str):
+        if (
+            store is not None
+            and session_id
+            and isinstance(interim_content, str)
+            and interim_msg.get("_db_persisted")
+        ):
             try:
                 store.messages.set_latest_matching_message_display_kind(
                     session_id,
@@ -230,6 +260,8 @@ def _supersede_pending_verify_interims(agent: Any, final_response: Any) -> int:
                     content=interim_content,
                     display_kind="hidden",
                     display_metadata=meta,
+                    finish_reason="verify_hook_continue",
+                    exclude_hidden=True,
                 )
             except Exception:
                 logger.debug(
@@ -237,7 +269,7 @@ def _supersede_pending_verify_interims(agent: Any, final_response: Any) -> int:
                     session_id,
                     exc_info=True,
                 )
-    return superseded
+    return superseded, effective_final
 
 
 def finish_text_response(
@@ -518,7 +550,13 @@ def finish_text_response(
             _frag.pop("_absorbed_continuation_fragment", None)
             _frag.pop("_absorbed_continuation_nudge", None)
 
-    _supersede_pending_verify_interims(agent, final_response)
+    _, _effective_final = _supersede_pending_verify_interims(agent, final_response)
+    if _effective_final != final_response:
+        final_response = _effective_final
+        if _promoted:
+            final_msg["api_content"] = final_response
+        else:
+            final_msg["content"] = final_response
     append_message(messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps
     # _persist_session idempotent). Failure must NOT abort the turn: finalize retries.

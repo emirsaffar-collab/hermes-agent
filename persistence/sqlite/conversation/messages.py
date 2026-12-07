@@ -458,12 +458,15 @@ class SQLiteMessageRepository:
 
     def set_latest_matching_message_display_kind(self, session_id: SessionId, *, role: str, content: str,
                                                  display_kind: str,
-                                                 display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
+                                                 display_metadata: Optional[Mapping[str, JsonValue]] = None,
+                                                 finish_reason: Optional[str] = None,
+                                                 exclude_hidden: bool = False) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return set_latest_matching_message_display_kind(holder,
                 session_id, role=role, content=content, display_kind=display_kind,
-                display_metadata=None if display_metadata is None else dict(display_metadata))
+                display_metadata=None if display_metadata is None else dict(display_metadata),
+                finish_reason=finish_reason, exclude_hidden=exclude_hidden)
 
     def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str) -> bool:
         holder = self._store.holder()

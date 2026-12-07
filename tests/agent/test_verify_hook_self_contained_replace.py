@@ -238,8 +238,9 @@ def test_chained_two_vhc_retries_hide_both_drafts_and_preserve_clean_final(tmp_p
     assert len(agent._pending_verify_interims) == 2
 
     # Attempt 2 -> clean final commit via _supersede_pending_verify_interims + flush
-    hidden_count = _supersede_pending_verify_interims(agent, final_text)
+    hidden_count, eff_final = _supersede_pending_verify_interims(agent, final_text)
     assert hidden_count == 2
+    assert eff_final == final_text
     assert agent._pending_verify_interims == []
     final_msg = {"role": "assistant", "content": final_text, "finish_reason": "stop"}
     messages.append(final_msg)
@@ -293,8 +294,9 @@ def test_short_addendum_keeps_draft_visible_and_folds_in_model_replay(tmp_path):
             pending_verification_response_previewed=False,
         )
 
-    hidden_count = _supersede_pending_verify_interims(agent, addendum_text)
+    hidden_count, eff_final = _supersede_pending_verify_interims(agent, addendum_text)
     assert hidden_count == 0
+    assert eff_final == addendum_text
     final_msg = {"role": "assistant", "content": addendum_text, "finish_reason": "stop"}
     messages.append(final_msg)
     agent._flush_messages_to_session_db(messages)
@@ -333,7 +335,9 @@ def test_identical_text_final_stays_visible_while_draft_hidden(tmp_path):
             pending_verification_response_previewed=False,
         )
 
-    assert _supersede_pending_verify_interims(agent, same_text) == 1
+    hidden_count, eff_final = _supersede_pending_verify_interims(agent, same_text)
+    assert hidden_count == 1
+    assert eff_final == same_text
     final_msg = {"role": "assistant", "content": same_text, "finish_reason": "stop"}
     messages.append(final_msg)
     agent._flush_messages_to_session_db(messages)
@@ -383,14 +387,21 @@ def test_supersede_works_with_modern_persistence_handle(tmp_path):
         pers.messages.append(
             sid, NewMessage(role="assistant", content=draft_text, finish_reason="verify_hook_continue"),
         )
-        draft_msg = {"role": "assistant", "content": draft_text, "finish_reason": "verify_hook_continue"}
+        draft_msg = {
+            "role": "assistant",
+            "content": draft_text,
+            "finish_reason": "verify_hook_continue",
+            "_db_persisted": True,
+        }
         agent = SimpleNamespace(
             session_id=sid,
             persistence=pers,
-            _session_db=object(),  # writer_interface checks store is not None
+            _session_db=None,  # works purely via agent.persistence without legacy _session_db
             _pending_verify_interims=[draft_msg],
         )
-        assert _supersede_pending_verify_interims(agent, final_text) == 1
+        hidden_count, eff_final = _supersede_pending_verify_interims(agent, final_text)
+        assert hidden_count == 1
+        assert eff_final == final_text
         pers.messages.append(sid, NewMessage(role="assistant", content=final_text, finish_reason="stop"))
 
         rows = [r for r in pers.messages.read_transcript(sid) if r.role == "assistant"]
@@ -402,3 +413,193 @@ def test_supersede_works_with_modern_persistence_handle(tmp_path):
         assert rows[1].display_kind is None
     finally:
         pers.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Review-hardening regressions (identical chained retries, unflushed drafts,
+#    detached forks, non-streaming withheld short addendum)
+# ---------------------------------------------------------------------------
+
+def test_identical_text_chained_retries_hide_both_drafts_in_sqlite(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "s-ident-chain"
+    db.create_session(sid, source="desktop", model="google/gemini-4-neon")
+    db.append_message(session_id=sid, role="user", content="Run.")
+
+    agent = _make_fake_agent(db, sid, platform="desktop")
+    messages = [{"role": "user", "content": "Run.", "_db_persisted": True}]
+    same_draft = ("Repeated identical draft text across two retries. " * 12).strip()
+    final_text = ("Repeated identical draft text across two retries. " * 12 + "Done.").strip()
+
+    for nudge in ("Nudge 1", "Nudge 2"):
+        draft = {"role": "assistant", "content": same_draft}
+        with patch("agent.turn_stop_gates._pre_verify_nudge", return_value=nudge):
+            apply_stop_gates(
+                agent, draft, final_response=same_draft, messages=messages,
+                conversation_history=None, pending_verification_response=None,
+                pending_verification_response_previewed=False,
+            )
+
+    hidden_count, _ = _supersede_pending_verify_interims(agent, final_text)
+    assert hidden_count == 2
+    messages.append({"role": "assistant", "content": final_text, "finish_reason": "stop"})
+    agent._flush_messages_to_session_db(messages)
+
+    rows = [r for r in db.get_messages(sid) if r["role"] == "assistant"]
+    assert len(rows) == 3
+    assert rows[0]["display_kind"] == "hidden"
+    assert rows[1]["display_kind"] == "hidden"
+    assert rows[2]["display_kind"] is None
+
+
+def test_unflushed_interim_never_hides_earlier_turns_real_answer(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "s-unflushed"
+    db.create_session(sid, source="desktop", model="google/gemini-4-neon")
+    earlier_reply = ("Earlier completed turn answer that must never be hidden. " * 10).strip()
+    db.append_message(session_id=sid, role="user", content="Turn 1")
+    db.append_message(session_id=sid, role="assistant", content=earlier_reply, finish_reason="stop")
+    db.append_message(session_id=sid, role="user", content="Turn 2")
+
+    # Interim draft failed to flush to SQLite (_db_persisted absent) yet has identical text!
+    unflushed_draft = {
+        "role": "assistant",
+        "content": earlier_reply,
+        "finish_reason": "verify_hook_continue",
+    }
+    agent = _make_fake_agent(db, sid, platform="desktop")
+    agent._pending_verify_interims = [unflushed_draft]
+
+    hidden_count, _ = _supersede_pending_verify_interims(agent, earlier_reply + " Extra.")
+    assert hidden_count == 1
+    assert unflushed_draft["display_kind"] == "hidden"
+
+    # Earlier turn's persisted row MUST stay visible!
+    rows = [r for r in db.get_messages(sid) if r["role"] == "assistant"]
+    assert len(rows) == 1
+    assert rows[0]["display_kind"] is None
+
+
+def test_persist_disabled_detached_fork_never_mutates_parent_sqlite(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "s-parent"
+    db.create_session(sid, source="desktop", model="google/gemini-4-neon")
+    draft_text = ("Parent session draft text. " * 15).strip()
+    db.append_message(session_id=sid, role="user", content="Parent ask")
+    db.append_message(session_id=sid, role="assistant", content=draft_text, finish_reason="verify_hook_continue")
+
+    fork_draft = {
+        "role": "assistant",
+        "content": draft_text,
+        "finish_reason": "verify_hook_continue",
+        "_db_persisted": True,
+    }
+    fork_agent = _make_fake_agent(db, sid, platform="desktop")
+    fork_agent._persist_disabled = True
+    fork_agent._pending_verify_interims = [fork_draft]
+
+    hidden_count, _ = _supersede_pending_verify_interims(fork_agent, draft_text + " Fork final.")
+    assert hidden_count == 1
+    assert fork_draft["display_kind"] == "hidden"
+
+    # Parent SQLite row MUST remain untouched!
+    rows = [r for r in db.get_messages(sid) if r["role"] == "assistant"]
+    assert rows[0]["display_kind"] is None
+
+
+def test_non_streaming_gateway_withheld_draft_folds_short_addendum_to_prevent_data_loss(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "s-gchat-addendum"
+    db.create_session(sid, source="google_chat", model="google/gemini-4-neon")
+    db.append_message(session_id=sid, role="user", content="Status?")
+
+    agent = _make_fake_agent(db, sid, platform="google_chat")
+    messages = [{"role": "user", "content": "Status?", "_db_persisted": True}]
+
+    draft_text = ("Detailed order status report with all 5 invoice rows. " * 20).strip()
+    addendum = "Verified — re-ran ERP query, all 5 rows match."
+    draft = {"role": "assistant", "content": draft_text}
+    with patch("agent.turn_stop_gates._pre_verify_nudge", return_value="Re-verify ERP."):
+        apply_stop_gates(
+            agent, draft, final_response=draft_text, messages=messages,
+            conversation_history=None, pending_verification_response=None,
+            pending_verification_response_previewed=False,
+        )
+    assert agent._emitted == []
+    assert draft["_verify_interim_withheld"] is True
+
+    hidden_count, eff_final = _supersede_pending_verify_interims(agent, addendum)
+    assert hidden_count == 1
+    assert draft_text in eff_final
+    assert addendum in eff_final
+    assert draft["display_kind"] == "hidden"
+
+    rows = [r for r in db.get_messages(sid) if r["role"] == "assistant"]
+    assert rows[0]["display_kind"] == "hidden"
+
+
+def test_meet_bot_external_guest_dom_probe_blocks_even_before_brief_sharing(monkeypatch, tmp_path):
+    from plugins.google_meet import meet_bot
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("UOP_MEETINGS_API_KEY", "test-brief-key")
+
+    cfg = SimpleNamespace(
+        meet_url="https://meet.google.com/abc-defg-hij",
+        out_dir="/tmp",
+        brief_url="https://meetings.uropenn.se/brief/123",
+        brief_title="",
+        is_external=False,
+    )
+    state = SimpleNamespace(
+        brief_url="",
+        brief_sharing=False,
+        external_latched=True,
+    )
+    # _refresh_brief_canvas must block an internal brief when external_latched is True
+    # even if cfg.is_external was still False.
+    class _FakeResp:
+        status = 200
+
+    routed_headers = {}
+
+    class _FakeBPage:
+        def __init__(self):
+            self.closed = False
+            self._route_cb = None
+        def is_closed(self): return self.closed
+        def set_viewport_size(self, *_a, **_kw): pass
+        def route(self, _pat, cb): self._route_cb = cb
+        def goto(self, url, **_kw):
+            assert self._route_cb is not None
+            # Exercise the origin-scoped route callback on both same-origin and 3rd-party URLs
+            for test_url, key in ((url, "same"), ("https://fonts.googleapis.com/css2", "third")):
+                captured = {}
+                class _Req:
+                    def __init__(self, u):
+                        self.url = u
+                        self.headers = {"accept": "*/*"}
+                class _Route:
+                    request = _Req(test_url)
+                    def continue_(self, headers=None):
+                        captured["headers"] = headers
+                self._route_cb(_Route())
+                routed_headers[key] = captured.get("headers")
+            return _FakeResp()
+        def evaluate(self, _js, *_a):
+            return {"title": "Internal", "h1": "Internal", "audience": "internal", "hasInternalOnly": False}
+        def close(self): self.closed = True
+
+    fake_bpage = _FakeBPage()
+    class _FakeContext:
+        def new_page(self): return fake_bpage
+    class _FakePage:
+        context = _FakeContext()
+        def bring_to_front(self): pass
+
+    brief_state = {}
+    ok = meet_bot._refresh_brief_canvas(_FakePage(), brief_state, cfg, state)
+    assert ok is False
+    assert fake_bpage.closed is True
+    # Origin-scoped auth: same origin receives x-api-key; third-party font CDN does NOT!
+    assert routed_headers["same"] is not None and "x-api-key" in routed_headers["same"]
+    assert routed_headers["third"] is None

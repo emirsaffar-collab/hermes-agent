@@ -428,16 +428,24 @@ def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, 
 
 def set_latest_matching_message_display_kind(holder: StoreHolder, session_id: str, *, role: str, content: str,
                                              display_kind: str,
-                                             display_metadata: Optional[dict[str, Any]] = None) -> bool:
+                                             display_metadata: Optional[dict[str, Any]] = None,
+                                             finish_reason: Optional[str] = None,
+                                             exclude_hidden: bool = False) -> bool:
     """Stamp presentation metadata on this turn's freshly persisted row (newest active row by content,
     right after the serial turn flushed); the model still sees ``role``/``content`` unchanged, so
     producer provenance survives without classifying by content at render time."""
     if not session_id or not content or not display_kind:
         return False
+    clauses = ["session_id = ?", "role = ?", "content = ?", "active = 1"]
+    params: list[Any] = [session_id, role, _encode_content(content)]
+    if finish_reason is not None:
+        clauses.append("finish_reason = ?")
+        params.append(finish_reason)
+    if exclude_hidden:
+        clauses.append("COALESCE(display_kind, '') != 'hidden'")
+    sql = f"SELECT id FROM messages WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT 1"
     def _do(conn):
-        row = conn.execute("SELECT id FROM messages WHERE session_id = ? AND role = ? "
-            "AND content = ? AND active = 1 ORDER BY id DESC LIMIT 1",
-            (session_id, role, _encode_content(content))).fetchone()
+        row = conn.execute(sql, tuple(params)).fetchone()
         if row is None:
             return False
         conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ?",

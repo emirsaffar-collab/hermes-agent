@@ -253,6 +253,8 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
     # row; enforce "delivered final_response ⇒ assistant row" here. Compare content,
     # not role, so a matching verification candidate isn't dup'd.
     if final_response and not interrupted:
+        from agent.turn_final_response import _supersede_pending_verify_interims
+        _, final_response = _supersede_pending_verify_interims(agent, final_response)
         # Some recovery/fallback paths return a real final_response without adding a closing assistant
         # message to the transcript (e.g. the partial-stream and prior-turn-content recovery ``break`` sites
         # in ``conversation_loop``). If persisted as-is, the durable session can end at a tool/user message

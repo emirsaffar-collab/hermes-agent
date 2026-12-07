@@ -312,7 +312,9 @@ class MessageWritesMixin(MessageBase):
         return len(matched)
 
     def set_latest_matching_message_display_kind(self, session_id: SessionId, *, role: str, content: str, display_kind: str,
-                                                 display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
+                                                 display_metadata: Optional[Mapping[str, JsonValue]] = None,
+                                                 finish_reason: Optional[str] = None,
+                                                 exclude_hidden: bool = False) -> bool:
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)
         if transcript is None or not session_id or not content or not display_kind:
@@ -320,6 +322,10 @@ class MessageWritesMixin(MessageBase):
         stored = _payload(NewMessage(role=role, content=content)).content
         for row in reversed(transcript.active()):
             if row.message.role == role and row.message.content == stored:
+                if finish_reason is not None and row.message.finish_reason != finish_reason:
+                    continue
+                if exclude_hidden and row.message.display_kind == "hidden":
+                    continue
                 metadata = copy.deepcopy(dict(display_metadata)) if display_metadata else None
                 row.message = replace(row.message, display_kind=display_kind, display_metadata=metadata)
                 self._bump_transcript_revision(scope, session_id)

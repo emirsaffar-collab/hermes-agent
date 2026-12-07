@@ -2336,11 +2336,28 @@ def _refresh_brief_canvas(page, brief_state: dict, cfg: _BotConfig, state: _BotS
         if b_page is None or b_page.is_closed():
             b_page = page.context.new_page()
             b_page.set_viewport_size({"width": 1600, "height": 900})
-            _tok_p = Path.home() / ".hermes" / "tokens" / "uop-meetings-api-key"
+            _tok_p = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "tokens" / "uop-meetings-api-key"
             _file_key = _tok_p.read_text(encoding="utf-8").strip() if _tok_p.is_file() else ""
             b_api_key = os.environ.get("UOP_MEETINGS_SLED_API_KEY", "").strip() or os.environ.get("UOP_MEETINGS_API_KEY", "").strip() or _file_key or "uop-meetings-local-dev-key"
             b_actor = os.environ.get("HERMES_MEET_BRIEF_ACTOR", "").strip() or "moten@uropenn.se"  # health: allow HX002 -- optional actor override for meetings brief screenshare
-            _quiet(b_page.set_extra_http_headers, {"X-Api-Key": b_api_key, "X-Actor-Email": b_actor})
+            import urllib.parse
+            _brief_origin = urllib.parse.urlsplit(b_url)
+            _brief_netloc = _brief_origin.netloc.lower()
+            _brief_scheme = _brief_origin.scheme.lower()
+            if hasattr(b_page, "route") and _brief_netloc:
+                def _scoped_brief_auth(route, _netloc=_brief_netloc, _scheme=_brief_scheme, _key=b_api_key, _actor=b_actor):
+                    req = route.request
+                    parts = urllib.parse.urlsplit(req.url)
+                    if parts.netloc.lower() == _netloc and parts.scheme.lower() == _scheme:
+                        hdrs = dict(req.headers)
+                        hdrs["x-api-key"] = _key
+                        hdrs["x-actor-email"] = _actor
+                        route.continue_(headers=hdrs)
+                    else:
+                        route.continue_()
+                _quiet(b_page.route, "**/*", _scoped_brief_auth)
+            else:
+                _quiet(b_page.set_extra_http_headers, {"X-Api-Key": b_api_key, "X-Actor-Email": b_actor})
             resp = b_page.goto(b_url, wait_until="load", timeout=15_000)
             resp_status = int(getattr(resp, "status", 0) or 0) if resp is not None else 0
             if resp_status != 200:
@@ -2362,7 +2379,7 @@ def _refresh_brief_canvas(page, brief_state: dict, cfg: _BotConfig, state: _BotS
                 _quiet(b_page.close)
                 _quiet(page.bring_to_front)
                 return False
-            if getattr(cfg, "is_external", False) and str(meta_chk.get("audience") or "").lower() != "external-safe":
+            if (getattr(cfg, "is_external", False) or getattr(state, "external_latched", False)) and str(meta_chk.get("audience") or "").lower() != "external-safe":
                 sys.stderr.write(f"[meet_bot] brief_blocked reason=not_external_safe got={meta_chk!r}\n")
                 sys.stderr.flush()
                 _quiet(b_page.close)
@@ -2639,7 +2656,7 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 state.external_latched = True
                 if getattr(state, "brief_sharing", False):
                     _stop_brief_presentation(page, brief_state, state, reason="external_participant_detected")
-                    _latch_external_guest_kill(cfg, state, brief_state)
+                _latch_external_guest_kill(cfg, state, brief_state)
             dom_participants = _quiet(page.evaluate, "window.__hermesScrapeParticipants && window.__hermesScrapeParticipants()")
             if isinstance(dom_participants, list):
                 for _dp in dom_participants:
