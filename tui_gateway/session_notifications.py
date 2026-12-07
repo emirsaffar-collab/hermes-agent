@@ -816,14 +816,14 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
 
 
 def _notification_poller_loop(stop_event: threading.Event, sid: str, session: dict) -> None:
-    while not stop_event.is_set() and not session.get("_finalized") and not session.get("_closing"):
+    while True:
         try:
             with _session_profile_runtime_scope(session):
                 _notification_poller_scoped_loop(stop_event, sid, session)
             break
         except Exception as exc:
             _notif_log_failure("notification poller outer loop failed", exc)
-            if stop_event.wait(1.0):
+            if session.get("_finalized") or session.get("_closing") or stop_event.wait(1.0):
                 break
 
 
@@ -850,7 +850,7 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     last_kanban_poll = last_loop_poll = 0.0
     while not stop_event.is_set() and not session.get("_finalized"):
         now = time.monotonic()
-        from tools.process_registry import process_registry as _live_pr
+        from terminal_backends.process_registry import process_registry as _live_pr
         if _live_pr is not None and _live_pr.completion_queue is not queue:
             process_registry = _live_pr
             queue = _live_pr.completion_queue

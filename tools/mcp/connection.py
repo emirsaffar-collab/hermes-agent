@@ -31,6 +31,7 @@ from tools.mcp import transport as _transport
 from tools.mcp.auth import HermesTokenStorage, _oauth_interactive_enabled
 from tools.mcp.auth.flows import contextvar_set
 from tools.mcp.elicitation import ElicitationHandler, SamplingHandler
+from tools.mcp.structured_output import install_lenient_output_validation
 from tools.mcp.errors import (
     _MCP_HTTP_MAX_BODY_BYTES,
     McpCredentialsRejectedError,
@@ -121,6 +122,10 @@ class MCPServerTask:
         self._reconnect_event = asyncio.Event()
         self._tools: list = []
         self._registered_tool_names: list[str] = []
+        self._parked_tool_names: set[str] = set()
+        self._adopter_tool_names: dict[str, set[str]] = {}
+        self._in_connect_attempt: bool = False
+        self._connect_failure_seq: int = 0
         self._config: dict = {}
         self._error: Optional[BaseException] = None
         self._editor_frozen_manifest: Optional[str] = None
@@ -531,6 +536,11 @@ class MCPServerTask:
         self._park_reason = revival_reason
         self._park_quiet = quiet
         self._advance_generation()
+        self.session = None
+        if self._error is None:
+            self._ready.clear()
+        if self._registered_tool_names:
+            self._parked_tool_names.update(self._registered_tool_names)
         self._deregister_tools()
         self._reconnect_event.clear()
         paused = False
@@ -708,12 +718,18 @@ class MCPServerTask:
                 self._header_auth_park = None
                 run_transport = self._run_http if self._is_http() else self._run_stdio
                 self._resolved_identity = None
-                lifecycle_reason = await self._run_attempt(config, run_transport)
+                self._reconnect_event.clear()
+                self._in_connect_attempt = True
+                try:
+                    lifecycle_reason = await self._run_attempt(config, run_transport)
+                finally:
+                    self._in_connect_attempt = False
                 if not await self._on_clean_return(lifecycle_reason, budget):
                     break
             except asyncio.CancelledError:
                 self._advance_generation()
                 self.session = None
+                self._ready.clear()
                 raise
             except Exception as exc:  # health: allow BLE001 -- top-level reconnect supervisor classifies every transport error
                 self.session = None
@@ -783,10 +799,14 @@ class MCPServerTask:
         return True
 
     async def _backoff_sleep(self, budget: _RetryBudget) -> None:
-        await asyncio.sleep(_jittered(budget.backoff))
-        budget.backoff = min(budget.backoff * 2, _models._MAX_BACKOFF_SECONDS)
+        outcome = await self._wait_for_reconnect_or_shutdown(timeout=_jittered(budget.backoff))
+        if outcome == "reconnect":
+            budget.backoff = 1.0
+        elif outcome == "self-probe":
+            budget.backoff = min(budget.backoff * 2, _models._MAX_BACKOFF_SECONDS)
 
     async def _on_transport_error(self, exc: Exception, budget: _RetryBudget) -> bool:
+        self._connect_failure_seq += 1
         root = _errors._unwrap_exception_group(exc)
         failure_class = _errors._classify_mcp_failure(root)
         if self._is_recycled_stdio():
@@ -799,6 +819,7 @@ class MCPServerTask:
             self._recycled_reason = None
         if not self._ever_connected:
             return await self._on_initial_connect_error(exc, root, failure_class, budget)
+        self._ready.clear()
         if self._shutdown_event.is_set():
             logger.debug("MCP server '%s' disconnected during shutdown: %s: %s", self.name, type(root).__name__, root)
             return False
@@ -996,8 +1017,11 @@ class MCPServerTask:
                 task.cancel()
             await asyncio.gather(*self._pending_refresh_tasks, return_exceptions=True)
             self._pending_refresh_tasks.clear()
+        self._parked_tool_names.clear()
+        self._adopter_tool_names.clear()
         self._deregister_tools()
         self.session = None
+        self._ready.clear()
 
     def _deregister_tools(self) -> None:
         for tool_name in list(getattr(self, "_registered_tool_names", [])):
@@ -1067,12 +1091,17 @@ class MCPServerTask:
         return result
 
     async def _serve_session(self, session, connect_timeout: float, label: str = "", mark_lifecycle: bool = False) -> str:
+        # Before any tools/call: an outputSchema mismatch is a reachable server answering, so it must
+        # serve the result's content, not raise a RuntimeError that strikes the breaker (#101330).
+        install_lenient_output_validation(session, self.name)
         self.initialize_result = await self._negotiate_session(session, connect_timeout)
         self._reconnecting = False
         self.session = session
         if mark_lifecycle:
             self._mark_lifecycle_started()
         await self._discover_tools()
+        self._in_connect_attempt = False
+        self._reconnect_event.clear()
         self._ready.set()
         self._ever_connected = True
         _models._reset_server_error(self.name)
@@ -1085,6 +1114,7 @@ class MCPServerTask:
                 events_task.cancel()
         if reason in ("reconnect", "shutdown"):
             self.session = None
+            self._ready.clear()
         if label and reason == "reconnect":
             logger.info("MCP server '%s': reconnect requested — tearing down %s session", self.name, label)
         return reason
@@ -1106,6 +1136,8 @@ class MCPServerTask:
         ):
             raise eg
         logger.debug("MCP server '%s': transport TaskGroup exited after live session (%r) — reconnecting", self.name, eg)
+        self.session = None
+        self._ready.clear()
         return "reconnect"
 
     def _build_oauth_auth(self, url: str, config: dict):
@@ -1331,12 +1363,14 @@ class MCPServerTask:
         with _store.lock:
             owned = [key for key, live in _store.servers.items() if live is self]
         if self._registered_tool_names:
+            self._parked_tool_names.clear()
             for key in owned:
                 _registration._record_tool_trust_metadata(self.name, self._config, self._tools, key)
             return
         if not owned and not self._ready.is_set():
             return
         self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
+        self._parked_tool_names.clear()
         with _store.lock:
             for key in owned:
                 if _store.servers.get(key) is self:

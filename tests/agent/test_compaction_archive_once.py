@@ -124,7 +124,7 @@ def test_multihop_compaction_collapses_ancestor_archives_to_session_prefixes_and
     from persistence_assembly import open_persistence, profile_scope
     from session_rules.turns import _DB_PERSISTED_MARKER
     from tests.fixtures.storage_seed import seed_messages, seed_session
-    from tools.tool_result_storage import OLDER_ARCHIVE_PREFIX_HEADING, cleanup_spillover_cache
+    from tools.results import OLDER_ARCHIVE_PREFIX_HEADING, cleanup_spillover_cache
 
     c = _compressor()
     c._session_id = "20261120_010000_hop001"
@@ -179,7 +179,7 @@ def test_multihop_compaction_collapses_ancestor_archives_to_session_prefixes_and
         assert f"cache/pruned/{path.name}" not in hop2_text
     assert OLDER_ARCHIVE_PREFIX_HEADING in hop2_text
     assert f"20261120_010000_hop001_* ({len(hop1_summary_only_files)})" in hop2_text
-    from tools.tool_result_storage import ancestor_archive_prefix_counts
+    from tools.results import ancestor_archive_prefix_counts
     assert ancestor_archive_prefix_counts([{"content": "example cache/pruned/x.json and cache/pruned/0.json"}]) == {}
 
     # Retention sweep keeps both Hop 1 and Hop 2 files when both hops are persisted in state.db.
@@ -200,7 +200,7 @@ def test_multihop_compaction_collapses_ancestor_archives_to_session_prefixes_and
 
 def test_strip_deterministic_lean_sections_strips_exact_archive_blocks_and_preserves_prose():
     from agent.context_compressor import _strip_deterministic_lean_sections
-    from tools.tool_result_storage import ARCHIVE_LIST_HEADING, LEGACY_ARCHIVE_LIST_HEADING
+    from tools.results import ARCHIVE_LIST_HEADING, LEGACY_ARCHIVE_LIST_HEADING
 
     for heading in (ARCHIVE_LIST_HEADING, LEGACY_ARCHIVE_LIST_HEADING):
         sample = (

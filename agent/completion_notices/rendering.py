@@ -161,7 +161,7 @@ def _spill_full_summary(summary: str) -> "str | None":
     ``None`` on any failure — the trimmed head is still injected."""
     try:
         from agent.subagents.results import _spill_summary_to_file
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         path = _spill_summary_to_file(-1, summary)
         return to_agent_visible_cache_path(path) if path else None
     except Exception:

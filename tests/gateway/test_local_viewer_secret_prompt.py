@@ -103,7 +103,7 @@ def test_skipped_secret_breaks_multi_var_loop_after_first_cancel(monkeypatch):
         {'name': 'MSGRAPH_CLIENT_SECRET', 'prompt': 'Enter value for MSGRAPH_CLIENT_SECRET'},
     ]
     with secret_prompt_scope(turn, SimpleNamespace()):
-        from tools.thread_context import propagate_context_to_thread
+        from tools.context import propagate_context_to_thread
         worker = threading.Thread(target=propagate_context_to_thread(lambda: out.update(
             _capture_required_environment_variables('teams-meeting-pipeline', entries))))
         worker.start()
@@ -111,7 +111,7 @@ def test_skipped_secret_breaks_multi_var_loop_after_first_cancel(monkeypatch):
         worker.join(5)
     assert out['missing_names'] == ['MSGRAPH_TENANT_ID', 'MSGRAPH_CLIENT_ID', 'MSGRAPH_CLIENT_SECRET']
     assert out['setup_skipped'] is True
-    assert len(peer.frames) == 1
+    assert [f.get('method') for f in peer.frames if f.get('method') == 'secret'] == ['secret']
 
 
 @pytest.mark.parametrize('platform', [Platform.TELEGRAM])

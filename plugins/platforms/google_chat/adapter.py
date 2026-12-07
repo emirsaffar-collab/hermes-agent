@@ -1221,7 +1221,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
 
     def _is_button_only(self) -> bool:
         """Evaluate ``is_button_only_approval_platform`` inside this adapter's profile scope."""
-        from tools.approval_context import is_button_only_approval_platform
+        from approval.context import is_button_only_approval_platform
 
         ctx = getattr(self, "_scope_ctx", None)
         if ctx is not None:
@@ -1657,7 +1657,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
 
     async def _handle_button_click(self, envelope: dict[str, Any]) -> dict[str, Any]:
         """Verify clicker identity + state binding, resolve pending exec approval, update card."""
-        from tools.approval import resolve_gateway_approval_card
+        from approval.gate import resolve_gateway_approval_card
 
         click = self._extract_button_click(envelope)
         if click is None:

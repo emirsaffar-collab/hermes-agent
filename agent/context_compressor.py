@@ -64,7 +64,7 @@ from persistence.core.errors import PersistenceError
 from tools.todo_tool import TODO_INJECTION_HEADER
 from tools.patch_parser import patch_shape
 from tools.results import strip_archive_list
-from session_rules.turns import _content_text_for_contains, is_compaction_summary_message, user_originated_turn_view
+from session_rules.turns import _content_text_for_contains, is_compaction_summary_message, is_compression_continuation_marker, user_originated_turn_view
 from session_rules.turns import (
     _BACKGROUND_PROCESS_NOTIFICATION_PREFIX,
     _DB_PERSISTED_MARKER,
@@ -1362,13 +1362,13 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
     collected: list[str] = []
     used = 0
     for msg in reversed(turns):
-        if not isinstance(msg, dict) or msg.get("role") != "user":
+        if not isinstance(msg, dict) or msg.get("role") != "user" or is_compression_continuation_marker(msg):
             continue
         if ContextCompressor._has_merged_inflight_replay(msg):
             _, replay_tail = split_inflight_replay_turn(msg)
             if replay_tail is not None:
                 msg = replay_tail
-        if not _is_real_user_message(msg):
+        if is_compression_continuation_marker(msg) or not _is_real_user_message(msg):
             continue
         content = _typed_user_text(_content_text_for_contains(msg.get("content")))
         if _synthetic_user_row(content):
@@ -3771,7 +3771,7 @@ class ContextCompressor(
             # Non-string/multimodal-envelope shapes can't be hashed by text.
             if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
                 continue
-            h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+            h = hashlib.md5(content.encode("utf-8", errors="replace"), usedforsecurity=False).hexdigest()[:12]
             if h in content_hashes:
                 result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
                 pruned += 1
@@ -6215,9 +6215,23 @@ def split_inflight_replay_turn(message: Any) -> tuple[Optional[dict[str, Any]], 
     """Like ``split_user_originated_turn``, but also unwraps a mid-turn split-compaction carrier
     whose post-marker remainder starts with ``_INFLIGHT_TASK_REPLAY_HEADER`` (#CF-76)."""
     import copy
-    from session_rules.turns import SUMMARY_CARRIER_DURABLE_DISPLAY_METADATA_KEYS, split_user_originated_turn
+    from session_rules.turns import (
+        SUMMARY_CARRIER_DURABLE_DISPLAY_METADATA_KEYS,
+        _opens_with_replay_frame,
+        _without_replay_frame,
+        split_user_originated_turn,
+    )
     handoff, live_view = split_user_originated_turn(message)
-    if live_view is not None or not isinstance(message, dict) or message.get("role") != "user":
+    if live_view is not None:
+        if _opens_with_replay_frame(live_view.get("content")):
+            unwrapped = _without_replay_frame(live_view.get("content"))
+            if isinstance(unwrapped, str) and not unwrapped.strip():
+                return handoff, None
+            live_view = dict(live_view)
+            live_view["content"] = unwrapped
+            drop_stale_api_content(live_view)
+        return handoff, live_view
+    if not isinstance(message, dict) or message.get("role") != "user":
         return handoff, live_view
     if not ContextCompressor._has_merged_inflight_replay(message):
         return handoff, None

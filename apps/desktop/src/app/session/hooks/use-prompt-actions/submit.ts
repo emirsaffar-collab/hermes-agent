@@ -23,8 +23,8 @@ import {
   revokeDiscardedAttachmentPreviews
 } from '@/store/composer'
 import { serverOwnsComposerQueue } from '@/store/composer-queue'
-import { noteMessageSent } from '@/store/desktop-metrics'
 import { $hudMode } from '@/store/hud'
+import { noteSentMessage } from '@/store/ia-first-result'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { consumePendingCredentialWarning, requestDesktopOnboarding } from '@/store/onboarding'
 import { dropPendingSubmission, trackPendingSubmission } from '@/store/pending-submissions'
@@ -1255,9 +1255,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         const recoverStoredSessionId = targetStoredSessionId
 
         try {
-          // A bot's chat is a tile scoped to the `bots` workspace; the primary chat is Sessions mode.
-          noteMessageSent($sessionTiles.get().find(tile => tile.runtimeId === sessionId)?.workspaceMode ?? 'sessions')
-
           const { result, sessionId: receiptSessionId } = await withSessionNotFoundResume<SubmitReceipt>(
             sessionId,
             recoverStoredSessionId,
@@ -1455,6 +1452,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
           acceptedRuntimeSessionId = receiptSessionId
           acceptedByServer = true
+          const sentFrom = $sessionTiles.get().find(tile => tile.runtimeId === receiptSessionId)
+          noteSentMessage(sentFrom?.workspaceMode ?? 'sessions')
         } catch (firstErr) {
           if (firstErr instanceof SessionRecoveryAborted) {
             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })

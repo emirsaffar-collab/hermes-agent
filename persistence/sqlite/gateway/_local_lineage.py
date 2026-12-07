@@ -5,6 +5,7 @@ onto the lane. Each is a module function on the caller's open connection."""
 from __future__ import annotations
 
 import json
+import sqlite3
 
 from .._schema import _title_rank
 from .._schema_ddl import NONDEFAULT_POLICY_WHERE
@@ -20,21 +21,48 @@ def moved_receipts(conn, target_ids=None, sources=None):
     current target counts: an earlier ``/new`` segment that moved leaves the conversation the
     receipt guards local, and releasing it would strand that transcript. *target_ids* narrows the
     scan to the rows one repoint rewrote; *sources* narrows to rows whose current source is in
-    *sources*. Uses direct PK lookups for default receipts (``entry.session_id == owner``) and the
-    partial index ``idx_state_meta_local_policy_special`` (``NONDEFAULT_POLICY_WHERE``) for
-    repointed receipts, avoiding full ``state_meta`` scans while preserving ``local-*`` handoffs."""
-    if target_ids is not None:
-        target_tuple = tuple(dict.fromkeys(target_ids))
-        if not target_tuple:
-            return {}
-    else:
-        target_tuple = None
+    *sources*. Uses ``idx_state_meta_local_target`` for scoped target probes, and direct PK lookups
+    plus the partial index ``idx_state_meta_local_policy_special`` (``NONDEFAULT_POLICY_WHERE``)
+    for unscoped scans, avoiding full ``state_meta`` scans while preserving ``local-*`` handoffs."""
     if sources is not None:
         source_tuple = tuple(dict.fromkeys(sources))
         if not source_tuple:
             return {}
     else:
         source_tuple = None
+
+    # Match the partial expression index. TEXT is the affinity of sessions.id, including
+    # when an older receipt contains a numeric JSON id. Only the fixed prefix is SQL text.
+    target_expr = "CAST(CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END AS TEXT)"
+
+    if target_ids is not None:
+        if not target_ids:
+            return {}
+        # Drive each index probe from a requested ID, even after ANALYZE on a skewed store.
+        params: list = [len(POLICY_PREFIX) + 1, json.dumps(list(target_ids))]
+        source_clause = ""
+        if source_tuple is not None:
+            source_clause = f" AND s.source IN ({','.join('?' * len(source_tuple))})"
+            params.extend(source_tuple)
+        try:
+            rows = conn.execute(
+                f"SELECT substr(m.key, ?), s.id, s.source FROM "
+                f"json_each(?) AS wanted CROSS JOIN state_meta m INDEXED BY idx_state_meta_local_target "
+                f"ON {target_expr} = wanted.value AND wanted.type = 'text' CROSS JOIN sessions s "
+                f"ON s.id = {target_expr} WHERE m.key GLOB '{POLICY_PREFIX}*' AND s.session_key IS NOT NULL"
+                f"{source_clause} "
+                "AND s.session_key IS NOT CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.route') END",
+                params,
+            ).fetchall()
+            return {owner: (row_id, source) for owner, row_id, source in rows}
+        except sqlite3.OperationalError as exc:
+            if "no such index" not in str(exc):
+                raise
+        target_tuple = tuple(dict.fromkeys(t for t in target_ids if isinstance(t, str)))
+        if not target_tuple:
+            return {}
+    else:
+        target_tuple = None
 
     found = {}
 
@@ -52,7 +80,7 @@ def moved_receipts(conn, target_ids=None, sources=None):
         "CROSS JOIN state_meta m ON m.key = ? || s.id "
         f"WHERE {' AND '.join(where_s)} "
         "AND json_valid(m.value) "
-        "AND json_extract(m.value, '$.entry.session_id') = s.id "
+        f"AND {target_expr} = s.id "
         "AND s.session_key IS NOT json_extract(m.value, '$.route')",
         params_1,
     ).fetchall()
@@ -75,7 +103,7 @@ def moved_receipts(conn, target_ids=None, sources=None):
         params_2.extend(source_tuple)
     rows_nondefault = conn.execute(
         "SELECT substr(m.key, ?), s.id, s.source FROM state_meta m "
-        "JOIN sessions s ON s.id = json_extract(m.value, '$.entry.session_id') "
+        f"JOIN sessions s ON s.id = {target_expr} "
         f"WHERE {' AND '.join(where_2)}",
         params_2,
     ).fetchall()

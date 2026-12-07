@@ -284,7 +284,7 @@ class FileToolsIntegrationTests(unittest.TestCase):
         self.assertNotIn("_warning", w_child)
 
     def test_terminal_lifecycle_cache_invalidation_preserves_write_baselines(self):
-        from tools.terminal_tool_lifecycle import _clear_file_ops_cache
+        from terminal_backends.lifecycle import _clear_file_ops_cache
 
         p = self._write_seed("survive_reap.txt", "initial\n")
         self.assertNotIn("error", json.loads(read_file_tool(path=p, task_id="sess_active")))

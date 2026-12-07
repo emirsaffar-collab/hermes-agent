@@ -49,7 +49,7 @@ class TestEdgeTtsSpeed:
     def test_auto_voice_swedish_english_polish_and_custom_override(self, tmp_path):
         """Edge TTS auto-selects sv-SE-SofieNeural / en-US-AvaNeural / pl-PL-ZofiaNeural for
         default/generic voices while preserving explicit custom voices."""
-        from tools.tts_tool_providers import _select_edge_voice_for_text, _generate_edge_tts
+        from speech.synthesis.providers import _select_edge_voice_for_text, _generate_edge_tts
 
         assert _select_edge_voice_for_text("Hej Emir! Lagret är klart.", "sv-SE-SofieNeural") == "sv-SE-SofieNeural"
         assert _select_edge_voice_for_text("Hello Emir! The fleet is ready.", "sv-SE-SofieNeural") == "en-US-AvaNeural"

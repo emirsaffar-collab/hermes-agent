@@ -21,6 +21,7 @@ import {
   $focusedRuntimeId,
   $sessionTiles,
   previewScopeForRuntime,
+  runtimeSessionOwner,
   storedSessionIdForRuntimeId
 } from '@/store/session-states'
 
@@ -123,6 +124,10 @@ export function usePreviewRouting({ baseHandleGatewayEvent, currentCwd, requestG
             const url = resolved.kind === 'url' ? await reachablePreviewUrl(resolved.url) : resolved.url
             const reached = url === resolved.url ? resolved : { ...resolved, label: resolved.label || target, url }
 
+            const runtimeOwner = event.session_id ? runtimeSessionOwner(event.session_id) : undefined
+            const ownerConnectionId =
+              runtimeOwner && typeof runtimeOwner === 'object' ? runtimeOwner.connectionId : undefined
+
             openPreview(
               renderedHtmlTarget(trimmedLabel ? { ...reached, label: trimmedLabel } : reached),
               owner,
@@ -130,7 +135,7 @@ export function usePreviewRouting({ baseHandleGatewayEvent, currentCwd, requestG
               event.session_id || undefined,
               // Its profile: another profile's pinned Browser is not its to navigate.
               event.session_id ? previewScopeForRuntime(event.session_id) : undefined,
-              { background: !onScreen }
+              ownerConnectionId ? { background: !onScreen, ownerConnectionId } : { background: !onScreen }
             )
           })
         }

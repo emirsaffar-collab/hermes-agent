@@ -27,6 +27,7 @@ import {
 import { Tip, TipKeybindLabel } from '@/components/ui/tooltip'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { useI18n } from '@/i18n'
+import { browserUiScale } from '@/lib/browser-zoom'
 import { Search } from '@/lib/icons'
 import { lastInputModality } from '@/lib/input-modality'
 import { isEditableTarget } from '@/lib/keybinds/combo'
@@ -52,7 +53,7 @@ import {
 } from '@/store/global-nav'
 import { recordIaAction } from '@/store/ia-metrics'
 import type { IaAction } from '@/store/ia-metrics-contract'
-import { $sidebarOpen, setSidebarOpen, toggleSidebarOpen } from '@/store/layout'
+import { $sidebarOpen, toggleSidebarOpen } from '@/store/layout'
 import { openRouteTile } from '@/store/route-tiles'
 import { $selectedStoredSessionId } from '@/store/session'
 import { $focusedSessionIsTile } from '@/store/session-focus'
@@ -63,6 +64,7 @@ import { $pageHasSidebar, togglePageSidebar } from '../../overlays/page-sidebar'
 import { preloadRailPage } from '../../page-views'
 import { $widthClass } from '../../redesign/breakpoints'
 import { PortalSettingsMenu } from '../../redesign/portal-settings-menu'
+import { PortalUpdateRow } from '../../redesign/portal-update-row'
 import {
   appViewForPath,
   ARTIFACTS_ROUTE,
@@ -134,14 +136,6 @@ function usePanelToggle(): (area: string, active: boolean) => null | PanelToggle
   }
 }
 
-/** Picking a destination that has a panel shows it whole: a panel folded away elsewhere comes back
- *  with it. Below wide the panel is a sheet the band opens, so navigation leaves it closed. */
-function revealPanelFor(area: string) {
-  if (PANEL_AREAS.has(area) && $widthClass.get() === 'wide' && !$sidebarOpen.get()) {
-    setSidebarOpen(true)
-  }
-}
-
 interface RailButtonProps {
   active: boolean
   area: string
@@ -183,7 +177,8 @@ function RailButton({
       return
     }
 
-    revealPanelFor(area)
+    // Arriving never reopens a panel the user folded away: hiding the chat list is this window's
+    // choice and survives a trip through any other page; only the open destination's button folds it.
     onNavigate()
   }
 
@@ -224,18 +219,54 @@ function RailButton({
   )
 }
 
-/** Blue Hermes wing badge (HADESK-265 §2: 16×28 vertical badge centred on the 16px icon column). */
-function GlobalNavWingBadge() {
+/** Blue Hermes wing badge (HADESK-265 §2: 16×28 vertical badge centred on the 16px icon column).
+ *  It doubles as the rail's collapse/expand control — except in compact, where the rail is always
+ *  the icon strip and the badge is decoration, not a control. */
+function GlobalNavWingBadge({
+  collapsed,
+  compact,
+  navId,
+  onToggle
+}: {
+  collapsed: boolean
+  compact: boolean
+  navId: string
+  onToggle: () => void
+}) {
+  const { t } = useI18n()
+  const glyph = (
+    <span
+      aria-hidden
+      className="portal-nav-wing-glyph"
+      style={{
+        WebkitMaskImage: `url(${catalogWingRetro})`,
+        maskImage: `url(${catalogWingRetro})`
+      }}
+    />
+  )
+
+  if (compact) {
+    return (
+      <span aria-hidden className="portal-nav-wing-badge" data-slot="global-nav-badge">
+        {glyph}
+      </span>
+    )
+  }
+
   return (
-    <span aria-hidden className="portal-nav-wing-badge" data-slot="global-nav-badge">
-      <span
-        className="portal-nav-wing-glyph"
-        style={{
-          WebkitMaskImage: `url(${catalogWingRetro})`,
-          maskImage: `url(${catalogWingRetro})`
-        }}
-      />
-    </span>
+    <Tip label={collapsed ? t.titlebar.showSidebar : t.titlebar.hideSidebar} placement="left-rail">
+      <button
+        aria-controls={navId}
+        aria-expanded={!collapsed}
+        aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        className="portal-nav-wing-badge"
+        data-slot="global-nav-badge"
+        onClick={onToggle}
+        type="button"
+      >
+        {glyph}
+      </button>
+    </Tip>
   )
 }
 
@@ -334,6 +365,22 @@ function navProgressStyle(width: number, direction: NavDirection): CSSProperties
  *  six-pixel strip with no intent must not flash the hint. */
 const RESIZE_TIP_DELAY_MS = 200
 
+/** Minimum vertical clearance from the rail's top and bottom edges to the drag pill's centre, so
+ *  the ~26px release hint stays inside the rail and clear of top/bottom chrome at drag extremes. */
+const DRAG_PILL_EDGE_INSET_PX = 24
+
+function clampDragPillY(localY: number, railHeight: number): number {
+  const safeY = Number.isFinite(localY) ? localY : DRAG_PILL_EDGE_INSET_PX
+
+  if (railHeight <= 0) {
+    return Math.max(DRAG_PILL_EDGE_INSET_PX, Math.round(safeY))
+  }
+
+  const inset = Math.min(DRAG_PILL_EDGE_INSET_PX, railHeight / 2)
+
+  return Math.round(Math.min(railHeight - inset, Math.max(inset, safeY)))
+}
+
 /** True only when keyboard input drove the focus — the one focus state allowed to keep the
  *  separator's tip open. Radix opens a tip on ANY trigger focus, so a pointer click or drag must
  *  never latch it; the device behind the last interaction (not `:focus-visible`, which Chromium
@@ -359,6 +406,7 @@ function useGlobalNavResize() {
   const [announcement, setAnnouncement] = useState('')
   const [ariaValueText, setAriaValueText] = useState(() => describeNavWidth(collapsed, effectiveWidth))
   const dragRef = useRef<{ moved: boolean; startX: number; startWidth: number } | null>(null)
+  const navRef = useRef<HTMLElement | null>(null)
   const cleanupDragRef = useRef<(() => void) | null>(null)
   const frameRef = useRef<number | null>(null)
   const crossedCollapseSnap = useRef(false)
@@ -489,12 +537,18 @@ function useGlobalNavResize() {
   )
 
   const toggleNav = useCallback(() => {
+    // Compact lays the rail out at its icon width; there is no remembered width to open here, and
+    // toggling would only rewrite the stored preference a wide window should keep.
+    if (compact) {
+      return
+    }
+
     if (globalNavProgress($globalNavEffectiveWidth.get()) === 0) {
       startSnap(false, $globalNavWidth.get())
     } else {
       startSnap(true, GLOBAL_NAV_COLLAPSED_WIDTH)
     }
-  }, [startSnap])
+  }, [compact, startSnap])
 
   useEffect(() => {
     return () => {
@@ -580,12 +634,32 @@ function useGlobalNavResize() {
     cleanupDragRef.current?.()
 
     const pointerId = event.pointerId
+    const nav = navRef.current
+    const navRect = nav?.getBoundingClientRect()
+    const scale = browserUiScale(nav, navRect)
+    const navTop = navRect?.top ?? 0
+    const navHeight = navRect && navRect.height > 0 ? navRect.height / scale : 0
     const isRtl = getComputedStyle(document.documentElement).direction === 'rtl'
     const startWidth = $globalNavEffectiveWidth.get()
     const wasCollapsed = startWidth <= GLOBAL_NAV_COLLAPSED_WIDTH
+    let lastPillY: null | number = null
+
+    const updateDragPillY = (clientY: number) => {
+      if (wasCollapsed || !nav) {
+        return
+      }
+
+      const nextY = clampDragPillY((clientY - navTop) / scale, navHeight)
+
+      if (nextY !== lastPillY) {
+        lastPillY = nextY
+        nav.style.setProperty('--nav-drag-pill-y', `${nextY}px`)
+      }
+    }
 
     dragRef.current = { moved: false, startX: event.clientX, startWidth }
     $globalNavDragWidth.set(startWidth)
+    updateDragPillY(event.clientY)
     setDragging(true)
     setSuppressHover(false)
     crossedCollapseSnap.current = false
@@ -604,6 +678,8 @@ function useGlobalNavResize() {
 
         return
       }
+
+      updateDragPillY(moveEvent.clientY)
 
       const rawDelta = moveEvent.clientX - drag.startX
       const delta = isRtl ? -rawDelta : rawDelta
@@ -630,6 +706,7 @@ function useGlobalNavResize() {
     const detach = () => {
       dragRef.current = null
       cleanupDragRef.current = null
+      nav?.style.removeProperty('--nav-drag-pill-y')
       setDragging(false)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', finish)
@@ -767,10 +844,12 @@ function useGlobalNavResize() {
     ariaValueText,
     collapsed: progress === 0,
     collapsingPreview,
+    compact,
     direction,
     dragging,
     effectiveWidth,
     navId,
+    navRef,
     onResizeBlur,
     onResizeFocus,
     onResizeKeyDown,
@@ -781,7 +860,8 @@ function useGlobalNavResize() {
     progress,
     resizeHint,
     suppressHover,
-    tipOpen
+    tipOpen,
+    toggleNav
   }
 }
 
@@ -802,10 +882,12 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
     ariaValueText,
     collapsed,
     collapsingPreview,
+    compact,
     direction,
     dragging,
     effectiveWidth,
     navId,
+    navRef,
     onResizeBlur,
     onResizeFocus,
     onResizeKeyDown,
@@ -816,7 +898,8 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
     progress,
     resizeHint,
     suppressHover,
-    tipOpen
+    tipOpen,
+    toggleNav
   } = useGlobalNavResize()
   const routeView =
     pathname === SETTINGS_ROUTE && new URLSearchParams(search).get('agentProfile')
@@ -1001,10 +1084,11 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
       data-slot="global-nav"
       data-suppress-hover={suppressHover ? 'true' : undefined}
       id={navId}
+      ref={navRef}
       style={{ ...navProgressStyle(effectiveWidth, direction), width: `${effectiveWidth}px` }}
     >
       <div className="portal-nav-header" data-slot="global-nav-header">
-        <GlobalNavWingBadge />
+        <GlobalNavWingBadge collapsed={collapsed} compact={compact} navId={navId} onToggle={toggleNav} />
         <span className="portal-nav-brand">Hermes Agent</span>
         <Tip label={t.titlebar.search}>
           <Button
@@ -1040,6 +1124,7 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
       )}
       <div className="portal-rail-group portal-rail-foot">
         {footer}
+        <PortalUpdateRow />
         <PortalSettingsMenu active={view === 'settings'} />
       </div>
       {collapsingPreview && (

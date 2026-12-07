@@ -12,7 +12,7 @@ import { PanelEmpty } from '@/app/overlays/panel'
 import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
 import { Tip } from '@/components/ui/tooltip'
 import { type Translations, useI18n } from '@/i18n'
-import { isDesktopFsRemoteMode, isReadFileErrorResult } from '@/lib/desktop-fs'
+import { browserUiScale } from '@/lib/browser-zoom'
 import { guardGuestPointers } from '@/lib/guest-pointer-guard'
 import { hostHas } from '@/lib/host-capabilities'
 import { isLoopbackPreviewUrl, openPreviewTargetInBrowser, remoteInteractiveHtmlPreviewDocument } from '@/lib/local-preview'
@@ -81,6 +81,7 @@ import { type ConsoleEntry, type PreviewConsoleState } from './preview-console-s
 import { previewConsoleState } from './preview-console-store'
 import { runPreviewGuestScript, usePreviewDriveChannels, withPreviewDeadline } from './preview-drive-channels'
 import { LocalFilePreview, PreviewEmptyState, PreviewModeSwitcher } from './preview-file'
+import { usePreviewFileWatch, usePreviewReloads, useRemoteHtmlPreviewData } from './preview-file-watch'
 import { usePreviewGuestOffscreen } from './preview-guest-offscreen'
 import { type PreviewInputEvent } from './preview-input'
 import { PREVIEW_BROWSER_ATTR, registerPreviewNav } from './preview-nav'
@@ -177,7 +178,6 @@ interface PreviewLoadErrorState {
   url: string
 }
 
-const FILE_RELOAD_DEBOUNCE_MS = 200
 const SERVER_RESTART_TIMEOUT_MS = 45_000
 
 function loadErrorTitle(error: PreviewLoadErrorState, copy: Translations['preview']['web']): string {
@@ -403,7 +403,6 @@ export function PreviewPane({
   const [history, setHistory] = useState({ back: false, forward: false })
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<PreviewLoadErrorState | null>(null)
-  const [localReloadKey, setLocalReloadKey] = useState(0)
   const [annotate, setAnnotate] = useState(emptyAnnotateSession)
   const [draftNote, setDraftNote] = useState('')
   const annotateRef = useRef(annotate)
@@ -463,10 +462,13 @@ export function PreviewPane({
   const usesBrowserIframe = webSurface === 'iframe'
   const usesWebview = webSurface === 'webview'
 
+  const remoteHtml = useRemoteHtmlPreviewData(target, isRemoteHtml, sessionId)
   const remoteHtmlDocument = useMemo(
-    () => (isRemoteHtml ? remoteInteractiveHtmlPreviewDocument(target.dataUrl!) : null),
-    [isRemoteHtml, target.dataUrl]
+    () => (isRemoteHtml && remoteHtml.dataUrl ? remoteInteractiveHtmlPreviewDocument(remoteHtml.dataUrl) : null),
+    [isRemoteHtml, remoteHtml.dataUrl]
   )
+  const reloads = usePreviewReloads(setLoadError, isRemoteHtml, isRemoteHtmlTarget, isWebPreview, navigationRef, remoteHtml.reload, target.url, webviewRef)
+  const reloadPreview = reloads.reloadPreview
 
   const currentLabel = compactUrl(currentUrl)
 
@@ -488,6 +490,7 @@ export function PreviewPane({
 
       const handle = event.currentTarget
       const pointerId = event.pointerId
+      const scale = browserUiScale(handle)
       const startY = event.clientY
       const startHeight = consoleState.$height.get()
       const previousCursor = document.body.style.cursor
@@ -510,7 +513,7 @@ export function PreviewPane({
           return
         }
 
-        resize.push(clampConsoleHeight(startHeight + startY - moveEvent.clientY))
+        resize.push(clampConsoleHeight(startHeight + (startY - moveEvent.clientY) / scale))
       }
 
       const cleanup = () => {
@@ -539,22 +542,6 @@ export function PreviewPane({
     },
     [consoleState]
   )
-
-  const reloadPreview = useCallback(() => {
-    setLoadError(null)
-
-    if (!isWebPreview) {
-      setLocalReloadKey(key => key + 1)
-
-      return
-    }
-
-    if (webviewRef.current?.reloadIgnoringCache) {
-      webviewRef.current.reloadIgnoringCache()
-    } else {
-      navigationRef.current?.reload?.()
-    }
-  }, [isWebPreview])
 
   const annotateGuest = useCallback(() => createPreviewAnnotateGuest(webviewRef.current), [])
 
@@ -1047,100 +1034,7 @@ export function PreviewPane({
     reloadPreview()
   }, [appendConsoleEntry, copy.workspaceReloading, currentUrl, reloadPreview, reloadRequest, target.kind])
 
-  useEffect(() => {
-    if (
-      target.kind !== 'file' ||
-      isDesktopFsRemoteMode() ||
-      !window.hermesDesktop?.watchPreviewFile ||
-      !window.hermesDesktop?.onPreviewFileChanged
-    ) {
-      return
-    }
-
-    let active = true
-    let pendingReloadCount = 0
-    let pendingReloadUrl = ''
-    let reloadTimer: ReturnType<typeof setTimeout> | null = null
-    let watchId = ''
-
-    const flushReload = () => {
-      if (!active || pendingReloadCount === 0) {
-        return
-      }
-
-      const changedCount = pendingReloadCount
-      const changedUrl = pendingReloadUrl
-
-      pendingReloadCount = 0
-      pendingReloadUrl = ''
-
-      appendConsoleEntry({
-        level: 1,
-        message:
-          changedCount === 1
-            ? copy.fileChanged(compactUrl(changedUrl))
-            : copy.filesChanged(changedCount, compactUrl(changedUrl))
-      })
-
-      reloadPreview()
-    }
-
-    const unsubscribe = window.hermesDesktop.onPreviewFileChanged(payload => {
-      if (!active || payload.id !== watchId) {
-        return
-      }
-
-      pendingReloadCount += 1
-      pendingReloadUrl = payload.url
-
-      if (reloadTimer) {
-        clearTimeout(reloadTimer)
-      }
-
-      reloadTimer = setTimeout(() => {
-        reloadTimer = null
-        flushReload()
-      }, FILE_RELOAD_DEBOUNCE_MS)
-    })
-
-    void window.hermesDesktop
-      .watchPreviewFile(target.url)
-      .then(watch => {
-        // The file was already gone when the watch was requested (a restored
-        // tab probing a deleted path): structured data, not a rejection. The
-        // read below surfaces the tombstone; nothing to watch.
-        if (isReadFileErrorResult(watch)) {
-          return
-        }
-
-        if (!active) {
-          void window.hermesDesktop?.stopPreviewFileWatch?.(watch.id)
-
-          return
-        }
-
-        watchId = watch.id
-      })
-      .catch(error => {
-        appendConsoleEntry({
-          level: 2,
-          message: copy.watchFailed(error instanceof Error ? error.message : String(error))
-        })
-      })
-
-    return () => {
-      active = false
-      unsubscribe()
-
-      if (reloadTimer) {
-        clearTimeout(reloadTimer)
-      }
-
-      if (watchId) {
-        void window.hermesDesktop?.stopPreviewFileWatch?.(watchId)
-      }
-    }
-  }, [appendConsoleEntry, copy, reloadPreview, target.kind, target.url])
+  usePreviewFileWatch(target, sessionId, copy, appendConsoleEntry, reloads.autoRefreshPreview)
 
   // The guest is created ONCE per preview kind and reused across URL changes
   // within the session (#120265): an external target.url change steers the
@@ -1536,7 +1430,9 @@ export function PreviewPane({
                   onClick={event => {
                     if (isRemoteHtmlTarget) {
                       event.preventDefault()
-                      void openPreviewTargetInBrowser(target).catch(error => notifyError(error, t.preview.unavailable))
+                      void openPreviewTargetInBrowser(
+                        remoteHtml.dataUrl ? { ...target, dataUrl: remoteHtml.dataUrl } : target
+                      ).catch(error => notifyError(error, t.preview.unavailable))
                     }
                   }}
                   rel="noreferrer"
@@ -1615,9 +1511,10 @@ export function PreviewPane({
           )}
           {!isWebPreview && (
             <PreviewDocumentBody
+              autoReloadKey={reloads.localAutoReloadKey}
               onClose={onClose}
               onSelectRendered={canRenderHtmlFile ? () => selectRenderMode('preview') : undefined}
-              reloadKey={localReloadKey}
+              reloadKey={reloads.localReloadKey}
               sessionId={sessionId}
               target={target}
             />

@@ -16,9 +16,9 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.slash_commands import GatewaySlashCommandsMixin
 from plugins.platforms.google_chat.adapter import GoogleChatAdapter
-from tools import approval as approval_mod
-from tools import approval_context
-from toolsets import TOOLSETS
+from approval import context as approval_context
+from approval import gate as approval_mod
+from tools.toolsets import TOOLSETS
 
 
 def _make_adapter(*, allowed_ids: set[str] | None = None) -> GoogleChatAdapter:
@@ -152,7 +152,7 @@ async def test_p3_authorized_addon_click_resolves_and_updates_card():
         await adapter._send_exec_approval_prompt(_sample_prompt())
         approval_id = next(iter(adapter._approval_state))
 
-        with patch("tools.approval.resolve_gateway_approval_card", return_value=1) as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as mock_resolve:
             resp = await adapter.dispatch_http_event(
                 _addon_click(approval_id=approval_id, choice="once")
             )
@@ -182,7 +182,7 @@ async def test_p4_authorized_legacy_card_clicked_deny_resolves():
         await adapter._send_exec_approval_prompt(_sample_prompt())
         approval_id = next(iter(adapter._approval_state))
 
-        with patch("tools.approval.resolve_gateway_approval_card", return_value=1) as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as mock_resolve:
             resp = await adapter.dispatch_http_event(
                 _legacy_click(approval_id=approval_id, choice="deny")
             )
@@ -201,7 +201,7 @@ async def test_p5_unauthorized_actor_and_bot_click_fail_closed_without_dos():
         await adapter._send_exec_approval_prompt(_sample_prompt())
         approval_id = next(iter(adapter._approval_state))
 
-        with patch("tools.approval.resolve_gateway_approval_card", return_value=1) as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as mock_resolve:
             # Intruder human
             r1 = await adapter.dispatch_http_event(
                 _addon_click(
@@ -236,7 +236,7 @@ async def test_p6_cross_space_or_wrong_request_id_or_disallowed_choice_rejected(
         await adapter._send_exec_approval_prompt(_sample_prompt())
         approval_id = next(iter(adapter._approval_state))
 
-        with patch("tools.approval.resolve_gateway_approval_card", return_value=1) as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as mock_resolve:
             r_space = await adapter.dispatch_http_event(
                 _addon_click(approval_id=approval_id, choice="once", space_name="spaces/OTHER")
             )
@@ -263,7 +263,7 @@ async def test_p7_replay_after_resolution_returns_expired_without_resolving_twic
         await adapter._send_exec_approval_prompt(_sample_prompt())
         approval_id = next(iter(adapter._approval_state))
 
-        with patch("tools.approval.resolve_gateway_approval_card", return_value=1) as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as mock_resolve:
             await adapter.dispatch_http_event(_addon_click(approval_id=approval_id, choice="once"))
             r2 = await adapter.dispatch_http_event(_addon_click(approval_id=approval_id, choice="once"))
 
@@ -309,7 +309,7 @@ async def test_p8_forged_text_approve_rejected_on_button_only_platform_but_allow
     )
 
     with patch.object(approval_context, "_get_approval_config", return_value={"require_button_platforms": ["google_chat"]}):
-        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval", return_value=1) as mock_resolve:
             # Negative polarity: Google Chat text /approve MUST be blocked
             out_gchat = await dummy._handle_approve_command(gchat_ev)
             assert "disabled" in (out_gchat or "").lower()
@@ -383,7 +383,7 @@ async def test_p11_e2e_check_dangerous_command_to_google_chat_card_and_button_cl
     unblocks with approved=True."""
     import asyncio
     import threading
-    from tools.approval import (
+    from approval.gate import (
         check_all_command_guards,
         register_gateway_notify,
         unregister_gateway_notify,
@@ -462,7 +462,7 @@ def test_p12_fleet_control_disabled_toolsets_preserves_read_tools_and_blocks_wri
     """Verify the exact fleet-control combination: hermes-google-chat-readonly minus
     disabled_toolsets retains read_file/search_files/skills_list/skill_view/terminal
     and excludes write_file/patch/skill_manage/execute_code/cronjob_manage/browser_exec."""
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     enabled = set(resolve_toolset("hermes-google-chat-readonly"))
     disabled_toolsets = [
@@ -555,7 +555,7 @@ async def test_p14_workspace_addon_empty_invoked_function_and_full_url_action_fu
             },
         },
     }
-    with patch("tools.approval.resolve_gateway_approval_card", return_value=1) as mock_resolve:
+    with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as mock_resolve:
         resp = await adapter.dispatch_http_event(real_addon_event)
     mock_resolve.assert_called_once()
     cards = resp["hostAppDataAction"]["chatDataAction"]["updateMessageAction"]["message"]["cardsV2"]
@@ -753,7 +753,7 @@ async def test_p20_addon_click_with_url_invoked_function_accepts_own_url_and_rej
 
     with (
         patch.object(approval_context, "_get_approval_config", return_value={"require_button_platforms": ["google_chat"]}),
-        patch("tools.approval.resolve_gateway_approval_card", return_value=1) as mock_resolve,
+        patch("approval.gate.resolve_gateway_approval_card", return_value=1) as mock_resolve,
     ):
         # Foreign URL must be rejected without popping state
         foreign = _addon_click(
@@ -1087,7 +1087,7 @@ async def test_vg6_settled_card_uses_clean_html_without_raw_backtick_truncation(
     ev = _addon_click(approval_id="ap-vg6", choice="once", request_id="req-vg6")
     with (
         patch.object(approval_context, "_get_approval_config", return_value={"require_button_platforms": ["google_chat"]}),
-        patch("tools.approval.resolve_gateway_approval_card", return_value=1),
+        patch("approval.gate.resolve_gateway_approval_card", return_value=1),
     ):
         resp = await adapter.dispatch_http_event(ev)
 
@@ -1501,7 +1501,7 @@ async def test_vg15_timeout_after_approve_does_not_overwrite_and_double_tap_is_i
     mock_resolve = MagicMock(return_value=1)
     with (
         patch.object(approval_context, "_get_approval_config", return_value={"require_button_platforms": ["google_chat"]}),
-        patch("tools.approval.resolve_gateway_approval_card", new=mock_resolve),
+        patch("approval.gate.resolve_gateway_approval_card", new=mock_resolve),
     ):
         resp1 = await adapter._handle_button_click(click_envelope)
         # Double-tap immediately after

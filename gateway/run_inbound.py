@@ -24,7 +24,7 @@ from gateway.config import Platform
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_busy import approval_input_words
-from gateway.run_inbound_media import rehome_inbound_media
+from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
 from gateway.run_inbound_moa import GatewayInboundMoaMixin
@@ -1082,7 +1082,7 @@ class GatewayInboundMixin(
         """Dispatch built-in idle-path commands → ``(handled, result)``; prompt-rewriting commands
         mutate ``event.text`` and return ``(False, None)`` to fall through to the agent."""
         if canonical:
-            from tools.approval_context import (
+            from approval.context import (
                 BUTTON_ONLY_ALLOWED_SLASH_COMMANDS,
                 is_button_only_approval_platform,
             )
@@ -1261,7 +1261,7 @@ class GatewayInboundMixin(
         if not _handled:
             _handled, _result = await self._hm_dispatch_canonical_command(event, source, _quick_key, canonical)
         if not _handled and command:
-            from tools.approval_context import (
+            from approval.context import (
                 BUTTON_ONLY_ALLOWED_SLASH_COMMANDS,
                 is_button_only_approval_platform,
             )
@@ -1829,7 +1829,8 @@ class GatewayInboundMixin(
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
         image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
         if image_paths:
-            message_text = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
+            enriched = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
+            message_text = record_vision_note(event, message_text, enriched, image_paths)
         if audio_paths:
             message_text = await self._enrich_inbound_voice(event, source, message_text, audio_paths)
         message_text = self._prepend_inbound_media_file_notes(

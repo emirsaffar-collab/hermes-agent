@@ -269,16 +269,19 @@ class TestEngineDropsReplyEndToEnd:
         ]
         db, session_id, messages, agent = _seed(tmp_path, [], fold, FOLLOWER)
         # Persist the active user turn and tool chain before mid-turn compaction fires.
-        db.append_message(session_id, "user", FOLLOWER)
+        seed_messages(db, session_id, {"role": "user", "content": FOLLOWER})
         for row in fold[1:]:
-            db.append_message(
+            seed_messages(
+                db,
                 session_id,
-                row["role"],
-                row.get("content"),
-                tool_calls=row.get("tool_calls"),
-                tool_call_id=row.get("tool_call_id"),
+                {
+                    "role": row["role"],
+                    "content": row.get("content"),
+                    "tool_calls": row.get("tool_calls"),
+                    "tool_call_id": row.get("tool_call_id"),
+                },
             )
-        messages = db.get_messages_as_conversation(session_id, include_row_ids=True)
+        messages = conversation(db, session_id, ConversationRequest(include_row_ids=True))
 
         live, _live_contents = self._compress_and_read(db, session_id, agent, messages, tail_role="tool")
 
@@ -289,8 +292,9 @@ class TestEngineDropsReplyEndToEnd:
         assert (live[2].get("content") or "").strip() == FOLLOWER.strip()
         assert live[3].get("tool_calls")
 
-        display = db.get_messages_as_conversation(
-            session_id, include_ancestors=True, include_row_ids=True, include_compacted=True,
+        display = conversation(
+            db, session_id,
+            ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True),
         )
         assert _count_reply(display) == 1
         assert sum(1 for m in display if m.get("role") == "user" and (m.get("content") or "").strip() == FOLLOWER) == 1

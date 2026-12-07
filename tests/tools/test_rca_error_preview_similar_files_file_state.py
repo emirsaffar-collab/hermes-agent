@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 from agent.tool_dispatch_helpers import _extract_error_preview
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
 from tools.file_state import FileStateRegistry
 
