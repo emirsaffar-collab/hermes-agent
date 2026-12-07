@@ -946,10 +946,26 @@ def _wire_desktop_sinks() -> None:
             "agent.terminal.output", _owner_sid(session), {"process_id": session.id, "chunk": chunk})
     if getattr(process_registry, "on_close", None) is None:
         process_registry.on_close = lambda session, pid: _emit("terminal.close", _owner_sid(session), {"process_id": pid})
-    if not _desktop_ui_wired:
-        with contextlib.suppress(Exception):
-            from tools import desktop_ui
-            desktop_ui.set_emitter(lambda sid, event, payload: _emit(event, sid, payload))
+    with contextlib.suppress(Exception):
+        from tools import desktop_ui
+        cur = desktop_ui.get_emitter()
+        if not _desktop_ui_wired or cur is None:
+            if _desktop_ui_wired and cur is None:
+                logger.warning("desktop_ui emitter was cleared while _desktop_ui_wired=True; re-wiring")
+            tui_emit = lambda sid, event, payload: _emit(event, sid, payload)
+            if cur is not None and getattr(cur, "_local_desktop_ui", False):
+                prev_local = cur
+
+                def _combined_emit(sid, event, payload, _local=prev_local, _tui=tui_emit):
+                    try:
+                        _local(sid, event, payload)
+                    except RuntimeError:
+                        _tui(sid, event, payload)
+
+                _combined_emit._local_desktop_ui = True  # type: ignore[attr-defined]
+                desktop_ui.set_emitter(_combined_emit)
+            else:
+                desktop_ui.set_emitter(tui_emit)
             _desktop_ui_wired = True
 
 

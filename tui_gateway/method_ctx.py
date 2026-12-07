@@ -154,7 +154,12 @@ def reload_split_modules(server=None) -> dict:
     if server is None:
         raise RuntimeError("tui_gateway.server is not loaded")
     saved_pollers = list(getattr(server, "_notification_pollers", None) or [])
-    saved_desktop_wired = bool(getattr(server, "_desktop_ui_wired", False))
+    _dui_mod = sys.modules.get("tools.desktop_ui")
+    saved_desktop_wired = (
+        bool(getattr(server, "_desktop_ui_wired", False))
+        and _dui_mod is not None
+        and getattr(_dui_mod, "_emit", None) is not None
+    )
     split_set = set(_REGISTERED_SPLIT_MODULES)
     for k, val in tuple(vars(server).items()):
         if isinstance(val, types.FunctionType) and (

@@ -1286,6 +1286,16 @@ def _run_prompt_submit(
     if admitted is None:
         return False
     images, agent = admitted
+    # Self-heal desktop_ui emitter if a hotfix reload cleared it on a long-lived session.
+    # Function-local import is mandatory because bind_module() strips module objects from server.__dict__.
+    try:
+        from tools import desktop_ui as _turn_desktop_ui
+        if not _turn_desktop_ui.has_emitter():
+            _wire_fn = globals().get("_wire_desktop_sinks")
+            if callable(_wire_fn):
+                _wire_fn()
+    except Exception:
+        logger.debug("desktop_ui self-heal skipped", exc_info=True)
     from gateway.warning_notifications import diagnostic_turn_muted
     from agent.notification_presentation import notification_config_snapshot
     with _session_profile_runtime_scope(session):

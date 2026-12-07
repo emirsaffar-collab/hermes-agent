@@ -102,10 +102,28 @@ def _emit(sid, event, payload) -> None:
 
 def _install_emitter() -> None:
     global _emitter_installed
-    if _emitter_installed:
-        return
     from tools import desktop_ui
-    desktop_ui.set_emitter(_emit)
+    previous = desktop_ui.get_emitter()
+    if getattr(previous, "_local_desktop_ui", False):
+        _emitter_installed = True
+        return
+
+    def _chained_emit(sid, event, payload) -> None:
+        from gateway.session_context import get_session_env
+        keys = [str(sid or ""), get_session_env("HERMES_SESSION_ID", "")]
+        with _lock:
+            publish = next((_turns[key] for key in keys if key and key in _turns), None)
+        if publish is not None:
+            publish(event, dict(payload or {}))
+            return
+        if previous is not None:
+            previous(sid, event, payload)
+            return
+        # Raised outside a local-viewer turn (a messaging route, a background thread): no window.
+        raise RuntimeError("no Hermes desktop window is attached to this turn")
+
+    _chained_emit._local_desktop_ui = True  # type: ignore[attr-defined]
+    desktop_ui.set_emitter(_chained_emit)
     _emitter_installed = True
 
 
@@ -126,9 +144,13 @@ def _publish_process(session, event_type, payload) -> None:
 def _install_process_sinks() -> None:
     """main's ``_wire_desktop_sinks``: live output and tab close for background processes (once)."""
     global _process_sinks_installed
-    if _process_sinks_installed:
-        return
     from terminal_backends.process_registry import process_registry
+    if (
+        _process_sinks_installed
+        and getattr(process_registry, "on_output", None) is not None
+        and getattr(process_registry, "on_close", None) is not None
+    ):
+        return
     if getattr(process_registry, "on_output", None) is None:
         process_registry.on_output = lambda session, chunk: _publish_process(
             session, "agent.terminal.output", {"process_id": session.id, "chunk": chunk})

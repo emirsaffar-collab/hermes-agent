@@ -35,6 +35,16 @@ def set_emitter(fn: Optional[Callable[[str, str, dict], None]]) -> None:
     _emit = fn
 
 
+def get_emitter() -> Optional[Callable[[str, str, dict], None]]:
+    """Return the currently installed renderer-event sink, or None."""
+    return _emit
+
+
+def has_emitter() -> bool:
+    """Return True iff a live desktop renderer-event sink is currently installed."""
+    return _emit is not None
+
+
 def user_enabled(setting: str, default: bool) -> bool:
     """Read a desktop Appearance switch from ``display.<setting>``. The renderer mirrors
     these toggles onto the CONNECTED gateway's config, so this is the user's real answer

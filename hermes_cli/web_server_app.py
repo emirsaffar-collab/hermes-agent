@@ -81,6 +81,13 @@ async def standalone_lifespan(app: "FastAPI"):
     except Exception:
         logger.warning("TUI message injector did not install", exc_info=True)
 
+    try:
+        _wire_fn = getattr(tui_gateway.server, "_wire_desktop_sinks", None)
+        if callable(_wire_fn):
+            _wire_fn()
+    except Exception:
+        logger.warning("Desktop UI sinks did not wire at startup", exc_info=True)
+
     hosted_room_start_cancel = threading.Event()
 
     def _start_hosted_rooms() -> None:
