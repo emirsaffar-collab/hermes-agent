@@ -150,6 +150,7 @@ class _BotState:
 
     audio_fragments: int = 0
     last_audio_activity_at: Optional[float] = None
+    external_latched: bool = False
 
     def __init__(self, out_dir: Path, meeting_id: str, url: str):
         self.__dict__.update({attr: default for _, attr, default in _STATUS_FIELDS if attr})
@@ -174,6 +175,24 @@ class _BotState:
             flags=re.IGNORECASE,
         ).strip()
         return spk
+
+    def record_dom_participant(self, participant: str) -> None:
+        """Record a visible human participant observed in Meet/Teams DOM tiles/roster."""
+        spk = self.clean_speaker_label(participant)
+        if not spk or spk.lower() in {"unknown", "you", "du", "mig", "me"}:
+            return
+        if re.search(
+            r"(notetaker|tl\s*;?\s*dv|tldv|mötesanteckningar|motesanteckningar|techzola\s+(?:assistant|meeting|agent|notetaker|bot|m[öo]tes)|meetings@techzola|moten@techzola)",
+            spk,
+            re.IGNORECASE,
+        ):
+            return
+        if re.match(r"^Voice\s+\d+$", spk, re.IGNORECASE):
+            return
+        if spk not in self.actual_participants:
+            self.actual_participants.add(spk)
+            self._last_timeline_flush_at = 0.0
+            self._flush()
 
     def record_dom_speaker(self, speaker: str, epoch_ts: Optional[float] = None) -> None:
         """Record an active human speaker observed in the Meet/Teams DOM at *epoch_ts*."""
@@ -216,9 +235,13 @@ class _BotState:
         self.last_caption_at = now_ts
         vc_enabled = os.environ.get("HERMES_MEET_VOICE_CONTROL", "1").strip().lower() not in {"0", "false", "no", "off"}
         vc_allow_raw = os.environ.get("HERMES_MEET_VOICE_CONTROL_ALLOWLIST", "").strip()
-        vc_allowed = vc_enabled and (
-            not vc_allow_raw
-            or any(tok.strip().lower() in speaker.lower() for tok in vc_allow_raw.split(",") if tok.strip())
+        vc_allowed = (
+            vc_enabled
+            and not getattr(self, "external_latched", False)
+            and (
+                not vc_allow_raw
+                or any(tok.strip().lower() in speaker.lower() for tok in vc_allow_raw.split(",") if tok.strip())
+            )
         )
         vcmd = _classify_voice_control(text) if vc_allowed else None
         if vcmd == "resume_capture":
@@ -1536,9 +1559,21 @@ _CAPTION_OBSERVER_JS = r"""
   window.__hermesMeetInstalled = true;
   window.__hermesMeetQueue = [];
 
-  const captionSelector = '[role="region"][aria-label*="aption" i], ' +
-                          'div[jsname="YSxPC"], ' +  // legacy
-                          'div[jsname="tgaKEf"]';    // current (Apr 2026)
+  const captionSelectors = [
+    '[role="region"][aria-label*="aption" i]',
+    '[role="region"][aria-label*="textning" i]',
+    '[role="region"][aria-label*="undertext" i]',
+    'div[jsname="YSxPC"]',  // legacy
+    'div[jsname="tgaKEf"]', // current (Apr 2026)
+  ];
+
+  function findCaptionRoot() {
+    for (const sel of captionSelectors) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  }
 
   function pushEntry(speaker, text) {
     if (!text || !text.trim()) return;
@@ -1565,19 +1600,31 @@ _CAPTION_OBSERVER_JS = r"""
     pushEntry('', (root.innerText || '').split('\n').filter(Boolean).pop());
   }
 
+  let attachedEl = null;
+  let attachedObs = null;
+
   function attach() {
-    const el = document.querySelector(captionSelector);
+    const el = findCaptionRoot();
     if (!el) return false;
-    new MutationObserver(() => scan(el)).observe(el, { childList: true, subtree: true, characterData: true });
+    if (el === attachedEl && document.contains(attachedEl)) return true;
+    if (attachedObs) {
+      try { attachedObs.disconnect(); } catch (e) {}
+    }
+    attachedEl = el;
+    attachedObs = new MutationObserver(() => scan(el));
+    attachedObs.observe(el, { childList: true, subtree: true, characterData: true });
     scan(el);
     return true;
   }
 
-  // Retry on interval — the caption region only appears after captions are
-  // enabled and someone speaks.
-  if (!attach()) {
-    const iv = setInterval(() => { if (attach()) clearInterval(iv); }, 1500);
-  }
+  // Keep watching on interval so caption container remounts re-attach cleanly.
+  attach();
+  setInterval(() => {
+    if (!attachedEl || !document.contains(attachedEl)) {
+      attachedEl = null;
+      attach();
+    }
+  }, 1500);
 
   window.__hermesMeetDrain = () => {
     const out = window.__hermesMeetQueue.slice();
@@ -1610,11 +1657,14 @@ _CAPTION_OBSERVER_JS = r"""
       const spk = window.__hermesCleanSpeakerName(selfName || (nameEl ? nameEl.innerText : '') || '');
       if (spk && !botRe.test(spk) && !selfRe.test(spk)) return spk;
     }
-    // 2. Fallback: latest speaker header in live caption region
-    const spkEls = document.querySelectorAll('div.KcIKyf, div.zs7s8d, span[jsname="YSxPC"]');
-    if (spkEls.length) {
-      const lastSpk = window.__hermesCleanSpeakerName(spkEls[spkEls.length - 1].innerText || '');
-      if (lastSpk && !botRe.test(lastSpk) && !selfRe.test(lastSpk)) return lastSpk;
+    // 2. Fallback: latest speaker header scoped inside the live caption region
+    const capRoot = findCaptionRoot();
+    if (capRoot) {
+      const spkEls = capRoot.querySelectorAll('div.KcIKyf, div.zs7s8d, span[jsname="YSxPC"]');
+      if (spkEls.length) {
+        const lastSpk = window.__hermesCleanSpeakerName(spkEls[spkEls.length - 1].innerText || '');
+        if (lastSpk && !botRe.test(lastSpk) && !selfRe.test(lastSpk)) return lastSpk;
+      }
     }
     return null;
   };
@@ -1629,6 +1679,21 @@ _CAPTION_OBSERVER_JS = r"""
     const out = window.__hermesSpeakerQueue.slice();
     window.__hermesSpeakerQueue = [];
     return out;
+  };
+  window.__hermesScrapeParticipants = () => {
+    const botRe = /(notetaker|tl\s*;?\s*dv|tldv|mötesanteckningar|motesanteckningar|techzola\s+(?:assistant|meeting|agent|notetaker|bot|m[öo]tes)|meetings@techzola|moten@techzola|fireflies|otter\.ai)/i;
+    const selfRe = /^(\s*(du|you|mig|me)\s*)$/i;
+    const found = new Set();
+    const tiles = Array.from(document.querySelectorAll('[data-participant-id], [data-cid="calling-participant-stream"], [data-tid="roster-participant"]'));
+    for (const t of tiles) {
+      const selfName = (t.getAttribute('data-self-name') || '').trim();
+      const nameEl = t.querySelector('.zWGUib, .KcIKyf, .zs7s8d, [data-tid="participant-name"]');
+      const cand = window.__hermesCleanSpeakerName(selfName || (nameEl ? (nameEl.innerText || nameEl.textContent || '') : '') || '');
+      if (cand && !botRe.test(cand) && !selfRe.test(cand) && !/^Voice\s+\d+$/i.test(cand)) {
+        found.add(cand);
+      }
+    }
+    return Array.from(found);
   };
 })();
 """
@@ -1652,7 +1717,7 @@ _ADMISSION_PROBE_JS = r"""
       if (openDlg && /Gå med nu|Join now|spelas in|being recorded|transkrib|Anteckningar förs|taking notes/i.test(openDlg.innerText || '')) return false;
       if (document.querySelector('button[aria-label*="eave call" i], button[aria-label*="ämna samtal" i], button[aria-label*="Avsluta samtal" i], button[id="hangup-button"], button[data-tid="hangup-main-btn"], button[data-tid*="hangup" i]')) return true;
       if (window.__hermesMeetInstalled && document.querySelector(
-          '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="textning" i], div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
+          '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="textning" i], [role="region"][aria-label*="undertext" i], div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
       return !!document.querySelector('[aria-label*="articipants" i]');
     })();
     """
@@ -1885,6 +1950,8 @@ def _config_from_env() -> _BotConfig:
         realtime_instructions=env("HERMES_MEET_REALTIME_INSTRUCTIONS", ""),
         lobby_timeout=float(env("HERMES_MEET_LOBBY_TIMEOUT", "300")),
         brief_url=env("HERMES_MEET_BRIEF_URL", "").strip(),
+        brief_title=env("HERMES_MEET_TITLE", "").strip(),
+        is_external=env("HERMES_MEET_IS_EXTERNAL", "0").strip().lower() in {"1", "true", "yes", "on"},
         brief_auto_present=env("HERMES_MEET_BRIEF_AUTO_PRESENT", "0").strip().lower() in {"1", "true", "yes", "on"},
         brief_max_seconds=float(env("HERMES_MEET_BRIEF_MAX_SECONDS", "300")))
 
@@ -1898,6 +1965,27 @@ def _click_nowait(el, timeout: int = 2_000) -> bool:
         return True
 
 
+def _is_google_auth_redirect_url(url: str) -> bool:
+    """Return True if *url* is a Google sign-in/account challenge redirect (expired Meet session)."""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(str(url or "").strip()).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ("accounts.google.com", "myaccount.google.com")
+
+
+def _should_persist_auth_state(state: _BotState, page_url: str) -> bool:
+    """Only write back Playwright storage_state when the bot actually joined while authenticated.
+    Prevents a logged-out bot on accounts.google.com from overwriting auth.json with dead cookies
+    or bumping its mtime to mask an expired session."""
+    if getattr(state, "leave_reason", None) == "auth_expired":
+        return False
+    if _is_google_auth_redirect_url(page_url):
+        return False
+    return bool(getattr(state, "in_call", False) or getattr(state, "joined_at", None) is not None)
+
+
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 60.0) -> None:
     """Fill the guest-name field and click 'Join now' / 'Ask to join' (the latter → lobby_waiting).
 
@@ -1909,7 +1997,24 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 60.0) -> Non
     caught by later poll iterations.
     """
     deadline = time.time() + timeout
+    auth_redirect_since: Optional[float] = None
     while True:
+        page_url = str(getattr(page, "url", "") or "")
+        if _is_google_auth_redirect_url(page_url):
+            now_chk = time.time()
+            if auth_redirect_since is None:
+                auth_redirect_since = now_chk
+            elif (now_chk - auth_redirect_since) >= 2.0 or now_chk >= deadline:
+                state.set(
+                    error=f"Google Meet redirected to login ({page_url.split('?')[0]}) — auth session expired",
+                    leave_reason="auth_expired",
+                    in_call=False,
+                    lobby_waiting=False,
+                )
+                return
+            time.sleep(0.5)
+            continue
+        auth_redirect_since = None
         for dismiss_sel in (
             'div[role="dialog"][aria-label*="Byt samtal" i] button',
             'div[role="dialog"][aria-label*="Switch" i] button',
@@ -2032,6 +2137,46 @@ def _ensure_mic_muted(page) -> str:
     return "unknown"
 
 
+def _enable_captions_in_call(page) -> str:
+    """Enable live captions once admitted into a call without toggling them off if already enabled."""
+    mounted_region = _visible(page.locator(
+        '[role="region"][aria-label*="aption" i], '
+        '[role="region"][aria-label*="textning" i], '
+        '[role="region"][aria-label*="undertext" i]'
+    ))
+    if mounted_region is not None:
+        return "already_on"
+    if hasattr(page, "mouse") and hasattr(page.mouse, "move"):
+        _quiet(page.mouse.move, 640, 720)
+    already_on = _visible(page.locator(
+        'button[aria-label*="Turn off captions" i], button[aria-label*="Stäng av textning" i], '
+        'button[aria-label*="Slå av textning" i], button[aria-label*="Inaktivera textning" i], '
+        'button[aria-label*="Stäng av undertext" i], button[aria-label*="Slå av undertext" i], '
+        'button[aria-label*="Inaktivera undertext" i], '
+        'button[aria-pressed="true"][aria-label*="caption" i], '
+        'button[aria-pressed="true"][aria-label*="textning" i], '
+        'button[aria-pressed="true"][aria-label*="undertext" i]'
+    ))
+    if already_on is not None:
+        return "already_on"
+    turn_on = _visible(page.locator(
+        'button[aria-label*="Turn on captions" i], button[aria-label*="Slå på textning" i], '
+        'button[aria-label*="Aktivera textning" i], button[aria-label*="Slå på undertext" i], '
+        'button[aria-label*="Aktivera undertext" i], '
+        'button[aria-pressed="false"][aria-label*="caption" i], '
+        'button[aria-pressed="false"][aria-label*="textning" i], '
+        'button[aria-pressed="false"][aria-label*="undertext" i]'
+    ))
+    if turn_on is not None and _quiet(_click_nowait, turn_on, 2_000):
+        return "clicked"
+    if hasattr(page, "keyboard") and hasattr(page.keyboard, "press"):
+        if _quiet(lambda: (page.keyboard.press("c"), True)):
+            return "hotkey"
+    if _quiet(page.evaluate, _ENABLE_CAPTIONS_JS):
+        return "hotkey"
+    return "unknown"
+
+
 _HUMAN_PRESENTING_PROBE_JS = """() => {
   const txt = (document.body && document.body.innerText) || "";
   // Never mistake our own active presentation for a human presenting
@@ -2093,6 +2238,94 @@ _BRIEF_FIT_TO_FRAME_JS = """() => {
 }"""
 
 
+_GENERIC_MEETING_TOKENS = frozenset({
+    "uppföljning", "uppfoljning", "avstämning", "avstamning",
+    "möte", "mote", "meeting", "sync", "synk", "call", "demo",
+    "weekly", "daily", "check", "checkin", "review", "status",
+    "intro", "brief", "agenda", "genomgång", "genomgang",
+    "samtal", "session", "presentation", "intern", "extern",
+})
+
+_EXTERNAL_GUEST_DOM_PROBE_JS = r"""() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.closest && el.closest('[aria-hidden="true"]')) return false;
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return false;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!rect || (rect.width === 0 && rect.height === 0)) return false;
+    return true;
+  };
+  const isExcluded = (el) => {
+    if (!el || !el.closest) return false;
+    return !!el.closest(
+      '[aria-label*="caption" i], [aria-label*="textning" i], [aria-label*="undertext" i], ' +
+      '[jsname="tgaKEf"], .a4cQT, ' +
+      '[aria-label*="chat" i], [aria-label*="chatt" i], [data-tab-id="2"], .z38b6, ' +
+      '[aria-label*="host" i], [aria-label*="värd" i], [aria-label*="settings" i], [aria-label*="inställningar" i], ' +
+      '[data-meeting-title], h1, [role="heading"][aria-level="1"]'
+    );
+  };
+  const phraseRe = /(?:utanf[öo]r\s+(?:din\s+)?(?:organisation(?:en)?|ur\s*&\s*penn)|outside\s+(?:your\s+org(?:anization)?|ur\s*&\s*penn)|n[åa]gon\s+utanf[öo]r|someone\s+outside|\(\s*(?:extern|external)\s*\)|\bextern(?:al)?\s+(?:guest|g[äa]st|deltagare|anv[äa]ndare|participant)\b)/i;
+  const hostSettingRe = /(?:till[åa]t|allow|begr[äa]nsa|restrict|hantera|manage)\s+.*(?:utanf[öo]r|outside)/i;
+  const nodes = document.querySelectorAll('[role="alert"], [role="status"], [data-participant-id], [role="listitem"], [data-self-name], .badge, span, div');
+  for (const el of nodes) {
+    if (!isVisible(el) || isExcluded(el)) continue;
+    const raw = (el.innerText || el.textContent || '').trim();
+    if (!raw || raw.length > 180) continue;
+    if (hostSettingRe.test(raw)) continue;
+    if (el.children.length === 0) {
+      const low = raw.toLowerCase();
+      if (low === 'extern' || low === 'external') return true;
+    }
+    if (phraseRe.test(raw)) {
+      // Only fire on leaf/compact UI nodes (alerts, participant items, or spans/divs without deep layout trees)
+      if (el.matches('[role="alert"], [role="status"], [data-participant-id], [role="listitem"]') || el.querySelectorAll('div, section, article, main').length === 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}"""
+
+
+def _brief_titles_compatible(expected: str, actual_h1: str, actual_title: str) -> bool:
+    """Fail-closed client-side check that the loaded brief page matches the active meeting title."""
+    import html as _html
+    import unicodedata as _ud
+
+    def _norm(s: str) -> str:
+        dec = _ud.normalize("NFC", _html.unescape(s or ""))
+        return re.sub(r"[^a-z0-9åäö]+", " ", dec.lower()).strip()
+
+    def _toks(s: str) -> set[str]:
+        raw = [t for t in _norm(s).split() if len(t) >= 2]
+        non_date = [t for t in raw if not re.fullmatch(r"(?:20\d{2}|\d{2,4})", t)]
+        return set(non_date if non_date else raw)
+
+    exp_norm = _norm(expected)
+    if not exp_norm:
+        return False
+    exp = _toks(expected)
+    exp_distinct = exp - _GENERIC_MEETING_TOKENS
+    for cand in (actual_h1, actual_title):
+        cand_norm = _norm(cand)
+        if not cand_norm:
+            continue
+        if exp_norm == cand_norm:
+            return True
+        if not exp or len(exp) == 1 or not exp_distinct:
+            continue
+        ct = _toks(cand)
+        if not ct or not (exp_distinct & (ct - _GENERIC_MEETING_TOKENS)):
+            continue
+        ov = exp & ct
+        if len(ov) >= min(2, len(exp)) and (len(ov) / len(exp)) >= 0.6 and (len(ov) / len(ct)) >= 0.5:
+            return True
+    return False
+
+
 def _refresh_brief_canvas(page, brief_state: dict, cfg: _BotConfig, state: _BotState) -> bool:
     """Render the brief URL in a 1600x900 fit-to-frame tab and push its frame to Meet's display canvas."""
     b_url = getattr(cfg, "brief_url", "") or getattr(state, "brief_url", "") or ""
@@ -2103,14 +2336,48 @@ def _refresh_brief_canvas(page, brief_state: dict, cfg: _BotConfig, state: _BotS
         if b_page is None or b_page.is_closed():
             b_page = page.context.new_page()
             b_page.set_viewport_size({"width": 1600, "height": 900})
-            b_api_key = os.environ.get("UOP_MEETINGS_API_KEY", "").strip() or "uop-meetings-local-dev-key"
+            _tok_p = Path.home() / ".hermes" / "tokens" / "uop-meetings-api-key"
+            _file_key = _tok_p.read_text(encoding="utf-8").strip() if _tok_p.is_file() else ""
+            b_api_key = os.environ.get("UOP_MEETINGS_SLED_API_KEY", "").strip() or os.environ.get("UOP_MEETINGS_API_KEY", "").strip() or _file_key or "uop-meetings-local-dev-key"
             b_actor = os.environ.get("HERMES_MEET_BRIEF_ACTOR", "").strip() or "moten@uropenn.se"  # health: allow HX002 -- optional actor override for meetings brief screenshare
             _quiet(b_page.set_extra_http_headers, {"X-Api-Key": b_api_key, "X-Actor-Email": b_actor})
-            b_page.goto(b_url, wait_until="load", timeout=15_000)
+            resp = b_page.goto(b_url, wait_until="load", timeout=15_000)
+            resp_status = int(getattr(resp, "status", 0) or 0) if resp is not None else 0
+            if resp_status != 200:
+                sys.stderr.write(f"[meet_bot] brief_blocked reason=http_status status={resp_status} url={b_url!r}\n")
+                sys.stderr.flush()
+                _quiet(b_page.close)
+                _quiet(page.bring_to_front)
+                return False
+            meta_chk = _quiet(b_page.evaluate, """() => ({
+              title: document.title || '',
+              h1: (document.querySelector('h1') && document.querySelector('h1').innerText) || '',
+              audience: (document.documentElement && document.documentElement.getAttribute('data-audience')) || (document.body && document.body.getAttribute('data-audience')) || '',
+              hasInternalOnly: !!document.querySelector('.internal-only'),
+            })""") or {}
+            exp_title = str(getattr(cfg, "brief_title", "") or "").strip()
+            if exp_title and not _brief_titles_compatible(exp_title, str(meta_chk.get("h1") or ""), str(meta_chk.get("title") or "")):
+                sys.stderr.write(f"[meet_bot] brief_blocked reason=title_mismatch expected={exp_title!r} got={meta_chk!r}\n")
+                sys.stderr.flush()
+                _quiet(b_page.close)
+                _quiet(page.bring_to_front)
+                return False
+            if getattr(cfg, "is_external", False) and str(meta_chk.get("audience") or "").lower() != "external-safe":
+                sys.stderr.write(f"[meet_bot] brief_blocked reason=not_external_safe got={meta_chk!r}\n")
+                sys.stderr.flush()
+                _quiet(b_page.close)
+                _quiet(page.bring_to_front)
+                return False
+            if meta_chk.get("hasInternalOnly"):
+                sys.stderr.write(f"[meet_bot] brief_blocked reason=internal_only_dom_present got={meta_chk!r}\n")
+                sys.stderr.flush()
+                _quiet(b_page.close)
+                _quiet(page.bring_to_front)
+                return False
             _quiet(b_page.evaluate, "() => document.fonts ? Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]) : true")
             fit_info = _quiet(b_page.evaluate, _BRIEF_FIT_TO_FRAME_JS)
             _quiet(b_page.wait_for_timeout, 350)
-            sys.stderr.write(f"[meet_bot] brief_fit={fit_info!r}\n")
+            sys.stderr.write(f"[meet_bot] brief_fit={fit_info!r} verified_meta={meta_chk!r}\n")
             sys.stderr.flush()
             brief_state["page"] = b_page
         jpeg_bytes = b_page.screenshot(type="jpeg", quality=88)
@@ -2138,8 +2405,33 @@ def _refresh_brief_canvas(page, brief_state: dict, cfg: _BotConfig, state: _BotS
         return False
 
 
+def _latch_external_guest_kill(cfg: _BotConfig, state: _BotState, brief_state: dict) -> None:
+    """Sticky latch once an external guest is observed in an internal call: never re-present internal briefs or honor voice control."""
+    cfg.is_external = True
+    cfg.brief_url = ""
+    cfg.brief_auto_present = False
+    cfg.voice_control = False
+    state.external_latched = True
+    state.brief_present_requested = False
+    brief_state["auto_triggered"] = True
+    _bp = brief_state.get("page")
+    if _bp is not None:
+        _quiet(_bp.close)
+        brief_state["page"] = None
+
+
 def _start_brief_presentation(page, brief_state: dict, cfg: _BotConfig, state: _BotState) -> bool:
     """Start sharing the 1920x1080 pre-meeting brief canvas inside Google Meet."""
+    # Pre-presentation external-guest check: eliminates the 1-2s race window before any frame is shared!
+    if getattr(state, "external_latched", False) and not ("external=1" in (getattr(cfg, "brief_url", "") or "").lower()):
+        sys.stderr.write("[meet_bot] brief_blocked reason=external_latched\n")
+        sys.stderr.flush()
+        return False
+    if not getattr(cfg, "is_external", False) and _probe(page, _EXTERNAL_GUEST_DOM_PROBE_JS):
+        sys.stderr.write("[meet_bot] brief_blocked reason=external_participant_detected_pre_present\n")
+        sys.stderr.flush()
+        _latch_external_guest_kill(cfg, state, brief_state)
+        return False
     if not _refresh_brief_canvas(page, brief_state, cfg, state):
         return False
     _quiet(page.bring_to_front)
@@ -2302,7 +2594,9 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
         if not state.in_call and (now - last_admission_check) > 3.0:
             last_admission_check = now
             if _probe(page, _ADMISSION_PROBE_JS):
+                _cap_st = _enable_captions_in_call(page)
                 state.set(in_call=True, lobby_waiting=False, joined_at=now,
+                          captions_enabled_attempted=(getattr(state, "captions_enabled_attempted", False) or _cap_st != "unknown"),
                           mic_state=(_ensure_mic_muted(page) if (getattr(cfg, "rtc_audio", False) and not rt.get("enabled"))
                                      else _ensure_mic_on(page)))
             elif _visible(page.locator('button[data-tid="prejoin-join-button"], button[data-tid="joinOnWeb"]')) is not None:
@@ -2341,6 +2635,15 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             if _probe(page, _DENIED_PROBE_JS):
                 state.set(leave_reason="kicked_or_ended")
                 return
+            if not getattr(state, "external_latched", False) and _probe(page, _EXTERNAL_GUEST_DOM_PROBE_JS):
+                state.external_latched = True
+                if getattr(state, "brief_sharing", False):
+                    _stop_brief_presentation(page, brief_state, state, reason="external_participant_detected")
+                    _latch_external_guest_kill(cfg, state, brief_state)
+            dom_participants = _quiet(page.evaluate, "window.__hermesScrapeParticipants && window.__hermesScrapeParticipants()")
+            if isinstance(dom_participants, list):
+                for _dp in dom_participants:
+                    state.record_dom_participant(str(_dp))
             raw_pcount = _quiet(page.evaluate, _PARTICIPANT_COUNT_JS)
             pcount = raw_pcount if isinstance(raw_pcount, int) else 2
             if isinstance(pcount, int) and pcount >= 2:
@@ -2405,9 +2708,35 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 if _looks_like_human_speaker(spk_name, cfg.guest_name):
                     if _quiet(page.evaluate, "Boolean(window.__hermesTtsPlaying && window.__hermesStopTts && window.__hermesStopTts())"):
                         state.set(last_barge_in_at=now)
+            ctrl_f = cfg.out_dir / "brief_control.json" if cfg.out_dir else None
+            if ctrl_f and ctrl_f.is_file():
+                try:
+                    ctrl_cmd = json.loads(ctrl_f.read_text(encoding="utf-8"))
+                    ctrl_f.unlink(missing_ok=True)
+                    act = str(ctrl_cmd.get("action") or "").strip().lower()
+                    new_url = str(ctrl_cmd.get("url") or "").strip()
+                    if new_url and _is_safe_brief_url(new_url):
+                        cfg.brief_url = new_url
+                        state.set(brief_url=new_url)
+                        _bp = brief_state.get("page")
+                        if _bp is not None:
+                            _quiet(_bp.close)
+                            brief_state["page"] = None
+                    if act == "present":
+                        state.brief_present_requested = True
+                    elif act == "stop":
+                        state.brief_stop_requested = True
+                    elif act == "reload" and getattr(state, "brief_sharing", False):
+                        _bp = brief_state.get("page")
+                        if _bp is not None:
+                            _quiet(_bp.close)
+                            brief_state["page"] = None
+                        _refresh_brief_canvas(page, brief_state, cfg, state)
+                except Exception:
+                    _quiet(ctrl_f.unlink, missing_ok=True)
             if getattr(state, "brief_present_requested", False):
                 state.brief_present_requested = False
-                if getattr(cfg, "brief_url", ""):
+                if getattr(cfg, "brief_url", "") and (not getattr(state, "external_latched", False) or "external=1" in getattr(cfg, "brief_url", "").lower()):
                     _start_brief_presentation(page, brief_state, cfg, state)
             if getattr(state, "brief_stop_requested", False):
                 state.brief_stop_requested = False
@@ -2417,7 +2746,10 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 started_at = brief_state.get("started_at") or now
                 raw_max = getattr(cfg, "brief_max_seconds", 300.0)
                 max_s = float(raw_max) if raw_max is not None else 300.0
-                if (now - started_at) >= 5.0 and _probe(page, _HUMAN_PRESENTING_PROBE_JS):
+                if not getattr(cfg, "is_external", False) and _probe(page, _EXTERNAL_GUEST_DOM_PROBE_JS):
+                    _stop_brief_presentation(page, brief_state, state, reason="external_participant_detected")
+                    _latch_external_guest_kill(cfg, state, brief_state)
+                elif (now - started_at) >= 5.0 and _probe(page, _HUMAN_PRESENTING_PROBE_JS):
                     _stop_brief_presentation(page, brief_state, state, reason="human_presenting_yield")
                 elif max_s > 0 and (now - started_at) >= max_s:
                     _stop_brief_presentation(page, brief_state, state, reason="auto_park_timeout")
@@ -2510,6 +2842,8 @@ def run_bot() -> int:
         sys.stderr.write("google_meet bot: HERMES_MEET_OUT_DIR is required\n")
         return 2
     state = _BotState(out_dir=cfg.out_dir, meeting_id=_meeting_id_from_url(cfg.url), url=cfg.url)
+    if getattr(cfg, "is_external", False):
+        state.external_latched = True
     # SIGTERM sets a flag (not an exception) so the Playwright teardown below still runs
     # and ``meet_leave`` gets a finalized transcript.
     stop_flag = {"stop": False}
@@ -2539,9 +2873,18 @@ def run_bot() -> int:
             obj_auth, end_idx = json.JSONDecoder().raw_decode(raw_auth)
             if end_idx < len(raw_auth.rstrip()):
                 tmp_heal = f"{cfg.auth_state}.heal.{os.getpid()}"
-                Path(tmp_heal).write_text(json.dumps(obj_auth, ensure_ascii=False), encoding="utf-8")
-                os.chmod(tmp_heal, 0o600)
-                os.replace(tmp_heal, cfg.auth_state)
+                _fd = os.open(tmp_heal, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+                        _fh.write(json.dumps(obj_auth, ensure_ascii=False))
+                    os.chmod(tmp_heal, 0o600)
+                    os.replace(tmp_heal, cfg.auth_state)
+                except Exception:
+                    try:
+                        Path(tmp_heal).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
         except Exception:
             pass
         context_args["storage_state"] = cfg.auth_state
@@ -2588,31 +2931,50 @@ def run_bot() -> int:
                 state.set(error=f"navigate failed: {e}", exited=True)
                 return 4
             _join(page, cfg, state)
-            if _quiet(page.evaluate, _ENABLE_CAPTIONS_JS):
-                state.set(captions_enabled_attempted=True)
-            try:
-                page.evaluate(_CAPTION_OBSERVER_JS)
-            except Exception as e:
-                state.set(error=f"caption observer install failed: {e}")
-            # in_call stays False until admission is confirmed by the drain loop.
-            state.set(captioning=True, join_attempted_at=time.time())
-            if rt["enabled"]:
-                _start_realtime_speaker(rt, cfg, stop_flag, state)
-            _drain_loop(page, cfg, state, rt, stop_flag)
-            # Stop the recorders so MediaRecorder flushes a final fragment, hang up and close
-            # the browser IMMEDIATELY so the bot leaves the call right away, then drain workers.
-            if cfg.rtc_audio:
-                _quiet(page.evaluate, "window.__hermesMeetRtcStop && window.__hermesMeetRtcStop()")
-                _quiet(page.wait_for_timeout, 1500)
-            _quiet(page.evaluate, _LEAVE_CALL_JS)
-            if cfg.auth_state:
+            if state.leave_reason != "auth_expired":
+                try:
+                    page.evaluate(_CAPTION_OBSERVER_JS)
+                except Exception as e:
+                    state.set(error=f"caption observer install failed: {e}")
+                # in_call stays False until admission is confirmed by the drain loop;
+                # captions are enabled idempotently via _enable_captions_in_call(page) once admitted.
+                state.set(captioning=True, join_attempted_at=time.time())
+                if rt["enabled"]:
+                    _start_realtime_speaker(rt, cfg, stop_flag, state)
+                _drain_loop(page, cfg, state, rt, stop_flag)
+                # Stop the recorders so MediaRecorder flushes a final fragment, hang up and close
+                # the browser IMMEDIATELY so the bot leaves the call right away, then drain workers.
+                if cfg.rtc_audio:
+                    _quiet(page.evaluate, "window.__hermesMeetRtcStop && window.__hermesMeetRtcStop()")
+                    _quiet(page.wait_for_timeout, 1500)
+                _quiet(page.evaluate, _LEAVE_CALL_JS)
+            cur_url = str(getattr(page, "url", "") or "")
+            if cfg.auth_state and _should_persist_auth_state(state, cur_url):
                 tmp_auth = f"{cfg.auth_state}.tmp.{os.getpid()}"
-                if _quiet(context.storage_state, path=tmp_auth) is not None or Path(tmp_auth).is_file():
-                    try:
+                lock_path = f"{cfg.auth_state}.lock"
+                prev_umask = os.umask(0o077)
+                lock_fh = None
+                try:
+                    import fcntl as _fcntl
+                    lock_fh = open(lock_path, "a+")
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+                    if _quiet(context.storage_state, path=tmp_auth) is not None or Path(tmp_auth).is_file():
                         os.chmod(tmp_auth, 0o600)
                         os.replace(tmp_auth, cfg.auth_state)
-                    except OSError:
-                        pass
+                except OSError:
+                    pass
+                finally:
+                    if lock_fh is not None:
+                        try:
+                            import fcntl as _fcntl
+                            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                        try:
+                            lock_fh.close()
+                        except OSError:
+                            pass
+                    os.umask(prev_umask)
             _quiet(context.close)
             _quiet(browser.close)
             if cfg.rtc_audio:

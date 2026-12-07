@@ -626,6 +626,10 @@ def test_config_from_env_brief_settings(monkeypatch):
 
 
 def test_rtc_merge_fragment_immediately_updates_last_audio_activity_above_dtx_floor(tmp_path):
+    """Post-79465ee529 invariant: raw WebM byte length in _merge_fragment_immediately MUST NOT
+    stamp last_audio_activity_at (10s of digital silence exceeds 2 KB and caused 4h overtime leaks);
+    only decoded PCM peak >= 0.01 in _flush_stream stamps last_audio_activity_at."""
+    import numpy as np
     from plugins.google_meet.meet_bot import _BotConfig, _BotState, _RtcTranscriber, _PARTICIPANT_COUNT_JS
 
     cfg = _BotConfig(out_dir=tmp_path, whisper_model="small")
@@ -639,12 +643,24 @@ def test_rtc_merge_fragment_immediately_updates_last_audio_activity_above_dtx_fl
     assert state.audio_fragments == 1
     assert state.last_audio_activity_at is None
 
-    # Active speech WebRTC chunk (>= 2000 bytes) updates last_audio_activity_at immediately
-    # even before the downstream GPU transcription worker finishes
+    # Even a >2 KB raw WebM fragment does NOT stamp last_audio_activity_at before PCM decode
     speech_frag = tmp_path / "frag_speech.webm"
     speech_frag.write_bytes(rtc._EBML_MAGIC + b"\x01" * 4096)
     rtc._merge_fragment_immediately(2, speech_frag)
     assert state.audio_fragments == 2
+    assert state.last_audio_activity_at is None
+
+    # Decoded digital silence (peak < 0.01) still leaves last_audio_activity_at unset
+    merged = tmp_path / "stream_02.webm"
+    merged.write_bytes(b"fake")
+    rtc._decode_incremental_tail = lambda sid, m: (np.zeros(16000, dtype=np.float32), 0)
+    rtc._flush_stream(2, merged, "Voice 2")
+    assert state.last_audio_activity_at is None
+
+    # Decoded non-silent PCM (peak >= 0.01) stamps last_audio_activity_at
+    rtc._decode_incremental_tail = lambda sid, m: (np.full(16000, 0.25, dtype=np.float32), 0)
+    rtc._whisper = lambda: (_ for _ in ()).throw(RuntimeError("stop-after-peak"))
+    rtc._flush_stream(2, merged, "Voice 2")
     assert state.last_audio_activity_at is not None
     assert "vid.videoWidth > 0" in _PARTICIPANT_COUNT_JS
 
@@ -824,6 +840,49 @@ def test_brief_canvas_fit_and_human_presenting_probe_playwright():
             ctx.close()
         finally:
             browser.close()
+
+
+def test_auth_redirect_fast_abort_and_storage_state_guard(tmp_path):
+    import time
+    from plugins.google_meet.meet_bot import (
+        _BotConfig,
+        _BotState,
+        _is_google_auth_redirect_url,
+        _join,
+        _should_persist_auth_state,
+    )
+
+    # URL classifier polarity
+    assert _is_google_auth_redirect_url("https://accounts.google.com/v3/signin/confirmidentifier?foo=1") is True
+    assert _is_google_auth_redirect_url("https://myaccount.google.com/intro") is True
+    assert _is_google_auth_redirect_url("https://meet.google.com/abc-defg-hij") is False
+    assert _is_google_auth_redirect_url("https://meet.google.com/home?ref=accounts.google.com") is False
+
+    # Fast abort inside _join when redirected to accounts.google.com (must finish well under 5s)
+    class _FakeLoginPage:
+        url = "https://accounts.google.com/v3/signin/confirmidentifier?continue=https://meet.google.com/abc-defg-hij"
+        def locator(self, _sel):
+            raise AssertionError("Should abort on accounts.google.com before scanning Meet pre-join selectors")
+
+    cfg = _BotConfig(out_dir=tmp_path, url="https://meet.google.com/abc-defg-hij")
+    state = _BotState(out_dir=tmp_path, meeting_id="abc-defg-hij", url=cfg.url)
+    t0 = time.time()
+    _join(_FakeLoginPage(), cfg, state, timeout=30.0)
+    elapsed = time.time() - t0
+    assert elapsed < 5.0, f"Expected fast abort <5s, took {elapsed:.2f}s"
+    assert getattr(state, "leave_reason", None) == "auth_expired"
+    assert getattr(state, "in_call", None) is False
+    assert getattr(state, "lobby_waiting", None) is False
+
+    # Persistence guard polarity: NEVER write back auth_expired / accounts.google.com / unjoined state
+    assert _should_persist_auth_state(state, _FakeLoginPage.url) is False
+    st_unjoined = _BotState(out_dir=tmp_path / "u", meeting_id="abc-defg-hij", url=cfg.url)
+    assert _should_persist_auth_state(st_unjoined, "https://meet.google.com/abc-defg-hij") is False
+    st_joined = _BotState(out_dir=tmp_path / "j", meeting_id="abc-defg-hij", url=cfg.url)
+    st_joined.set(in_call=True, joined_at=time.time())
+    assert _should_persist_auth_state(st_joined, "https://meet.google.com/abc-defg-hij") is True
+    assert _should_persist_auth_state(st_joined, "https://accounts.google.com/v3/signin/confirmidentifier") is False
+
 
 
 
