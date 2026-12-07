@@ -1430,6 +1430,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
 
     with _store.lock:
         stale = []
+        stale_lazy = []
         for key, scopes in _store.tool_scopes.items():
             if scope not in scopes:
                 continue
@@ -1439,6 +1440,12 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             server = _store.servers.get(key)
             config = judged[name]
             cross_profile = _key_scope(key) != scope
+            if not cross_profile and key in _store.lazy_configs:
+                if (config is None or not mcp_server_enabled(config)
+                        or not _parse_boolish(config.get("lazy", False), default=False)
+                        or _schema.config_fingerprint(config) != _store.lazy_fingerprints.get(key)):
+                    stale_lazy.append(key)
+                continue
             if (config is None or not mcp_server_enabled(config) or server is None
                     or getattr(server, "session", None) is None
                     or not _same_server_route(server, config, cross_profile=cross_profile,
@@ -1448,13 +1455,21 @@ def _register_connected_into_current_scope(servers: dict) -> int:
                 _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
     for key in stale:
         _remove_server_scope(key, scope)
+    for key in stale_lazy:
+        _remove_server_scope(key, scope)
+        with _store.lock:
+            _store.lazy_configs.pop(key, None)
+            _store.lazy_fingerprints.pop(key, None)
+            _store.lazy_tool_names.pop(key, None)
 
     registered_servers = 0
     for name, config in servers.items():
         if not mcp_server_enabled(config):
             continue
         with _store.lock:
-            if _server_key(name, scope, current=False) in _store.servers:
+            own_key = _server_key(name, scope, current=False)
+            if (own_key in _store.servers or own_key in _store.lazy_configs
+                    or own_key in _store.connecting):
                 continue
             shared = [(key, live) for key, live in _store.servers.items()
                       if _key_name(key) == name and getattr(live, "session", None) is not None
