@@ -176,3 +176,68 @@ class TestNonempty400EnvelopeOverflowReply:
         text = "Context compression timed out without reducing this conversation. No messages were dropped."
         result = {**self._failed(text), "compression_exhausted": True}
         assert _normalize_empty_agent_response(result, text, history_len=138) == text
+
+
+class TestSpendBreakerDeferredCopy:
+    """Spend-breaker deferrals (api_calls==0 and mid-turn api_calls>0) must surface
+    sanitized spend-breaker copy rather than previous_turn_cleanup/no_response without leaking EUR totals."""
+
+    def test_spend_cap_deferred_zero_calls_sanitizes_eur_and_avoids_cleanup_copy(self):
+        result = {
+            "final_response": "",
+            "failed": False,
+            "partial": False,
+            "interrupted": False,
+            "api_calls": 0,
+            "failure_reason": "spend_cap_deferred",
+            "turn_exit_reason": "realtime_spend_breaker:tier3_daily_hard_cap (pool today €1790.64 >= €1400.00)",
+        }
+        response = _normalize_empty_agent_response(result, "", history_len=2)
+        assert "spend breaker" in response.lower()
+        assert "tier3_daily_hard_cap" in response
+        assert "previous turn" not in response.lower()
+        assert "send it again" not in response.lower()
+        assert "€" not in response and "1790" not in response and "1400" not in response
+
+    def test_spend_cap_deferred_mid_turn_avoids_generic_no_response(self):
+        result = {
+            "final_response": "",
+            "failed": False,
+            "partial": False,
+            "interrupted": False,
+            "api_calls": 3,
+            "failure_reason": "spend_cap_deferred",
+            "turn_exit_reason": "realtime_spend_breaker:tier1_runaway_autonomous_turn (turn €22.50 >= €20.00)",
+        }
+        response = _normalize_empty_agent_response(result, "", history_len=4)
+        assert "spend breaker" in response.lower()
+        assert "tier1_runaway_autonomous_turn" in response
+        assert "€" not in response and "22.50" not in response
+
+    def test_spend_cap_deferred_partial_mid_turn_still_sanitizes(self):
+        result = {
+            "final_response": "",
+            "failed": False,
+            "partial": True,
+            "interrupted": False,
+            "api_calls": 2,
+            "failure_reason": "spend_cap_deferred",
+            "turn_exit_reason": "realtime_spend_breaker:tier1_runaway_autonomous_turn (turn €22.50 >= €20.00)",
+        }
+        response = _normalize_empty_agent_response(result, "", history_len=4)
+        assert "spend breaker" in response.lower()
+        assert "tier1_runaway_autonomous_turn" in response
+        assert "€" not in response and "22.50" not in response
+
+    def test_true_post_stop_zero_api_calls_keeps_cleanup_copy(self):
+        result = {
+            "final_response": "",
+            "failed": False,
+            "partial": False,
+            "interrupted": False,
+            "api_calls": 0,
+            "turn_exit_reason": "completed",
+        }
+        response = _normalize_empty_agent_response(result, "", history_len=2)
+        assert "previous turn" in response.lower() or "send it again" in response.lower()
+        assert "spend breaker" not in response.lower()

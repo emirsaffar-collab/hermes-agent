@@ -2950,6 +2950,17 @@ def _normalize_empty_agent_response(
         if api_calls == 0:
             return t("gateway.errors.interrupted_before_start")
         return response
+    # Spend-breaker deferrals can fire at api_calls == 0 OR mid-turn (api_calls > 0);
+    # intercept before both branches and strip internal EUR figures from user-facing copy.
+    _exit_reason = str(agent_result.get("turn_exit_reason") or agent_result.get("error") or "").strip()
+    _fail_reason = str(agent_result.get("failure_reason") or "").strip()
+    if _fail_reason == "spend_cap_deferred" or _exit_reason.startswith("realtime_spend_breaker:"):
+        _reason_token = ""
+        if _exit_reason.startswith("realtime_spend_breaker:"):
+            _reason_token = _exit_reason.split(":", 1)[1].split("(", 1)[0].strip()
+        if _reason_token:
+            return f"⚠️ Turn deferred by spend breaker ({_reason_token[:80]})."
+        return "⚠️ Turn deferred by spend breaker."
     if api_calls > 0:
         # Hidden-reasoning-only retry exhaustion: the loop's sentinel text ("Codex response remained
         # incomplete after 3 continuation attempts") doubles as final_response, so it would be delivered

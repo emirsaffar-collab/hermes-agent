@@ -712,7 +712,10 @@ def finalize_turn(
         str(_turn_exit_reason or "").startswith("realtime_spend_breaker:")
         and not final_response
     ):
-        _breaker_detail = str(_turn_exit_reason).split(":", 1)[1].strip()
+        _breaker_detail = (
+            str(_turn_exit_reason).split(":", 1)[1].split("(", 1)[0].strip()
+            or "spend_cap_deferred"
+        )
         final_response = (
             f"Paused by realtime AI spend breaker ({_breaker_detail}). "
             "Do not resend — approve a budget override or wait for the spend window to reset."

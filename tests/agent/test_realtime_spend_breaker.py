@@ -2127,7 +2127,9 @@ def test_google_chat_is_interactive_and_surfaces_explicit_breaker_notice(tmp_pat
     assert res["final_response"], "interactive spend-breaker exit must not return empty final_response"
     assert res["final_response"] != "[SILENT]"
     assert "spend breaker" in res["final_response"].lower()
+    assert "tier3_daily_hard_cap" in res["final_response"]
     assert "send it again" not in res["final_response"].lower()
+    assert "€" not in res["final_response"] and "200.00" not in res["final_response"] and "195.00" not in res["final_response"]
 
 
 
