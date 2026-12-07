@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 from hermes_cli.process_identity import is_owner_death_supervisor, release_process_groups
 from hermes_constants import get_hermes_home
-from tools.context import is_interrupted
+from tools.context import get_interrupt_reason, is_interrupted
 from tools.mcp.models import ServerSpec
 from tools.mcp.models import (
     _key_name,
@@ -138,7 +138,8 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
     while True:
         if is_interrupted():
             future.cancel()
-            raise InterruptedError("User sent a new message")
+            reason = get_interrupt_reason()
+            raise InterruptedError(reason or "User sent a new message")
         remaining = 0.1 if deadline is None else deadline - time.monotonic()
         if remaining <= 0:
             future.cancel()
@@ -566,6 +567,9 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
     def clear_selected_status():
         _store.connecting.difference_update(selected_status)
         for key in selected_status:
+            ev = _store.connecting_events.pop(key, None)
+            if ev is not None:
+                ev.set()
             _store.connect_errors.pop(key, None)
             _store.scope_keys.pop(key, None)
             _store.tool_scopes.pop(key, None)

@@ -43,12 +43,15 @@ def _clear_all() -> None:
         pass
     store = get_runtime_store()
     with store.lock:
+        for ev in list(store.connecting_events.values()):
+            ev.set()
         for attr in (
             "servers",
             "scope_keys",
             "tool_scopes",
             "adopted_identities",
             "connecting",
+            "connecting_events",
             "connect_errors",
             "orphaned_adopters",
             "lazy_configs",
