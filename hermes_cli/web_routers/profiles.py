@@ -388,14 +388,53 @@ def _sidebar_singleflight_cache(func):
                     cache.popitem(last=False)
             return result
 
+    def _cache_lookup(*args, **kwargs):
+        if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+            return False, None
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        cached = _lookup(tuple(bound.arguments.items()))
+        if cached is not miss:
+            return True, cached
+        return False, None
+
+    def _cache_clear():
+        with cache_lock:
+            cache.clear()
+
+    wrapped._cache_lookup = _cache_lookup  # type: ignore[attr-defined]
+    wrapped._cache_clear = _cache_clear  # type: ignore[attr-defined]
     return wrapped
+
+
+def _async_profile_read(func):
+    """Serve a sync multi-profile scan without blocking AnyIO's threadpool.
+
+    Warm TTL hits return directly on the asyncio event loop (0 worker threads).
+    Cold bursts coalesce on the loop via ``coalesced_read`` so at most one worker
+    thread runs per route, preventing sync locks from starving unrelated routes
+    like ``/api/cron/jobs`` or ``/api/status`` when a profile DB errors or slows.
+    """
+    coalesced = coalesced_read(func, thread_runner=lambda f: run_in_threadpool(f))
+    cache_lookup = getattr(func, "_cache_lookup", None)
+
+    @functools.wraps(func)
+    async def endpoint(*args, **kwargs):
+        if cache_lookup is not None:
+            hit, value = cache_lookup(*args, **kwargs)
+            if hit:
+                return value
+        return await coalesced(*args, **kwargs)
+
+    endpoint.__signature__ = coalesced.__signature__  # type: ignore[attr-defined]
+    endpoint.__annotations__ = coalesced.__annotations__
+    return endpoint
 
 
 def _csv_list(value: Optional[str]) -> list[str]:
     return [s.strip() for s in (value or "").split(",") if s.strip()]
 
 
-@sessions_router.get("/api/profiles/sessions")
 def get_profiles_sessions(
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
     # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
@@ -513,7 +552,9 @@ def get_profiles_sessions(
             "storage": _corrupt_profile_stores(targets)}
 
 
-@sessions_router.get("/api/profiles/sessions/sidebar")
+sessions_router.get("/api/profiles/sessions")(_async_profile_read(get_profiles_sessions))
+
+
 @_sidebar_singleflight_cache
 def get_profiles_sessions_sidebar(
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
@@ -658,6 +699,9 @@ def get_profiles_sessions_sidebar(
     return body
 
 
+sessions_router.get("/api/profiles/sessions/sidebar")(_async_profile_read(get_profiles_sessions_sidebar))
+
+
 def _merge_by_id(into: dict[str, dict[str, Any]], entries: list[dict[str, Any]], child_key: str) -> None:
     """Fold ``entries`` into ``into`` by id, recursing through one child list (repos merge
     their lanes, lanes merge their sessions). Counts add up; everything else is
@@ -721,7 +765,6 @@ def _merge_profile_tree(
         existing["previewSessions"] = previews[:preview_limit]
 
 
-@sessions_router.get("/api/profiles/projects/tree")
 @_sidebar_singleflight_cache
 def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
@@ -742,11 +785,39 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     errors: list[dict[str, str]] = []
 
     for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
-        def _read(store, name=name, home=home):
+        db_path = _profile_state_db(home)
+        use_cache = (
+            _SIDEBAR_CACHE_TTL_SECONDS > 0
+            and db_path is not None
+            and db_path.exists()
+            and storage_health(profile_scope(home=Path(home))).storage_state() is not StorageState.CORRUPT
+        )
+        cache_key = None
+        cached_tree = None
+        if use_cache and db_path is not None:
+            # Separate cache namespace so state.db+projects.db fingerprints never evict
+            # sessions/sidebar entries that share the same state.db path.
+            fingerprint = (
+                _sidebar_db_fingerprint(db_path),
+                _sidebar_db_fingerprint(Path(home) / "projects.db"),
+            )
+            cache_key = (f"{db_path}#projects_tree", fingerprint, preview_limit, session_limit)
+            cached_tree = _sidebar_profile_cache_get(cache_key)
+        if cached_tree is not None:
+            _merge_profile_tree(merged, cached_tree["projects"], name, preview_limit)
+            scoped_session_ids.extend(cached_tree["scoped_session_ids"])
+            continue
+
+        def _read(store, name=name, home=home, use_cache=use_cache, cache_key=cache_key):
             with _hermes_home_scope(home):
                 tree, _active_id = gateway_server._build_project_tree(
                     None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
                     include_discovered=False, persistence=store)
+                if use_cache and cache_key is not None:
+                    _sidebar_profile_cache_put(cache_key, {
+                        "projects": tree["projects"],
+                        "scoped_session_ids": list(tree["scoped_session_ids"]),
+                    })
                 _merge_profile_tree(merged, tree["projects"], name, preview_limit)
                 scoped_session_ids.extend(tree["scoped_session_ids"])
         _read_profile_db(name, home, errors, _read)
@@ -755,6 +826,9 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)
     return {"projects": projects, "active_id": None, "scoped_session_ids": scoped_session_ids,
             "errors": errors}
+
+
+sessions_router.get("/api/profiles/projects/tree")(_async_profile_read(get_profiles_projects_tree))
 
 
 # `gh pr create` prints the PR url and nothing else, so a tool result whose whole output IS a
