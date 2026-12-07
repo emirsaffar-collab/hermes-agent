@@ -1521,6 +1521,50 @@ def _retire_leading_drops(kept: list[dict], leading: list[dict]) -> None:
         _remember_absorbed_row(kept[0], dropped, folded=False)
 
 
+_ADDENDUM_BACKREF_PREFIXES = (
+    "update to the above",
+    "correction to the above",
+    "correction to my previous",
+    "in addition to the above",
+    "following up on the above",
+    "follow-up to the above",
+    "addendum:",
+    "note on the above",
+    "regarding the above",
+    "rättelse till ovan",
+    "tillägg till ovan",
+    "komplettering till ovan",
+    "uppdatering till ovan",
+)
+
+
+def is_superseding_replacement(draft_text: str, final_text: str) -> bool:
+    """Decide whether ``final_text`` is a self-contained replacement for a provisional
+    ``verify_hook_continue`` / ``verification_required`` draft, vs a short addendum that
+    depends on the draft staying visible.
+
+    Single policy owner shared by write-time supersession (``agent.turn_final_response``)
+    and read-time alternation repair (``_merge_consecutive_assistants``) so UI visibility
+    and model replay stay in parity and short addenda never cause total model amnesia.
+    """
+    final = (final_text or "").strip()
+    if not final:
+        return False
+    draft = (draft_text or "").strip()
+    if not draft:
+        return True
+    final_lower = final.lstrip("*_#>- \t").lower()
+    if len(final) < int(len(draft) * 0.45) and any(
+        final_lower.startswith(prefix) for prefix in _ADDENDUM_BACKREF_PREFIXES
+    ):
+        return False
+    if len(draft) < 250:
+        return True
+    if len(final) >= 250:
+        return True
+    return len(final) >= int(len(draft) * 0.40)
+
+
 def _merge_consecutive_assistants(messages: list[dict]) -> tuple[list[dict], int]:
     """Pass 0: merge consecutive assistant turns (codex interims exempt)."""
     repairs = 0
@@ -1532,11 +1576,23 @@ def _merge_consecutive_assistants(messages: list[dict]) -> tuple[list[dict], int
             and isinstance(msg, dict) and msg.get("role") == "assistant"
             and not _is_codex_interim(msg) and not _is_codex_interim(prev)
         ):
-            # A provisional verification candidate is superseded, not unioned.
+            # A provisional verification candidate is superseded ONLY when hidden at
+            # write time or when ``msg`` is a self-contained replacement. If ``prev``
+            # stayed visible and ``msg`` is a short addendum, fold them so the model
+            # keeps what the user actually saw (anti-total-amnesia gate).
             if prev.get("finish_reason") in {"verification_required", "verify_hook_continue"}:
-                _count_unnamed_row(msg, prev)
-                _remember_absorbed_row(msg, prev, folded=False)
-                collapsed[-1] = msg
+                _supersedes = prev.get("display_kind") == "hidden" or is_superseding_replacement(
+                    flatten_message_text(prev.get("content")),
+                    flatten_message_text(msg.get("content")),
+                )
+                if _supersedes:
+                    _count_unnamed_row(msg, prev)
+                    _remember_absorbed_row(msg, prev, folded=False)
+                    collapsed[-1] = msg
+                else:
+                    _count_unnamed_row(prev, msg)
+                    _remember_own_row(prev)
+                    _remember_absorbed_row(prev, msg, folded=_merge_assistant_into(prev, msg))
             else:
                 _count_unnamed_row(prev, msg)
                 _remember_own_row(prev)

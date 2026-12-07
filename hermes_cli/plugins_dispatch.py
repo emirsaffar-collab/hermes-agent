@@ -151,6 +151,15 @@ _EVENT_PENDING_CAP = 64
 _EVENT_WORKER_STOP = object()
 
 
+def _is_pre_verify_continue_directive(result: Any) -> bool:
+    """Return True when a ``pre_verify`` hook result requests a turn retry."""
+    if not isinstance(result, dict):
+        return False
+    action = str(result.get("action") or result.get("decision") or "").strip().lower()
+    message = result.get("message") or result.get("reason")
+    return action in ("continue", "block") and isinstance(message, str) and bool(message.strip())
+
+
 @dataclass(frozen=True)
 class PluginSystemPromptSection:
     """A plugin-owned section rendered once for each new session."""
@@ -398,6 +407,12 @@ class PluginDispatchMixin:
                 failed.append(cb)
             if ret is not None:
                 results.append(ret)
+                # pre_verify uses first-continue-wins semantics: stop running downstream
+                # verification hooks once one hook has already requested a retry so later
+                # hooks don't waste subprocesses or mutate their state/logs for an attempt
+                # that will be retried anyway.
+                if hook_name == "pre_verify" and _is_pre_verify_continue_directive(ret):
+                    break
         return results
 
     def _report_hook_failure(

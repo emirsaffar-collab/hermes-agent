@@ -180,6 +180,66 @@ def _absorb_continuation_fragments(final_response: Any, parts: Any, messages: An
     return _join_truncated_parts([*parts, (final_response, False)]), True
 
 
+def _supersede_pending_verify_interims(agent: Any, final_response: Any) -> int:
+    """Hide superseded ``verify_hook_continue`` interim drafts in memory and SQLite
+    right BEFORE the final replacement row is appended and flushed.
+
+    Gated by ``is_superseding_replacement`` so genuine short addenda keep their draft
+    visible (and folded on replay), while complete replacement replies (including
+    chained N>=2 retries) leave exactly one clean user-visible assistant bubble.
+    """
+    pending = getattr(agent, "_pending_verify_interims", None)
+    if not pending:
+        return 0
+    interims = list(pending)
+    agent._pending_verify_interims = []
+    final_text = final_response if isinstance(final_response, str) else ""
+    if not final_text.strip():
+        return 0
+
+    from session_rules.turns import flatten_message_text, is_superseding_replacement
+
+    store = None
+    session_id = getattr(agent, "session_id", None)
+    if session_id:
+        try:
+            from agent.agent_init_session import agent_interface, stand_in_interface
+            store = agent_interface(agent) or stand_in_interface(getattr(agent, "_session_db", None))
+        except Exception:
+            store = None
+
+    superseded = 0
+    for interim_msg in interims:
+        if not isinstance(interim_msg, dict):
+            continue
+        interim_content = interim_msg.get("content")
+        interim_text = flatten_message_text(interim_content)
+        if not is_superseding_replacement(interim_text, final_text):
+            continue
+        meta = dict(interim_msg.get("display_metadata") or {})
+        meta["model_only"] = True
+        meta["superseded_by"] = "verify_hook_continue"
+        interim_msg["display_kind"] = "hidden"
+        interim_msg["display_metadata"] = meta
+        superseded += 1
+        if store is not None and session_id and isinstance(interim_content, str):
+            try:
+                store.messages.set_latest_matching_message_display_kind(
+                    session_id,
+                    role="assistant",
+                    content=interim_content,
+                    display_kind="hidden",
+                    display_metadata=meta,
+                )
+            except Exception:
+                logger.debug(
+                    "failed to hide superseded verify_hook_continue interim (session=%s)",
+                    session_id,
+                    exc_info=True,
+                )
+    return superseded
+
+
 def finish_text_response(
     agent: Any, *, assistant_message: Any, response: Any, finish_reason: Any, messages: Any,
     api_messages: Any, conversation_history: Any, api_call_count: Any, user_message: Any,
@@ -458,6 +518,7 @@ def finish_text_response(
             _frag.pop("_absorbed_continuation_fragment", None)
             _frag.pop("_absorbed_continuation_nudge", None)
 
+    _supersede_pending_verify_interims(agent, final_response)
     append_message(messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps
     # _persist_session idempotent). Failure must NOT abort the turn: finalize retries.

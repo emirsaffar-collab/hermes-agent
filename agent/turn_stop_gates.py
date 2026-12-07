@@ -138,8 +138,29 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
             + body)
 
 
+_PRE_VERIFY_REPLACE_CONTRACT_FOOTER = (
+    "\n\n[Delivery contract: Your next reply REPLACES your previous draft completely — "
+    "the user will see ONLY your final reply once verification passes. Write a complete, "
+    "self-contained final answer; do NOT refer back to 'the draft above' or write a bare "
+    "short addendum unless the entire answer is genuinely one line.]"
+)
+
+_NON_STREAMING_GATEWAY_PLATFORMS = frozenset({
+    "google_chat", "telegram", "slack", "discord", "whatsapp", "signal", "matrix", "email",
+})
+
+
+def _with_replace_contract(nudge: str) -> str:
+    """Append the universal self-contained replacement contract unless already present."""
+    lower = nudge.lower()
+    if "replaces your previous draft" in lower or "[delivery contract:" in lower:
+        return nudge
+    return nudge.rstrip() + _PRE_VERIFY_REPLACE_CONTRACT_FOOTER
+
+
 def _append_interim_answer(
-    agent, final_msg, messages, conversation_history, flush_fail_msg: str, *, final_response: Any = None
+    agent, final_msg, messages, conversation_history, flush_fail_msg: str, *,
+    final_response: Any = None, emit_interim: bool = True,
 ) -> None:
     """Real content: persist and emit as interim so the user sees the attempted answer;
     only the nudge is flagged synthetic (#65919). A held turn's answer (typed hidden) is not shown
@@ -158,7 +179,8 @@ def _append_interim_answer(
             or frag.pop("_absorbed_continuation_nudge", None)
         ):
             frag["_verification_stop_synthetic"] = True
-    agent._emit_interim_assistant_message(final_msg)
+    if emit_interim:
+        agent._emit_interim_assistant_message(final_msg)
     append_message(messages, final_msg)
     if final_msg.get("display_kind") == "hidden":
         return
@@ -231,11 +253,21 @@ def apply_stop_gates(
     if _verify_nudge2:
         agent._pre_verify_nudges = _attempt + 1
         final_msg["finish_reason"] = "verify_hook_continue"
+        _pending = getattr(agent, "_pending_verify_interims", None)
+        if not isinstance(_pending, list):
+            _pending = []
+            agent._pending_verify_interims = _pending
+        _pending.append(final_msg)
+        _platform = (getattr(agent, "platform", "") or "").strip().lower()
+        _emit_interim = not (
+            _platform in _NON_STREAMING_GATEWAY_PLATFORMS
+            and not agent._interim_content_was_streamed(final_response or "")
+        )
         _append_interim_answer(
             agent, final_msg, messages, conversation_history, "pre_verify interim flush failed",
-            final_response=final_response,
+            final_response=final_response, emit_interim=_emit_interim,
         )
-        verdict = _continue(_verify_nudge2, "_pre_verify_synthetic")
+        verdict = _continue(_with_replace_contract(_verify_nudge2), "_pre_verify_synthetic")
         logger.debug("pre_verify nudge issued (attempt %d)", agent._pre_verify_nudges)
         return verdict
 

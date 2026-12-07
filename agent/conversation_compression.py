@@ -3948,6 +3948,23 @@ def _commit_compaction(
     )
 
 
+def _strip_interior_ephemeral_scaffolding(messages: list) -> list:
+    """Drop interior ``_pre_verify_synthetic`` / ``_verification_stop_synthetic`` user
+    scaffolding rows before summarization and durable compaction commit so chained
+    verification retries cannot leak synthetic nudges into compressed child sessions."""
+    if not messages:
+        return messages
+    stripped = [
+        m for m in messages
+        if not (
+            isinstance(m, dict)
+            and m.get("role") == "user"
+            and (m.get("_pre_verify_synthetic") or m.get("_verification_stop_synthetic"))
+        )
+    ]
+    return stripped if len(stripped) != len(messages) else messages
+
+
 def _detach_trailing_ephemeral_continuation(messages: list) -> tuple[list, list[dict[str, Any]]]:
     """Separate trailing in-memory ephemeral continuation scaffolding (stop-gate / retry nudges)
     from the durable transcript before adoption, summarization, and DB commit.
@@ -4033,6 +4050,7 @@ def _run_summary_phase(
     still held, and aborts; any other failure restores the live list, releases the lease and re-raises."""
     caller_messages = messages
     messages, detached_ephemeral_tail = _detach_trailing_ephemeral_continuation(messages)
+    messages = _strip_interior_ephemeral_scaffolding(messages)
     pre_msg_count = len(messages)
     _activity_heartbeat: Optional[_CompressionActivityHeartbeat] = None
     messages_before_compression = None
