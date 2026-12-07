@@ -226,14 +226,32 @@ def _resolve_server_lazy(name: str, config: dict) -> bool:
     return _parse_boolish(config.get("lazy", False), default=False)
 
 
+def _mark_connecting_locked(key: _models.ServerKey) -> threading.Event:
+    """Mark *key* as in-flight connecting and attach a fresh Event (caller holds ``_store.lock``)."""
+    _store.connecting.add(key)
+    ev = _store.connecting_events.get(key)
+    if ev is None or ev.is_set():
+        ev = threading.Event()
+        _store.connecting_events[key] = ev
+    return ev
+
+
+def _finish_connecting_locked(key: _models.ServerKey) -> None:
+    """Clear in-flight connecting state for *key* and wake concurrent waiters (caller holds ``_store.lock``)."""
+    _store.connecting.discard(key)
+    ev = _store.connecting_events.pop(key, None)
+    if ev is not None:
+        ev.set()
+
+
 def _note_connect_failure(name: str, exc: BaseException) -> str:
     """Record a failed connect (under ``_lock``): error text for status, cooldown stamp."""
     message = _errors._format_connect_error(exc)
     with _store.lock:
         key = _server_key(name)
-        _store.connecting.discard(key)
         _store.connect_errors[key] = message
         _record_connect_failure(name)
+        _finish_connecting_locked(key)
     return message
 
 
@@ -255,9 +273,9 @@ def _note_connect_success(name: str) -> None:
     """Clear connecting/error/cooldown state after a successful connect (under ``_lock``)."""
     with _store.lock:
         key = _server_key(name)
-        _store.connecting.discard(key)
         _store.connect_errors.pop(key, None)
         _clear_connect_failure(name)
+        _finish_connecting_locked(key)
 
 
 def _adopt_server(name: str, server: _conn.MCPServerTask) -> None:
@@ -273,25 +291,64 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
     ``_server_connecting`` dedup set; routes through ``_discover_and_register_server`` so
     park/recycle/cooldown bookkeeping stays in one place. True when a live session exists.
 
+    Concurrent callers arriving while another session is already connecting wait on that
+    attempt's Event (bounded by ``connect_timeout``, interrupt-aware) instead of returning
+    False immediately. Caller-initiated ``InterruptedError`` clears the connecting state
+    without arming a server-failure retry cooldown.
+
     See #50394.
     """
-    with _store.lock:
-        key = _resolve_server_key(server_name)
-        server = _store.servers.get(key)
-        if server is not None and server.session is not None:
-            return True
-        config = _store.lazy_configs.get(key)
-        if (not config or _connect_cooldown_active(server_name)
-                or key in _store.connecting):
-            return False
-        _store.connecting.add(key)
-        _store.connect_errors.pop(key, None)
+    from tools.context import is_interrupted as _is_interrupted
+
+    overall_deadline: Optional[float] = None
+    while True:
+        wait_event: Optional[threading.Event] = None
+        with _store.lock:
+            key = _resolve_server_key(server_name)
+            server = _store.servers.get(key)
+            if server is not None and server.session is not None:
+                return True
+            config = _store.lazy_configs.get(key)
+            if not config:
+                return False
+            connect_timeout = config.get("connect_timeout", _models._DEFAULT_CONNECT_TIMEOUT)
+            if overall_deadline is None:
+                overall_deadline = time.monotonic() + float(connect_timeout) + 30.0
+            if key in _store.connecting:
+                wait_event = _store.connecting_events.get(key)
+                if wait_event is None:
+                    wait_event = threading.Event()
+                    _store.connecting_events[key] = wait_event
+            else:
+                if _connect_cooldown_active(server_name):
+                    return False
+                _mark_connecting_locked(key)
+                _store.connect_errors.pop(key, None)
+
+        if wait_event is None:
+            break
+
+        while not wait_event.is_set():
+            if _is_interrupted():
+                return False
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            wait_event.wait(timeout=min(0.1, remaining))
+        # Leader finished (connected, failed, or was interrupted): loop once to either
+        # return True, honour any failure cooldown, or take over after a caller interrupt.
+
     logger.info("MCP server '%s': lazy start on first use", server_name)
     _loop._ensure_mcp_loop()
-    connect_timeout = config.get("connect_timeout", _models._DEFAULT_CONNECT_TIMEOUT)
     try:
         _loop._run_on_mcp_loop(lambda: _discover_and_register_server(server_name, config),
                                timeout=float(connect_timeout) + 30.0)
+    except InterruptedError:
+        with _store.lock:
+            _finish_connecting_locked(key)
+        logger.info("Lazy MCP connect for '%s' cancelled by caller interrupt (no failure cooldown recorded)",
+                    server_name)
+        return False
     except BaseException as exc:
         logger.warning("Lazy MCP connect failed for '%s': %s%s",
                        server_name, _note_connect_failure(server_name, exc), _stderr_tail_note(server_name))
@@ -352,13 +409,13 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
         raise
     finally:
         _models._connect_server_claim.reset(claim_token)
-    with _store.lock:
-        key = _server_key(name)
-        _store.connecting.discard(key)
-        _store.connect_errors.pop(key, None)
     _adopt_server(name, server)
     registered_names = _registration._register_server_tools(name, server, config)
     server._registered_tool_names = list(registered_names)
+    with _store.lock:
+        key = _server_key(name)
+        _store.connect_errors.pop(key, None)
+        _finish_connecting_locked(key)
     logger.info("MCP server '%s' (%s): registered %d tool(s): %s", name,
                 "HTTP" if "url" in config else "stdio", len(registered_names), ", ".join(registered_names))
     return registered_names
@@ -380,7 +437,7 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
                         if keys[k] in _store.servers and mcp_server_enabled(v)
                         and getattr(_store.servers[keys[k]], "session", None) is None]
         for srv_name in new_servers:
-            _store.connecting.add(keys[srv_name])
+            _mark_connecting_locked(keys[srv_name])
             _store.scope_keys[keys[srv_name]] = current_scope
             _store.connect_errors.pop(keys[srv_name], None)
         for srv_name, srv_cfg in servers.items():
@@ -421,13 +478,13 @@ def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, d
         if not entry:
             continue
         with _store.lock:
-            _store.connecting.discard(_server_key(name))
+            _finish_connecting_locked(_server_key(name))
         try:
             names = _registration._register_from_cache_sync(name, cfg, entry)
         except Exception as exc:
             logger.warning("Failed lazy MCP registration for '%s': %s", name, exc)
             with _store.lock:
-                _store.connecting.add(_server_key(name))
+                _mark_connecting_locked(_server_key(name))
             continue
         eager_servers.pop(name, None)
         lazy_registered += len(names)
@@ -499,10 +556,11 @@ def _run_discovery_pass(new_servers: dict[str, dict]) -> None:
                 logger.warning("MCP discovery %s while %d server(s) were still connecting; clearing stale "
                                "connecting set: %s", how, len(stale), ", ".join(stale))
                 for _sn in stale:
-                    _store.connecting.discard(_server_key(_sn))
-                    _store.connect_errors.setdefault(
-                        _server_key(_sn), f"Connection attempt {how} during discovery")
-                    _record_connect_failure(_sn)
+                    if isinstance(_e, TimeoutError):
+                        _store.connect_errors.setdefault(
+                            _server_key(_sn), f"Connection attempt {how} during discovery")
+                        _record_connect_failure(_sn)
+                    _finish_connecting_locked(_server_key(_sn))
         raise
     finally:
         if _was_interrupted:
