@@ -171,6 +171,7 @@ def _make_fake_agent(db: SessionDB, session_id: str, platform: str = "desktop"):
         _emit_interim_assistant_message=lambda msg: emitted.append(msg),
         _interim_content_was_streamed=lambda text: False,
         _flush_messages_to_session_db=_flush,
+        _drop_trailing_empty_response_scaffolding=lambda _m: None,
         _safe_print=lambda *a, **kw: None,
         _emitted=emitted,
         _flushed=flushed,
@@ -603,3 +604,57 @@ def test_meet_bot_external_guest_dom_probe_blocks_even_before_brief_sharing(monk
     # Origin-scoped auth: same origin receives x-api-key; third-party font CDN does NOT!
     assert routed_headers["same"] is not None and "x-api-key" in routed_headers["same"]
     assert routed_headers["third"] is None
+
+
+def test_budget_exhaustion_after_pre_verify_preserves_surviving_tail_visible(tmp_path):
+    from agent.turn_finalizer import _close_transcript_tail, _drop_transcript_scaffolding
+
+    # Case A: immediate budget exhaustion after 1 pre_verify draft -> 1 visible row (never 0!)
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "s-budget-1"
+    db.create_session(sid, source="desktop", model="google/gemini-4-neon")
+    db.append_message(session_id=sid, role="user", content="Check.")
+
+    agent = _make_fake_agent(db, sid, platform="desktop")
+    messages = [{"role": "user", "content": "Check.", "_db_persisted": True}]
+    draft1_text = ("Budget fallback draft one with full details. " * 20).strip()
+    draft1 = {"role": "assistant", "content": draft1_text}
+    with patch("agent.turn_stop_gates._pre_verify_nudge", return_value="Verify."):
+        apply_stop_gates(
+            agent, draft1, final_response=draft1_text, messages=messages,
+            conversation_history=None, pending_verification_response=None,
+            pending_verification_response_previewed=False,
+        )
+    _drop_transcript_scaffolding(agent, messages)
+    eff = _close_transcript_tail(agent, messages, draft1_text, False, False)
+    assert eff == draft1_text
+    agent._flush_messages_to_session_db(messages)
+
+    rows = [r for r in db.get_messages(sid) if r["role"] == "assistant"]
+    assert len(rows) == 1
+    assert rows[0]["display_kind"] is None  # Surviving tail MUST stay visible!
+
+    # Case B: 2 chained pre_verify drafts then immediate budget exhaustion -> draft1 hidden, draft2 visible!
+    sid2 = "s-budget-2"
+    db.create_session(sid2, source="desktop", model="google/gemini-4-neon")
+    db.append_message(session_id=sid2, role="user", content="Check 2.")
+    agent2 = _make_fake_agent(db, sid2, platform="desktop")
+    messages2 = [{"role": "user", "content": "Check 2.", "_db_persisted": True}]
+    draft2_text = ("Budget fallback draft two superseding draft one completely. " * 20).strip()
+    for d_text, nudge in ((draft1_text, "Nudge 1"), (draft2_text, "Nudge 2")):
+        d_msg = {"role": "assistant", "content": d_text}
+        with patch("agent.turn_stop_gates._pre_verify_nudge", return_value=nudge):
+            apply_stop_gates(
+                agent2, d_msg, final_response=d_text, messages=messages2,
+                conversation_history=None, pending_verification_response=None,
+                pending_verification_response_previewed=False,
+            )
+    _drop_transcript_scaffolding(agent2, messages2)
+    eff2 = _close_transcript_tail(agent2, messages2, draft2_text, False, False)
+    assert eff2 == draft2_text
+    agent2._flush_messages_to_session_db(messages2)
+
+    rows2 = [r for r in db.get_messages(sid2) if r["role"] == "assistant"]
+    assert len(rows2) == 2
+    assert rows2[0]["display_kind"] == "hidden"
+    assert rows2[1]["display_kind"] is None

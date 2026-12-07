@@ -240,9 +240,11 @@ def _recover_final_from_stream(agent, final_response, interrupted, failed) -> tu
     return final_response, False
 
 
-def _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream) -> None:
+def _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream):
     """Shape the transcript tail before the durable snapshot (scaffolding already dropped
-    and ``final_response`` already stream-recovered by the caller)."""
+    and ``final_response`` already stream-recovered by the caller). Returns the effective
+    ``final_response`` (which may have a withheld non-streaming draft folded ahead of a
+    short addendum)."""
     # An interrupt can leave a tool result as the tail; close the sequence so strict
     # providers don't see ``tool → user`` (placeholder: final_response is usually empty).
     if interrupted:
@@ -253,8 +255,6 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
     # row; enforce "delivered final_response ⇒ assistant row" here. Compare content,
     # not role, so a matching verification candidate isn't dup'd.
     if final_response and not interrupted:
-        from agent.turn_final_response import _supersede_pending_verify_interims
-        _, final_response = _supersede_pending_verify_interims(agent, final_response)
         # Some recovery/fallback paths return a real final_response without adding a closing assistant
         # message to the transcript (e.g. the partial-stream and prior-turn-content recovery ``break`` sites
         # in ``conversation_loop``). If persisted as-is, the durable session can end at a tool/user message
@@ -266,6 +266,13 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
         # verification candidate that matches the final response is not duplicated at budget exhaustion.
         # (#65919 §7)
         _tail = messages[-1] if messages else None
+        _pending = getattr(agent, "_pending_verify_interims", None)
+        if isinstance(_tail, dict) and _tail.get("role") == "assistant" and isinstance(_pending, list):
+            # Preserve the surviving tail assistant row visible (e.g. immediate budget exhaustion
+            # after pre_verify): only hide strictly earlier drafts in the same turn.
+            agent._pending_verify_interims = [m for m in _pending if m is not _tail]
+        from agent.turn_final_response import _supersede_pending_verify_interims
+        _, final_response = _supersede_pending_verify_interims(agent, final_response)
         if not isinstance(_tail, dict) or _tail.get("role") != "assistant":
             append_message(messages, {"role": "assistant", "content": final_response})
         elif (
@@ -287,6 +294,7 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
     _apply_override = getattr(agent, "_apply_persist_user_message_override", None)
     if callable(_apply_override):
         _apply_override(messages)
+    return final_response
 
 
 def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
@@ -810,7 +818,9 @@ def finalize_turn(
             _raw = final_response
             final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
             _store_rewrite_on_tail(agent, messages, _raw, final_response)
-        _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
+        final_response = _close_transcript_tail(
+            agent, messages, final_response, interrupted, _recovered_from_stream
+        )
         if not interrupted and not failed and not vetoed:
             _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
         agent._persist_session(messages, conversation_history)
