@@ -21,6 +21,9 @@ class _StubAgent:
     def _deduplicate_tool_calls(self, tcs):
         return tcs
 
+    def _uniquify_tool_call_ids(self, tcs, taken=None):
+        return tcs
+
     def _cap_delegate_task_calls(self, tcs):
         return tcs
 
