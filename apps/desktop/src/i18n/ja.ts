@@ -3489,6 +3489,12 @@ export const jaOverrides = {
     advanced: {
       label: '詳細',
       description: '開発者向け。ターミナル、ファイル、差分、ステータスバー、レイアウトを設定したとおりに。'
+    },
+    actions: {
+      switchToAdvanced: '詳細モードに切り替え',
+      switchToSimple: 'シンプルモードに切り替え',
+      currentlySimple: '現在はシンプルモード',
+      currentlyAdvanced: '現在は詳細モード'
     }
   },
 
@@ -3724,6 +3730,11 @@ export const jaOverrides = {
       copyFullResponse: '回答全体をコピー',
       readAloudFullResponseHint: 'Shiftを押しながらクリック: 回答全体を読み上げ',
       contentRefusedNotice: 'このメッセージはモデルの安全フィルターによって拒否されました。別の内容でお試しください。',
+      failedTurnRetry: {
+        before: 'リクエストは処理されませんでした。まだ実行したい場合は、',
+        action: 'もう一度送信',
+        after: 'してください。'
+      },
       editMessage: 'メッセージを編集',
       pinPrompts: 'プロンプトを固定',
       unpinPrompts: 'プロンプトの固定を解除',

@@ -3689,7 +3689,11 @@ export const en: Translations = {
     dropFiles: 'Drop files to attach',
     dropSession: 'Drop to link this chat',
     messageHermes: 'Message Hermes',
-    portalPlaceholders: ['Ask Hermes anything', 'Give Hermes a task', 'Automate something with Hermes'],
+    portalPlaceholders: [
+      agent => `Ask ${agent} anything`,
+      agent => `Give ${agent} a task`,
+      agent => `Automate something with ${agent}`
+    ],
     talkToHermes: 'Talk to Hermes',
     dictate: 'Dictate',
     cancelDictation: 'Cancel dictation',
@@ -4626,6 +4630,12 @@ export const en: Translations = {
     advanced: {
       label: 'Advanced',
       description: 'For developers. Terminal, files, diffs, statusbar and layouts, as you set them.'
+    },
+    actions: {
+      switchToAdvanced: 'Switch to Advanced mode',
+      switchToSimple: 'Switch to Simple mode',
+      currentlySimple: 'Currently Simple',
+      currentlyAdvanced: 'Currently Advanced'
     }
   },
 
@@ -4733,6 +4743,11 @@ export const en: Translations = {
       responseContinuing: 'Continuing…',
       responseStopped: 'Response stopped',
       contentRefusedNotice: "This message was refused by the model's safety filter — try a different query.",
+      failedTurnRetry: {
+        before: 'Your request was not processed. ',
+        action: 'Send it again',
+        after: ' if you still want me to carry it out.'
+      },
       ...enErrorLayers,
       errorCodes: enErrorCodes,
       errorAuthKinds: {
