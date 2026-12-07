@@ -15,7 +15,7 @@ import { type Translations, useI18n } from '@/i18n'
 import { isDesktopFsRemoteMode, isReadFileErrorResult } from '@/lib/desktop-fs'
 import { guardGuestPointers } from '@/lib/guest-pointer-guard'
 import { hostHas } from '@/lib/host-capabilities'
-import { isLoopbackPreviewUrl, openPreviewTargetInBrowser, remoteHtmlPreviewDocument } from '@/lib/local-preview'
+import { isLoopbackPreviewUrl, openPreviewTargetInBrowser, remoteInteractiveHtmlPreviewDocument } from '@/lib/local-preview'
 import { isRemoteGateway } from '@/lib/media'
 import {
   addAnnotatePin,
@@ -464,7 +464,7 @@ export function PreviewPane({
   const usesWebview = webSurface === 'webview'
 
   const remoteHtmlDocument = useMemo(
-    () => (isRemoteHtml ? remoteHtmlPreviewDocument(target.dataUrl!) : null),
+    () => (isRemoteHtml ? remoteInteractiveHtmlPreviewDocument(target.dataUrl!) : null),
     [isRemoteHtml, target.dataUrl]
   )
 
@@ -1608,7 +1608,7 @@ export function PreviewPane({
             <PreviewDocumentFrame
               className="absolute inset-0 size-full border-0 bg-white"
               referrerPolicy="no-referrer"
-              sandbox=""
+              sandbox="allow-scripts"
               srcDoc={remoteHtmlDocument || ''}
               title={target.label || copy.fallbackTitle}
             />

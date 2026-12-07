@@ -22,6 +22,7 @@ import {
   closeRightRail,
   closeRightRailTab,
   commitBrowserTabLocation,
+  consumePendingBackgroundPreviewReveal,
   decodePreviewTabs,
   dropPreviewTabsForProfile,
   markPreviewTabMissing,
@@ -947,5 +948,50 @@ describe('preview session scoping (#73890)', () => {
       ['file:file:///work/b.html', 'sess-9', undefined],
       ['file:file:///work/c.html', 'sess-1', false]
     ])
+  })
+
+  it('queues background openPreview for an off-screen session without hijacking focus or pinned tabs', () => {
+    $selectedStoredSessionId.set('sess-active')
+    openPreview(urlTarget('https://pinned.example'))
+    const pinnedId = $previewTabs.get()[0]!.id
+    setPreviewTabPinned(pinnedId, true)
+    expect($rightRailActiveTabId.get()).toBe(pinnedId)
+
+    // Background chat opens a URL and a file while user is looking at sess-active.
+    openPreview(urlTarget('https://bg.example'), 'sess-bg', 'rt-bg', undefined, { background: true })
+    openPreview(fileTarget('/work/board.html'), 'sess-bg', 'rt-bg', undefined, { background: true })
+
+    // Focused chat keeps its pinned browser untouched and still selected.
+    expect($rightRailActiveTabId.get()).toBe(pinnedId)
+    expect($previewTabs.get().find(tab => tab.id === pinnedId)?.target.url).toBe('https://pinned.example')
+
+    // Background session received its own non-pinned tabs.
+    const bgTabs = $previewTabs.get().filter(tab => tab.sessionId === 'sess-bg')
+    expect(bgTabs.map(tab => tab.target.url)).toEqual(['https://bg.example', 'file:///work/board.html'])
+    expect(bgTabs.every(tab => !tab.pinned)).toBe(true)
+
+    // Pending reveal fires once for sess-bg, then clears.
+    expect(consumePendingBackgroundPreviewReveal('sess-active')).toBe(false)
+    expect(consumePendingBackgroundPreviewReveal('sess-bg')).toBe(true)
+    expect(consumePendingBackgroundPreviewReveal('sess-bg')).toBe(false)
+  })
+
+  it('routes cross-profile background openPreview into the target profile bucket', () => {
+    setPreviewScope('default')
+    $selectedStoredSessionId.set('sess-default')
+    openPreview(fileTarget('/work/local.html'))
+
+    openPreview(fileTarget('/work/other-profile.html'), 'sess-work', 'rt-work', 'work', { background: true })
+
+    // Default profile view stays untouched.
+    expect($previewTabs.get().map(tab => tab.target.path)).toEqual(['/work/local.html'])
+
+    // Switching to the target profile surfaces the queued tab.
+    setPreviewScope('work')
+    $selectedStoredSessionId.set('sess-work')
+    expect($previewTabs.get().map(tab => tab.target.path)).toEqual(['/work/other-profile.html'])
+    expect($visiblePreviewTabs.get().map(tab => tab.target.path)).toEqual(['/work/other-profile.html'])
+
+    setPreviewScope('default')
   })
 })

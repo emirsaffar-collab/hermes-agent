@@ -15,6 +15,7 @@ import {
   openPreviewTargetInBrowser,
   pathToFileUrl,
   remoteHtmlPreviewDocument,
+  remoteInteractiveHtmlPreviewDocument,
   validatedRemoteHtmlDataUrl
 } from './local-preview'
 import { previewArtifactKey } from './preview-targets'
@@ -121,6 +122,36 @@ describe('remote HTML previews', () => {
     const payload = btoa(String.fromCharCode(...new TextEncoder().encode(html)))
 
     expect(remoteHtmlPreviewDocument(`data:text/html;base64,${payload}`)).toContain(html)
+  })
+
+  it('preserves inline scripts with strict-offline CSP in remoteInteractiveHtmlPreviewDocument', () => {
+    const html =
+      '<!doctype html><html><head><title>Board</title><meta http-equiv="refresh" content="0;url=https://evil.test"></head>' +
+      '<body><div id="app"></div><script>const tag = "</head>"; document.getElementById("app").textContent = "HYDRATED";</script></body></html>'
+    const payload = btoa(String.fromCharCode(...new TextEncoder().encode(html)))
+
+    const doc = remoteInteractiveHtmlPreviewDocument(`data:text/html;base64,${payload}`)
+
+    expect(doc).not.toBeNull()
+    expect(doc).toContain(`default-src 'none'`)
+    expect(doc).toContain(`connect-src 'none'`)
+    expect(doc).toContain(`frame-src 'none'`)
+    expect(doc).toContain(`form-action 'none'`)
+    expect(doc).toContain(`script-src 'unsafe-inline' blob: data:`)
+    expect(doc).toContain('HYDRATED')
+    expect(doc).toContain('const tag = "</head>"')
+    expect(doc).not.toContain('http-equiv="refresh"')
+
+    const parsed = new DOMParser().parseFromString(doc ?? '', 'text/html')
+    const cspMeta = parsed.head.firstElementChild
+    expect(cspMeta?.tagName).toBe('META')
+    expect(cspMeta?.getAttribute('http-equiv')).toBe('Content-Security-Policy')
+    expect(parsed.querySelectorAll('script')).toHaveLength(1)
+  })
+
+  it('rejects malformed data URLs in remoteInteractiveHtmlPreviewDocument', () => {
+    expect(remoteInteractiveHtmlPreviewDocument('data:text/plain;base64,SGVsbG8=')).toBeNull()
+    expect(remoteInteractiveHtmlPreviewDocument('data:text/html;base64,not_valid')).toBeNull()
   })
 
   it('stages remote HTML before opening it in the system browser', async () => {

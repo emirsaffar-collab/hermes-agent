@@ -447,12 +447,33 @@ export const $visiblePreviewTabs = computed(
 // fronts what it was showing instead of its first tab. Memory-only.
 const activeTabBySession = new Map<string, RightRailTabId>()
 
+// Sessions that received a background agent `preview.open` while off-screen:
+// consumed once when the user switches back so a collapsed right rail opens to
+// show the queued preview without ever hijacking the focused chat's panel.
+const pendingBackgroundRevealBySession = new Set<string>()
+
 function rememberActiveTab(sessionId: null | string, tabId: RightRailTabId | null): void {
   const key = currentSessionId(sessionId)
 
   if (key && tabId) {
     activeTabBySession.set(key, tabId)
   }
+}
+
+export function consumePendingBackgroundPreviewReveal(
+  sessionId: null | string = $focusedStoredSessionId.get()
+): boolean {
+  const key = currentSessionId(sessionId)
+
+  if (!key || !pendingBackgroundRevealBySession.delete(key)) {
+    return false
+  }
+
+  if ($portalShell.get() && !$narrowViewport.get()) {
+    setTreeSideCollapsed(fileBrowserSide(), false)
+  }
+
+  return true
 }
 
 /** Rekey a rotated conversation's tabs onto its new stored id. Every profile
@@ -501,6 +522,10 @@ export function rekeyPreviewTabsSession(previousId: string, nextId: string): voi
 
   if (remembered) {
     activeTabBySession.set(to, remembered)
+  }
+
+  if (pendingBackgroundRevealBySession.delete(from)) {
+    pendingBackgroundRevealBySession.add(to)
   }
 }
 
@@ -965,12 +990,18 @@ export function openPreview(
   runtimeId: null | string = $activeSessionId.get(),
   /** The asking agent's profile, when it is not the chat on screen: only that
    *  profile's pins may be reused. Omitted = the viewed profile. */
-  profile?: null | string
+  profile?: null | string,
+  /** When true, the open came from an off-screen session: queue the tab for
+   *  its owner without touching the focused drawer, pinned tabs, or focus. */
+  options?: { background?: boolean }
 ) {
   // Stamp the tip, not an alias: the alias map is memory-only, so a tab
   // stamped with a rotated-away id would be orphaned by the next relaunch.
   const owner = currentSessionId(requestedOwner)
-  const current = $previewTabs.get()
+  const background = Boolean(options?.background)
+  const targetKey = profile ? normalizeProfileKey(profile) || 'default' : viewKey
+  const inViewedProfile = targetKey === viewKey
+  const current = inViewedProfile ? $previewTabs.get() : (tabsByProfile[targetKey] ?? [])
 
   // Reuse never crosses runtimes: with no stored id yet, the runtime decides
   // which ownerless tabs are this opener's (its own pending ones, or the
@@ -978,27 +1009,46 @@ export function openPreview(
   const visible = bucketTabsFor(
     current,
     ownerIdentity({ profile, runtimeId: owner === null ? runtimeId : null, sessionId: owner }),
-    viewKey,
+    targetKey,
     viewKey
   )
 
+  // Background opens must never reuse/navigate a pinned tab the user is actively
+  // browsing in another chat.
+  const reusePool = background ? visible.filter(tab => !tab.pinned) : visible
+
   const existing =
     target.kind === 'url'
-      ? browserTabFor(visible, $rightRailActiveTabId.get())
+      ? browserTabFor(reusePool, inViewedProfile && !background ? $rightRailActiveTabId.get() : null)
       : target.kind === 'file'
-        ? fileTabFor(visible, target)
-        : current.find(tab => tab.id === previewTabId(target))
+        ? fileTabFor(reusePool, target)
+        : current.find(tab => tab.id === previewTabId(target) && (!background || !tab.pinned))
 
   const id =
     existing?.id ?? (target.kind === 'url' ? mintBrowserTabId() : unusedTabId(previewTabId(target, owner), current))
 
   const tab: PreviewTab = {
     id,
-    pinned: Boolean(existing?.pinned),
+    pinned: background ? false : Boolean(existing?.pinned),
     // An artifact is one tab per artifact; opening it from another session
     // re-owns it, or the session that just asked for it would not see it.
-    sessionId: (existing?.pinned ? existing.sessionId : owner) ?? undefined,
+    sessionId: (existing?.pinned && !background ? existing.sessionId : owner) ?? undefined,
     target: withRenderMode(target, existing?.target)
+  }
+
+  const nextTabs = existing ? current.map(item => (item === existing ? tab : item)) : [...current, tab]
+
+  if (!inViewedProfile) {
+    tabsByProfile[targetKey] = nextTabs
+    persistTabs()
+    setPendingRuntime(id, tab.sessionId == null && !tab.pinned ? runtimeId : null)
+    rememberActiveTab(owner, id)
+
+    if (background && owner) {
+      pendingBackgroundRevealBySession.add(owner)
+    }
+
+    return
   }
 
   // An explicit open in the wide redesign is an intent to SEE the page in the
@@ -1008,6 +1058,7 @@ export function openPreview(
   const focusedOwner = currentSessionId($focusedStoredSessionId.get())
 
   if (
+    !background &&
     (Boolean(existing?.pinned) || owner === focusedOwner) &&
     $portalShell.get() &&
     !$narrowViewport.get()
@@ -1015,12 +1066,16 @@ export function openPreview(
     setTreeSideCollapsed(fileBrowserSide(), false)
   }
 
-  $previewTabs.set(existing ? current.map(item => (item === existing ? tab : item)) : [...current, tab])
+  $previewTabs.set(nextTabs)
 
   setPendingRuntime(id, tab.sessionId == null && !tab.pinned ? runtimeId : null)
 
-  if (!$visiblePreviewTabs.get().some(item => item.id === id)) {
+  if (background || !$visiblePreviewTabs.get().some(item => item.id === id)) {
     rememberActiveTab(owner, id)
+
+    if (background && owner) {
+      pendingBackgroundRevealBySession.add(owner)
+    }
 
     return
   }

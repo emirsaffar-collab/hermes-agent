@@ -796,9 +796,10 @@ describe('PreviewPane console state', () => {
     const iframe = rendered.container.querySelector('iframe')
 
     expect(rendered.container.querySelector('webview')).toBeNull()
-    expect(iframe?.getAttribute('sandbox')).toBe('')
+    expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts')
     expect(iframe?.getAttribute('referrerpolicy')).toBe('no-referrer')
     expect(iframe?.getAttribute('srcdoc')).toContain(`default-src 'none'`)
+    expect(iframe?.getAttribute('srcdoc')).toContain(`connect-src 'none'`)
     expect(iframe?.getAttribute('srcdoc')).toContain('<h1>remote</h1>')
     expect(rendered.container.textContent).not.toContain(dataUrl)
 
@@ -1382,5 +1383,34 @@ describe('PreviewPane local HTML Render|Source toggle', () => {
     })
     expect(rendered.queryByRole('button', { name: 'PREVIEW' })).toBeNull()
     expect(rendered.container.querySelector('webview')).toBeNull()
+  })
+
+  it('renders remote HTML in an opaque-origin allow-scripts iframe with offline CSP', async () => {
+    $connection.set({ mode: 'remote' } as never)
+    const html = '<!doctype html><html><body><div id="root"></div><script>window.__ran = 1</script></body></html>'
+    const dataUrl = `data:text/html;base64,${btoa(html)}`
+    const remoteHtmlTarget = { ...target, dataUrl }
+
+    let rendered!: ReturnType<typeof render>
+
+    await act(async () => {
+      rendered = render(<PreviewPane target={remoteHtmlTarget} />)
+    })
+
+    const frame = rendered.container.querySelector('iframe')
+    expect(frame).toBeInstanceOf(HTMLIFrameElement)
+    expect(rendered.container.querySelector('webview')).toBeNull()
+
+    const sandbox = new Set((frame!.getAttribute('sandbox') ?? '').split(/\s+/).filter(Boolean))
+    expect(sandbox.has('allow-scripts')).toBe(true)
+    expect(sandbox.has('allow-same-origin')).toBe(false)
+    expect(sandbox.has('allow-popups')).toBe(false)
+    expect(sandbox.has('allow-top-navigation')).toBe(false)
+    expect(frame!.getAttribute('referrerpolicy')).toBe('no-referrer')
+
+    const srcdoc = frame!.getAttribute('srcdoc') ?? ''
+    expect(srcdoc).toContain('window.__ran = 1')
+    expect(srcdoc).toContain(`connect-src 'none'`)
+    expect(srcdoc).toContain(`default-src 'none'`)
   })
 })

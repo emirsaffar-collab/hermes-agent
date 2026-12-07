@@ -46,6 +46,7 @@ import {
   adoptPersistedBrowserTab,
   type BrowserPage,
   closeRightRailTab,
+  consumePendingBackgroundPreviewReveal,
   forgetBrowserPage,
   markBrowserTabPopped,
   newBrowserTab,
@@ -338,6 +339,10 @@ export function watchPreviewTiles(): void {
   // preview.
   const rehome = () => {
     const preferred = preferredVisibleTabId()
+
+    if (preferred) {
+      consumePendingBackgroundPreviewReveal()
+    }
 
     if (preferred !== $rightRailActiveTabId.get()) {
       selectRightRailTab(preferred)

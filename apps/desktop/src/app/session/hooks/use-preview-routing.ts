@@ -96,42 +96,43 @@ export function usePreviewRouting({ baseHandleGatewayEvent, currentCwd, requestG
 
       if (event.type === 'preview.open') {
         // Agent-driven open in response to an explicit user request ("show
-        // cnn.com in the preview pane"). Honor it for any session that's ON
-        // SCREEN — the primary chat or an open tile — not only the focused
-        // one: the turn's window routing already scoped the event to this
-        // window, and gating on focus made the open silently vanish whenever
-        // the user's click had moved focus to a different zone by the time
-        // the tool ran (an "open reddit" they explicitly asked for). A
-        // session that is NOT visible anywhere still can't yank the pane
-        // open (offer, don't hijack). Routes through the same normalizer as
-        // the file browser so URLs, localhost, and file paths all resolve.
+        // cnn.com in the preview pane"). On-screen sessions open immediately;
+        // off-screen sessions with a known stored id queue the tab in their
+        // own session bucket (`background: true`) without touching the focused
+        // drawer, pinned tabs, or focus (offer, don't hijack). Unknown
+        // off-screen runtimes (no stored id) are dropped so we never mint an
+        // ownerless tab.
         const { url, label } = asRecord(event.payload)
         const target = typeof url === 'string' ? url.trim() : ''
+        const onScreen = !event.session_id || sessionIsOnScreen(event.session_id)
+        const owner = previewOwnerForEvent(event.session_id)
 
-        if (target && (!event.session_id || sessionIsOnScreen(event.session_id))) {
-          void normalizeOrLocalPreviewTarget(target, $currentCwd.get() || currentCwd || undefined).then(
-            async resolved => {
-              if (!resolved) {
-                return
-              }
+        if (target && (onScreen || owner !== null)) {
+          const cwd = onScreen ? $currentCwd.get() || currentCwd || undefined : undefined
+          const scope = event.session_id ? { sessionId: event.session_id } : undefined
 
-              const trimmedLabel = typeof label === 'string' ? label.trim() : ''
-              // The agent's loopback is the GATEWAY's loopback. Give the pane a
-              // URL this machine can load, keeping the original as the label so
-              // the user still sees the address the agent named.
-              const url = resolved.kind === 'url' ? await reachablePreviewUrl(resolved.url) : resolved.url
-              const reached = url === resolved.url ? resolved : { ...resolved, label: resolved.label || target, url }
-
-              openPreview(
-                renderedHtmlTarget(trimmedLabel ? { ...reached, label: trimmedLabel } : reached),
-                previewOwnerForEvent(event.session_id),
-                // The runtime that ran the tool, should its stored id lag.
-                event.session_id || undefined,
-                // Its profile: another profile's pinned Browser is not its to navigate.
-                event.session_id ? previewScopeForRuntime(event.session_id) : undefined
-              )
+          void normalizeOrLocalPreviewTarget(target, cwd, scope).then(async resolved => {
+            if (!resolved) {
+              return
             }
-          )
+
+            const trimmedLabel = typeof label === 'string' ? label.trim() : ''
+            // The agent's loopback is the GATEWAY's loopback. Give the pane a
+            // URL this machine can load, keeping the original as the label so
+            // the user still sees the address the agent named.
+            const url = resolved.kind === 'url' ? await reachablePreviewUrl(resolved.url) : resolved.url
+            const reached = url === resolved.url ? resolved : { ...resolved, label: resolved.label || target, url }
+
+            openPreview(
+              renderedHtmlTarget(trimmedLabel ? { ...reached, label: trimmedLabel } : reached),
+              owner,
+              // The runtime that ran the tool, should its stored id lag.
+              event.session_id || undefined,
+              // Its profile: another profile's pinned Browser is not its to navigate.
+              event.session_id ? previewScopeForRuntime(event.session_id) : undefined,
+              { background: !onScreen }
+            )
+          })
         }
 
         return

@@ -86,4 +86,13 @@ def open_preview_tool(url: str, label: str = "") -> str:
         {"url": target, "label": label},
         "Failed to open the preview pane: ",
         "The preview pane is only available in the Hermes desktop app.",
-        {"success": True, "url": target, "label": label})
+        {
+            "success": True,
+            "url": target,
+            "label": label,
+            "note": (
+                "Preview queued for this session. If the user is viewing another chat, "
+                "it will appear when they switch back; call desktop_preview(action='read') "
+                "before claiming it is visible on screen."
+            ),
+        })

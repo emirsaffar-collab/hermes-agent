@@ -199,6 +199,40 @@ export function remoteHtmlPreviewDocument(dataUrl: string): string | null {
   return `<!doctype html>${document.documentElement.outerHTML}`
 }
 
+// Strict-offline CSP for interactive remote HTML previews rendered in an
+// opaque-origin iframe (`sandbox="allow-scripts"`, no `allow-same-origin`).
+// Allows self-contained inline scripts/styles/blobs while blocking external
+// network egress, SSRF/loopback fetches, form posts, and embedded frames.
+const REMOTE_INTERACTIVE_HTML_PREVIEW_CSP =
+  `default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; img-src data: blob:; media-src data: blob:; font-src data:; style-src 'unsafe-inline' data:; script-src 'unsafe-inline' blob: data:`
+
+export function remoteInteractiveHtmlPreviewDocument(dataUrl: string): string | null {
+  const validated = validatedRemoteHtmlDataUrl(dataUrl)
+
+  if (!validated) {
+    return null
+  }
+
+  const html = new TextDecoder().decode(
+    Uint8Array.from(atob(validated.slice(validated.indexOf(',') + 1)), char => char.charCodeAt(0))
+  )
+
+  const document = new DOMParser().parseFromString(html, 'text/html')
+
+  document.querySelectorAll('meta[http-equiv]').forEach(element => {
+    if (element.getAttribute('http-equiv')?.toLowerCase() === 'refresh') {
+      element.remove()
+    }
+  })
+
+  const policy = document.createElement('meta')
+  policy.httpEquiv = 'Content-Security-Policy'
+  policy.content = REMOTE_INTERACTIVE_HTML_PREVIEW_CSP
+  document.head.prepend(policy)
+
+  return `<!doctype html>${document.documentElement.outerHTML}`
+}
+
 export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise<void> {
   const bridge = window.hermesDesktop
 

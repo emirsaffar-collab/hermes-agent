@@ -90,4 +90,6 @@ def test_missing_path_still_emits(tmp_path):
     result = json.loads(op.open_preview_tool(str(missing)))
 
     assert result["success"] is True
+    assert "queued" in result["note"].lower()
+    assert "desktop_preview(action='read')" in result["note"]
     assert emitted == [("preview.open", {"url": str(missing), "label": ""})]
