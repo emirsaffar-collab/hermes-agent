@@ -944,6 +944,84 @@ def test_denied_probe_ignores_gemini_banner_and_in_call_ui():
             browser.close()
 
 
+def test_clean_chrome_text_excludes_captions_chat_and_hidden_subtrees():
+    from playwright.sync_api import sync_playwright
+    from plugins.google_meet.meet_bot import (
+        _ADMISSION_PROBE_JS,
+        _DENIED_PROBE_JS,
+        _HUMAN_PRESENTING_PROBE_JS,
+        _PARTICIPANT_COUNT_JS,
+    )
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+
+            # 1. _PARTICIPANT_COUNT_JS: caption/chat saying "Det finns ingen annan här" must NOT return 1
+            page.set_content(
+                "<html><body>"
+                "<div data-participant-id='p1'>Emir Saffar</div>"
+                "<div data-participant-id='p2'>Evelina Björninen</div>"
+                "<div role='region' aria-label='Textning'><span>Det finns ingen annan här i lokalen</span></div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_PARTICIPANT_COUNT_JS) == 3
+
+            # True positive: visible chrome banner "Det finns ingen annan här" still returns 1
+            page.set_content(
+                "<html><body>"
+                "<div class='empty-banner'>Det finns ingen annan här</div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_PARTICIPANT_COUNT_JS) == 1
+
+            # 2. _HUMAN_PRESENTING_PROBE_JS: caption/chat mentioning "presenterar" must NOT trigger
+            page.set_content(
+                "<html><body>"
+                "<div aria-label='Live captions'><span>Evelina presenterar siffrorna imorgon</span></div>"
+                "<div aria-label='Chatt med alla'><span>Emir is presenting next week</span></div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_HUMAN_PRESENTING_PROBE_JS) is False
+
+            # True positive: visible chrome UI banner "Evelina presenterar" still returns True
+            page.set_content(
+                "<html><body>"
+                "<div class='stage-pill'>Evelina Björninen presenterar</div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_HUMAN_PRESENTING_PROBE_JS) is True
+
+            # 3. _ADMISSION_PROBE_JS: chat message mentioning "Väntar i lobbyn" must NOT revoke admission
+            page.set_content(
+                "<html><body>"
+                "<button aria-label='Lämna samtal'>call_end</button>"
+                "<div aria-label='Chatt med alla'><span>Någon skriver Väntar i lobbyn</span></div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_ADMISSION_PROBE_JS) is True
+
+            # True positive: real chrome lobby banner still returns False
+            page.set_content(
+                "<html><body>"
+                "<div>Vi har meddelat personerna i mötet att du väntar</div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_ADMISSION_PROBE_JS) is False
+
+            # 4. _DENIED_PROBE_JS: hidden display:none ancestor or caption text must NOT trigger denied
+            page.set_content(
+                "<html><body>"
+                "<div style='display:none'><span>Mötet har avslutats</span></div>"
+                "<div aria-label='Textning'><span>Samtalet har avslutats för igår</span></div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_DENIED_PROBE_JS) is False
+        finally:
+            browser.close()
+
+
 
 
 

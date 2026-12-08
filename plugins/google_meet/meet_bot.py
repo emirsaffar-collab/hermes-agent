@@ -1707,11 +1707,41 @@ _LEAVE_CALL_JS = (
     "() => { const b = document.querySelector('button[aria-label*=\"eave call\" i], button[aria-label*=\"ämna samtal\" i], button[aria-label*=\"Avsluta samtal\" i], button[id=\"hangup-button\"], button[data-tid=\"hangup-main-btn\"], button[data-tid*=\"hangup\" i]');"
     " if (b) b.click(); }")
 
+# Shared JS helper: extract visible UI chrome text from document.body EXCLUDING live captions,
+# chat panels, scripts/styles, and hidden subtrees so human speech or chat messages can never
+# hijack Meet state probes (_ADMISSION_PROBE_JS, _PARTICIPANT_COUNT_JS, _DENIED_PROBE_JS,
+# _HUMAN_PRESENTING_PROBE_JS).
+_CLEAN_CHROME_TEXT_FN_JS = r"""
+      const _getCleanChromeText = () => {
+        if (!document.body) return '';
+        const excl = '[role="region"][aria-label*="caption" i], [role="region"][aria-label*="textning" i], [role="region"][aria-label*="undertext" i], [aria-label*="caption" i], [aria-label*="textning" i], [aria-label*="undertext" i], [jsname="tgaKEf"], .a4cQT, [aria-label*="chat" i], [aria-label*="chatt" i], [data-tab-id="2"], .z38b6';
+        const parts = [];
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          const val = (node.nodeValue || '').trim();
+          if (!val) continue;
+          const el = node.parentElement;
+          if (!el) continue;
+          const tag = el.tagName;
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+          if (el.closest && el.closest(excl)) continue;
+          if (el.getClientRects && el.getClientRects().length === 0) continue;
+          const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+          parts.push(val);
+        }
+        return parts.join('\n');
+      };
+"""
+
 # True once past the lobby: leave button, caption region (once our observer is installed)
 # or participant list visible (supports both English and Swedish Meet UI + Microsoft Teams web UI).
-_ADMISSION_PROBE_JS = r"""
-    (() => {
-      const bodyTxt = document.body ? (document.body.innerText || '') : '';
+_ADMISSION_PROBE_JS = (
+    "(() => {\n"
+    + _CLEAN_CHROME_TEXT_FN_JS
+    + r"""
+      const bodyTxt = _getCleanChromeText();
       if (/Vi har meddelat personerna i mötet att du väntar|Someone in the meeting should let you in soon|Vi släpper in dig snart|Väntar i lobbyn|Waiting in lobby|Redo att gå med\?|Ready to join\?/i.test(bodyTxt)) return false;
       const openDlg = document.querySelector('div[role="dialog"], div[ role="alertdialog"]');
       if (openDlg && /Gå med nu|Join now|spelas in|being recorded|transkrib|Anteckningar förs|taking notes/i.test(openDlg.innerText || '')) return false;
@@ -1721,11 +1751,14 @@ _ADMISSION_PROBE_JS = r"""
       return !!document.querySelector('[aria-label*="articipants" i]');
     })();
     """
+)
 
 # Count of HUMAN participant tiles in call (returns 1 when bot is alone or only with other notetaker bots like tl;dv).
-_PARTICIPANT_COUNT_JS = r"""
-    (() => {
-      const bodyTxt = document.body ? (document.body.innerText || '') : '';
+_PARTICIPANT_COUNT_JS = (
+    "(() => {\n"
+    + _CLEAN_CHROME_TEXT_FN_JS
+    + r"""
+      const bodyTxt = _getCleanChromeText();
       if (/Det finns ingen annan här|You're the only one here|Ingen annan är här|Väntar på att andra ska ansluta|Waiting for others to join/i.test(bodyTxt)) return 1;
       if (window.__hermesRtcStreams && window.__hermesRtcStreams.size > 0) {
         const activeStreams = Array.from(window.__hermesRtcStreams.values()).filter(mr => mr && mr.state === 'recording').length;
@@ -1777,8 +1810,11 @@ _PARTICIPANT_COUNT_JS = r"""
       return 2;
     })();
     """
-_DENIED_PROBE_JS = r"""
-    (() => {
+)
+_DENIED_PROBE_JS = (
+    "(() => {\n"
+    + _CLEAN_CHROME_TEXT_FN_JS
+    + r"""
       const leaveBtns = document.querySelectorAll(
         'button[aria-label*="eave call" i], button[aria-label*="ämna samtal" i], ' +
         'button[aria-label*="Avsluta samtal" i], button[id="hangup-button"], ' +
@@ -1792,7 +1828,7 @@ _DENIED_PROBE_JS = r"""
                         (!r || (r.width > 0 && r.height > 0));
         if (visible) return false;
       }
-      const rawText = document.body ? document.body.innerText || '' : '';
+      const rawText = _getCleanChromeText();
       const text = rawText.replace(
         /(?:efter att|när|after|when|once)\s+(?:mötet har avslutats|the meeting has ended|samtalet har avslutats|the call has ended)/gi,
         ''
@@ -1800,6 +1836,7 @@ _DENIED_PROBE_JS = r"""
       return /You can't join this video call|You were removed from the meeting|No one responded to your request to join|Du kan inte gå med i det här videosamtalet|Du har tagits bort från mötet|Ingen svarade på din förfrågan|Samtalet har avslutats|Call ended|Mötet har avslutats|The meeting has ended|Du har lämnat mötet|Du lämnade mötet|You left the meeting|You've left the meeting|Återgå till startskärmen|Return to home screen|Hur var ljudet och bilden|How was the audio and video|Vi kunde inte släppa in dig|Sorry, we couldn't connect you|Ingen släppte in dig|No one let you in/i.test(text);
     })();
     """
+)
 
 
 def _probe(page, js: str) -> bool:
@@ -2040,6 +2077,12 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 60.0) -> Non
             'button:has-text("Got it")',
             'button:has-text("Uppfattat")',
             'button:has-text("Jag förstår")',
+            'div[role="dialog"] button:has-text("Fortsätt")',
+            'div[role="dialog"] button:has-text("Continue")',
+            'div[role="dialog"] button:has-text("OK")',
+            'div[role="alertdialog"] button:has-text("Fortsätt")',
+            'div[role="alertdialog"] button:has-text("Continue")',
+            'div[role="alertdialog"] button:has-text("OK")',
         ):
             dlg = _visible(page.locator(dismiss_sel))
             if dlg is not None:
@@ -2119,6 +2162,12 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 60.0) -> Non
                     'div[role="dialog"] button:has-text("Jag förstår")',
                     'div[role="dialog"] button:has-text("Uppfattat")',
                     'div[role="dialog"] button:has-text("Got it")',
+                    'div[role="dialog"] button:has-text("Fortsätt")',
+                    'div[role="dialog"] button:has-text("Continue")',
+                    'div[role="dialog"] button:has-text("OK")',
+                    'div[role="alertdialog"] button:has-text("Fortsätt")',
+                    'div[role="alertdialog"] button:has-text("Continue")',
+                    'div[role="alertdialog"] button:has-text("OK")',
                 ):
                     cbtn = _visible(page.locator(consent_sel))
                     if cbtn is not None:
@@ -2194,20 +2243,24 @@ def _enable_captions_in_call(page) -> str:
     return "unknown"
 
 
-_HUMAN_PRESENTING_PROBE_JS = """() => {
-  const txt = (document.body && document.body.innerText) || "";
+_HUMAN_PRESENTING_PROBE_JS = (
+    "() => {\n"
+    + _CLEAN_CHROME_TEXT_FN_JS
+    + r"""
+  const txt = _getCleanChromeText();
   // Never mistake our own active presentation for a human presenting
   if (/(?:du presenterar|du delar din sk[äa]rm|you(?:'re| are) presenting|you(?:'re| are) sharing (?:your )?screen|sluta presentera|avsluta presentationen|avbryt delning|stop presenting|sluta dela|stop sharing)/i.test(txt)) {
     return false;
   }
   if (/(?:presenterar|is presenting)/i.test(txt)) {
     // Ignore toolbar tooltip / self tile labels
-    const lines = txt.split(/\\n+/).filter(l => /(?:presenterar|is presenting)/i.test(l));
-    const foreign = lines.filter(l => !/(?:presentera nu|present now|u&p m[öo]tes|m[öo]tesassistent|m[öo]tesanteckningar|moten@|techzola(?:\\s+(?:meeting|ai|assistant|agent|notetaker|bot|m[öo]tes))?|meetings@techzola)/i.test(l));
+    const lines = txt.split(/\n+/).filter(l => /(?:presenterar|is presenting)/i.test(l));
+    const foreign = lines.filter(l => !/(?:presentera nu|present now|u&p m[öo]tes|m[öo]tesassistent|m[öo]tesanteckningar|moten@|techzola(?:\s+(?:meeting|ai|assistant|agent|notetaker|bot|m[öo]tes))?|meetings@techzola)/i.test(l));
     if (foreign.length > 0) return true;
   }
   return false;
 }"""
+)
 
 
 _BRIEF_FIT_TO_FRAME_JS = """() => {
