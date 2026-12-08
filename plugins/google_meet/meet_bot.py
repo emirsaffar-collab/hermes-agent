@@ -1726,7 +1726,8 @@ _CLEAN_CHROME_TEXT_FN_JS = r"""
           const tag = el.tagName;
           if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
           if (el.closest && el.closest(excl)) continue;
-          if (el.getClientRects && el.getClientRects().length === 0) continue;
+          const elCs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+          if ((!elCs || elCs.display !== 'contents') && el.getClientRects && el.getClientRects().length === 0) continue;
           let hidden = false;
           let cur = el;
           while (cur && cur !== document.body) {
@@ -1787,11 +1788,13 @@ _PARTICIPANT_COUNT_JS = (
       const botRe = /(notetaker|tl\s*;?\s*dv|tldv|mötesanteckningar|motesanteckningar|techzola\s+(?:assistant|meeting|agent|notetaker|bot|m[öo]tes)|meetings@techzola|moten@techzola|fireflies|otter\.ai|fathom|read\.ai|gemini\s+notes|meeting\s+bot|recording\s+bot)/i;
       const selfRe = /^(\s*(du|you|mig|me)\s*)$/i;
       // Screen-share / presentation indicator means at least one HUMAN is actively presenting
-      // (exclude self-presentation banners like "Du presenterar" / "You're presenting" so our own brief never traps count at 2)
-      const selfPresentingRe = /(?:du presenterar|du delar din sk[äa]rm|you(?:'re| are) presenting|you(?:'re| are) sharing (?:your )?screen|sluta presentera|avsluta presentationen|avbryt delning|stop presenting|sluta dela|stop sharing)/i;
-      const presentingLines = bodyTxt.split(/\n+/).filter(l => /presenterar|is presenting|delar sin sk[äa]rm|sharing their screen/i.test(l));
-      const foreignPresenting = presentingLines.filter(l => !selfPresentingRe.test(l) && !botRe.test(l));
-      if (foreignPresenting.length > 0) {
+      // (exclude self-presentation banners like "Du presenterar" / "You're presenting", even when split across sibling <span>s)
+      const selfPresentingRe = /(?:du\s+presenterar(?:\s+f[öo]r\s+alla)?|du\s+delar\s+din\s+sk[äa]rm|you(?:'re|\s+are)\s+presenting|you(?:'re|\s+are)\s+sharing\s+(?:your\s+)?screen|sluta\s+presentera|avsluta\s+presentationen|avbryt\s+delning|stop\s+presenting|sluta\s+dela|stop\s+sharing)/gi;
+      const cleanedForPresenting = bodyTxt
+        .replace(/\s+/g, ' ')
+        .replace(selfPresentingRe, ' ')
+        .replace(new RegExp(botRe.source, 'gi'), ' ');
+      if (/\b(?:presenterar|is presenting|delar sin sk[äa]rm|sharing their screen)\b/i.test(cleanedForPresenting)) {
         return 2;
       }
       // Collapsed "+N till" / "and N more" indicator means multiple participants are in the call
@@ -1878,8 +1881,8 @@ _CONSENT_DIALOG_BUTTON_TEXTS = (
 
 def _dismiss_consent_dialog(page, wait_ms: int = 1_000) -> bool:
     """Click an exact-matched consent/acknowledge button inside a visible Meet dialog,
-    explicitly refusing to click any button inside an error/denied dialog or matching
-    substrings like 'Boka om' against 'OK'."""
+    using ARIA role+regex matching so Google Meet Material nested <span> labels match
+    while refusing error/denied dialogs and substring traps like 'Boka om' vs 'OK'."""
     dialogs = page.locator('div[role="dialog"], div[role="alertdialog"]')
     count = _quiet(dialogs.count) or 0
     for idx in range(count):
@@ -1890,7 +1893,10 @@ def _dismiss_consent_dialog(page, wait_ms: int = 1_000) -> bool:
         if _CONSENT_DIALOG_DENIED_RE.search(dlg_txt):
             continue
         for label in _CONSENT_DIALOG_BUTTON_TEXTS:
-            cbtn = _visible(dlg.locator(f'button:text-is("{label}")'))
+            if not hasattr(dlg, "get_by_role"):
+                continue
+            btn_pat = re.compile(rf"^\s*{re.escape(label)}\s*$", re.IGNORECASE)
+            cbtn = _visible(dlg.get_by_role("button", name=btn_pat))
             if cbtn is not None:
                 _quiet(_click_nowait, cbtn, 2_000)
                 if wait_ms > 0 and hasattr(page, "wait_for_timeout"):
@@ -2129,16 +2135,20 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 60.0) -> Non
             time.sleep(0.5)
             continue
         auth_redirect_since = None
-        for dismiss_sel in (
-            'div[role="dialog"][aria-label*="Byt samtal" i] button:text-is("Byt här")',
-            'div[role="dialog"][aria-label*="Switch" i] button:text-is("Switch here")',
-            'button:has-text("Fortsätt utan mikrofon och kamera")',
-            'button:has-text("Continue without microphone and camera")',
-            'button:text-is("Got it")',
-            'button:text-is("Uppfattat")',
-            'button:text-is("Jag förstår")',
+        for dlg_scope, btn_label in (
+            ('div[role="dialog"][aria-label*="Byt samtal" i]', "Byt här"),
+            ('div[role="dialog"][aria-label*="Switch" i]', "Switch here"),
+            (None, "Fortsätt utan mikrofon och kamera"),
+            (None, "Continue without microphone and camera"),
+            (None, "Got it"),
+            (None, "Uppfattat"),
+            (None, "Jag förstår"),
         ):
-            dlg = _visible(page.locator(dismiss_sel))
+            root = page.locator(dlg_scope) if dlg_scope else page
+            if not hasattr(root, "get_by_role"):
+                continue
+            btn_pat = re.compile(rf"^\s*{re.escape(btn_label)}\s*$", re.IGNORECASE)
+            dlg = _visible(root.get_by_role("button", name=btn_pat))
             if dlg is not None:
                 _quiet(_click_nowait, dlg, 2_000)
                 _quiet(page.wait_for_timeout, 1_500)

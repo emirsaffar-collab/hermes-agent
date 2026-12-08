@@ -1073,6 +1073,52 @@ def test_clean_chrome_text_excludes_captions_chat_and_hidden_subtrees():
             )
             assert _dismiss_consent_dialog(page, wait_ms=0) is True
             assert page.evaluate("window.__clicked || 0") == 4
+
+            # Positive: Google Meet Material nested <span> button + whitespace + CSS uppercase
+            page.set_content(
+                "<html><body><div role='dialog'>"
+                "<p>Transkribering har startat</p>"
+                "<button class='VfPpkd-LgbsSe' onclick='window.__clicked=5'><span class='VfPpkd-vQzf8d'>Got it</span></button>"
+                "</div></body></html>"
+            )
+            assert _dismiss_consent_dialog(page, wait_ms=0) is True
+            assert page.evaluate("window.__clicked || 0") == 5
+
+            page.set_content(
+                "<html><body><div role='dialog'>"
+                "<p>Anteckningar förs</p>"
+                "<button style='text-transform:uppercase' onclick='window.__clicked=6'><span>  ok  </span></button>"
+                "</div></body></html>"
+            )
+            assert _dismiss_consent_dialog(page, wait_ms=0) is True
+            assert page.evaluate("window.__clicked || 0") == 6
+
+            # Negative: nested <span> Boka om STILL must not be clicked
+            page.evaluate("window.__clicked = 0")
+            page.set_content(
+                "<html><body><div role='dialog'>"
+                "<p>Schema</p>"
+                "<button onclick='window.__clicked=7'><span>Boka om</span></button>"
+                "</div></body></html>"
+            )
+            assert _dismiss_consent_dialog(page, wait_ms=0) is False
+            assert page.evaluate("window.__clicked || 0") == 0
+
+            # 7. Split-span "Du" + "presenterar" must NOT return 2, and display:contents text must NOT be dropped
+            page.set_content(
+                "<html><body>"
+                "<div data-participant-id='self' data-self-name='Du'>Du</div>"
+                "<div id='split_pres'><span>Du</span><span>presenterar</span></div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_PARTICIPANT_COUNT_JS) == 1
+
+            page.set_content(
+                "<html><body>"
+                "<span style='display:contents'>Mötet har avslutats</span>"
+                "</body></html>"
+            )
+            assert page.evaluate(_DENIED_PROBE_JS) is True
         finally:
             browser.close()
 
