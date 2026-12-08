@@ -635,6 +635,18 @@ def test_vertex_flex_thinking_config_and_background_scoping(monkeypatch):
     assert not isinstance(c_desk, VertexFlexCompressionAuxiliaryClient)
     assert k_cron != k_desk, "cron Flex and desktop Standard compression must not collide in _client_cache"
 
+    # Delegated subagent spawned from a desktop parent inherits HERMES_SESSION_SOURCE="desktop"
+    # in process/session env, but runs inside delegated_child_context() -> must resolve to Flex.
+    from agent.delegation_context import _DELEGATED_CHILD_CONTEXT
+    tok = _DELEGATED_CHILD_CONTEXT.set(True)
+    try:
+        c_desk_sub, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+        k_desk_sub = _client_cache_key("vertex", async_mode=False, task="compression", model="google/gemini-3.8-flash")
+        assert isinstance(c_desk_sub, VertexFlexCompressionAuxiliaryClient)
+        assert k_desk_sub != k_desk
+    finally:
+        _DELEGATED_CHILD_CONTEXT.reset(tok)
+
     monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
     c_unset, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
     assert not isinstance(c_unset, VertexFlexCompressionAuxiliaryClient)

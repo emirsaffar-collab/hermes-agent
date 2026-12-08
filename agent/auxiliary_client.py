@@ -1832,6 +1832,15 @@ _INTERACTIVE_COMPRESSION_SOURCES = frozenset({"desktop", "tui", "webui", "mobile
 
 
 def _current_compression_session_source() -> str:
+    # Delegated subagents inherit their parent's HERMES_SESSION_SOURCE (e.g. "desktop")
+    # inside in-process worker threads; detect them via the delegation ContextVar first
+    # so background Flex applies to subagents without ever affecting interactive parent turns.
+    try:
+        from agent.delegation_context import is_delegated_child_process_context
+        if is_delegated_child_process_context():
+            return "subagent"
+    except Exception:
+        pass
     source = ""
     try:
         from gateway.session_context import get_session_env
