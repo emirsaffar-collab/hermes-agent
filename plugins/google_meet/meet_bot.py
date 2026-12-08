@@ -1714,7 +1714,7 @@ _LEAVE_CALL_JS = (
 _CLEAN_CHROME_TEXT_FN_JS = r"""
       const _getCleanChromeText = () => {
         if (!document.body) return '';
-        const excl = '[role="region"][aria-label*="caption" i], [role="region"][aria-label*="textning" i], [role="region"][aria-label*="undertext" i], [aria-label*="caption" i], [aria-label*="textning" i], [aria-label*="undertext" i], [jsname="tgaKEf"], .a4cQT, [aria-label*="chat" i], [aria-label*="chatt" i], [data-tab-id="2"], .z38b6';
+        const excl = '[role="region"][aria-label*="caption" i], [role="region"][aria-label*="textning" i], [role="region"][aria-label*="undertext" i], [aria-label*="caption" i], [aria-label*="textning" i], [aria-label*="undertext" i], [jsname="tgaKEf"], [jsname="YSxPC"], .a4cQT, [aria-label*="chat" i], [aria-label*="chatt" i], [data-tab-id="2"], .z38b6, [aria-hidden="true"]';
         const parts = [];
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         let node;
@@ -1727,8 +1727,17 @@ _CLEAN_CHROME_TEXT_FN_JS = r"""
           if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
           if (el.closest && el.closest(excl)) continue;
           if (el.getClientRects && el.getClientRects().length === 0) continue;
-          const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+          let hidden = false;
+          let cur = el;
+          while (cur && cur !== document.body) {
+            const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) {
+              hidden = true;
+              break;
+            }
+            cur = cur.parentElement;
+          }
+          if (hidden) continue;
           parts.push(val);
         }
         return parts.join('\n');
@@ -1743,8 +1752,13 @@ _ADMISSION_PROBE_JS = (
     + r"""
       const bodyTxt = _getCleanChromeText();
       if (/Vi har meddelat personerna i mötet att du väntar|Someone in the meeting should let you in soon|Vi släpper in dig snart|Väntar i lobbyn|Waiting in lobby|Redo att gå med\?|Ready to join\?/i.test(bodyTxt)) return false;
-      const openDlg = document.querySelector('div[role="dialog"], div[ role="alertdialog"]');
-      if (openDlg && /Gå med nu|Join now|spelas in|being recorded|transkrib|Anteckningar förs|taking notes/i.test(openDlg.innerText || '')) return false;
+      const openDlgs = document.querySelectorAll('div[role="dialog"], div[role="alertdialog"]');
+      for (const openDlg of openDlgs) {
+        const cs = window.getComputedStyle ? window.getComputedStyle(openDlg) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
+        if (openDlg.getClientRects && openDlg.getClientRects().length === 0) continue;
+        if (/Gå med nu|Join now|spelas in|being recorded|transkrib|Anteckningar förs|taking notes/i.test(openDlg.innerText || '')) return false;
+      }
       if (document.querySelector('button[aria-label*="eave call" i], button[aria-label*="ämna samtal" i], button[aria-label*="Avsluta samtal" i], button[id="hangup-button"], button[data-tid="hangup-main-btn"], button[data-tid*="hangup" i]')) return true;
       if (window.__hermesMeetInstalled && document.querySelector(
           '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="textning" i], [role="region"][aria-label*="undertext" i], div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
@@ -1772,8 +1786,12 @@ _PARTICIPANT_COUNT_JS = (
       }
       const botRe = /(notetaker|tl\s*;?\s*dv|tldv|mötesanteckningar|motesanteckningar|techzola\s+(?:assistant|meeting|agent|notetaker|bot|m[öo]tes)|meetings@techzola|moten@techzola|fireflies|otter\.ai|fathom|read\.ai|gemini\s+notes|meeting\s+bot|recording\s+bot)/i;
       const selfRe = /^(\s*(du|you|mig|me)\s*)$/i;
-      // Screen-share / presentation indicator means at least one human is actively presenting
-      if (/presenterar|is presenting|delar sin skärm|sharing their screen/i.test(bodyTxt)) {
+      // Screen-share / presentation indicator means at least one HUMAN is actively presenting
+      // (exclude self-presentation banners like "Du presenterar" / "You're presenting" so our own brief never traps count at 2)
+      const selfPresentingRe = /(?:du presenterar|du delar din sk[äa]rm|you(?:'re| are) presenting|you(?:'re| are) sharing (?:your )?screen|sluta presentera|avsluta presentationen|avbryt delning|stop presenting|sluta dela|stop sharing)/i;
+      const presentingLines = bodyTxt.split(/\n+/).filter(l => /presenterar|is presenting|delar sin sk[äa]rm|sharing their screen/i.test(l));
+      const foreignPresenting = presentingLines.filter(l => !selfPresentingRe.test(l) && !botRe.test(l));
+      if (foreignPresenting.length > 0) {
         return 2;
       }
       // Collapsed "+N till" / "and N more" indicator means multiple participants are in the call
@@ -1837,6 +1855,48 @@ _DENIED_PROBE_JS = (
     })();
     """
 )
+
+
+_CONSENT_DIALOG_DENIED_RE = re.compile(
+    r"you can't join|you were removed|no one responded|du kan inte gå med|du har tagits bort|"
+    r"ingen svarade|samtalet har avslutats|call ended|mötet har avslutats|the meeting has ended|"
+    r"du har lämnat mötet|you left the meeting|kunde inte släppa in dig|couldn't connect you",
+    re.IGNORECASE,
+)
+
+_CONSENT_DIALOG_BUTTON_TEXTS = (
+    "Gå med nu",
+    "Join now",
+    "Jag förstår",
+    "Uppfattat",
+    "Got it",
+    "Fortsätt",
+    "Continue",
+    "OK",
+)
+
+
+def _dismiss_consent_dialog(page, wait_ms: int = 1_000) -> bool:
+    """Click an exact-matched consent/acknowledge button inside a visible Meet dialog,
+    explicitly refusing to click any button inside an error/denied dialog or matching
+    substrings like 'Boka om' against 'OK'."""
+    dialogs = page.locator('div[role="dialog"], div[role="alertdialog"]')
+    count = _quiet(dialogs.count) or 0
+    for idx in range(count):
+        dlg = dialogs.nth(idx)
+        if not _quiet(dlg.is_visible):
+            continue
+        dlg_txt = str(_quiet(dlg.inner_text, timeout=1_000) or "")
+        if _CONSENT_DIALOG_DENIED_RE.search(dlg_txt):
+            continue
+        for label in _CONSENT_DIALOG_BUTTON_TEXTS:
+            cbtn = _visible(dlg.locator(f'button:text-is("{label}")'))
+            if cbtn is not None:
+                _quiet(_click_nowait, cbtn, 2_000)
+                if wait_ms > 0 and hasattr(page, "wait_for_timeout"):
+                    _quiet(page.wait_for_timeout, wait_ms)
+                return True
+    return False
 
 
 def _probe(page, js: str) -> bool:
@@ -2070,24 +2130,19 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 60.0) -> Non
             continue
         auth_redirect_since = None
         for dismiss_sel in (
-            'div[role="dialog"][aria-label*="Byt samtal" i] button',
-            'div[role="dialog"][aria-label*="Switch" i] button',
+            'div[role="dialog"][aria-label*="Byt samtal" i] button:text-is("Byt här")',
+            'div[role="dialog"][aria-label*="Switch" i] button:text-is("Switch here")',
             'button:has-text("Fortsätt utan mikrofon och kamera")',
             'button:has-text("Continue without microphone and camera")',
-            'button:has-text("Got it")',
-            'button:has-text("Uppfattat")',
-            'button:has-text("Jag förstår")',
-            'div[role="dialog"] button:has-text("Fortsätt")',
-            'div[role="dialog"] button:has-text("Continue")',
-            'div[role="dialog"] button:has-text("OK")',
-            'div[role="alertdialog"] button:has-text("Fortsätt")',
-            'div[role="alertdialog"] button:has-text("Continue")',
-            'div[role="alertdialog"] button:has-text("OK")',
+            'button:text-is("Got it")',
+            'button:text-is("Uppfattat")',
+            'button:text-is("Jag förstår")',
         ):
             dlg = _visible(page.locator(dismiss_sel))
             if dlg is not None:
                 _quiet(_click_nowait, dlg, 2_000)
                 _quiet(page.wait_for_timeout, 1_500)
+        _dismiss_consent_dialog(page, wait_ms=1_500)
         # Microsoft Teams web launcher & pre-join screen handling
         page_url = str(getattr(page, "url", "") or "")
         cfg_url = str(getattr(cfg, "url", "") or "")
@@ -2156,23 +2211,7 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 60.0) -> Non
                 if label in ("Ask to join", "Be om att få gå med"):
                     state.set(lobby_waiting=True)
                 _quiet(getattr(page, "wait_for_timeout", None), 2_000)
-                for consent_sel in (
-                    'div[role="dialog"] button:has-text("Gå med nu")',
-                    'div[role="dialog"] button:has-text("Join now")',
-                    'div[role="dialog"] button:has-text("Jag förstår")',
-                    'div[role="dialog"] button:has-text("Uppfattat")',
-                    'div[role="dialog"] button:has-text("Got it")',
-                    'div[role="dialog"] button:has-text("Fortsätt")',
-                    'div[role="dialog"] button:has-text("Continue")',
-                    'div[role="dialog"] button:has-text("OK")',
-                    'div[role="alertdialog"] button:has-text("Fortsätt")',
-                    'div[role="alertdialog"] button:has-text("Continue")',
-                    'div[role="alertdialog"] button:has-text("OK")',
-                ):
-                    cbtn = _visible(page.locator(consent_sel))
-                    if cbtn is not None:
-                        _quiet(_click_nowait, cbtn, 2_000)
-                        _quiet(getattr(page, "wait_for_timeout", None), 1_000)
+                _dismiss_consent_dialog(page, wait_ms=1_000)
                 return
         if time.time() >= deadline:
             return
@@ -2698,21 +2737,7 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 return
             else:
                 # Dismiss late-rendered Meet recording/Gemini-notes consent dialogs after lobby admission
-                for consent_sel in (
-                    'div[role="dialog"] button:has-text("Gå med nu")',
-                    'div[role="dialog"] button:has-text("Join now")',
-                    'div[role="dialog"] button:has-text("Jag förstår")',
-                    'div[role="dialog"] button:has-text("Uppfattat")',
-                    'div[role="dialog"] button:has-text("Got it")',
-                    'div[role="dialog"] button:has-text("Fortsätt")',
-                    'div[role="dialog"] button:has-text("Continue")',
-                ):
-                    c_btn = _visible(page.locator(consent_sel))
-                    if c_btn is not None:
-                        _quiet(_click_nowait, c_btn, 2_000)
-                        if hasattr(page, "wait_for_timeout"):
-                            _quiet(page.wait_for_timeout, 400)
-                        break
+                _dismiss_consent_dialog(page, wait_ms=400)
         elif state.in_call and (now - last_admission_check) > 5.0:
             last_admission_check = now
             if state.mic_state == "unknown" and getattr(cfg, "rtc_audio", False) and not rt.get("enabled"):

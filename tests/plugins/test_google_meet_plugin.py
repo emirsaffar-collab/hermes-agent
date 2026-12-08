@@ -1014,10 +1014,65 @@ def test_clean_chrome_text_excludes_captions_chat_and_hidden_subtrees():
             page.set_content(
                 "<html><body>"
                 "<div style='display:none'><span>Mötet har avslutats</span></div>"
+                "<div style='opacity:0'><span>Call ended</span></div>"
+                "<div aria-hidden='true'><span>Samtalet har avslutats</span></div>"
+                "<div jsname='YSxPC'><span>Mötet har avslutats</span></div>"
                 "<div aria-label='Textning'><span>Samtalet har avslutats för igår</span></div>"
                 "</body></html>"
             )
             assert page.evaluate(_DENIED_PROBE_JS) is False
+
+            # 5. _PARTICIPANT_COUNT_JS: self-presenting ("Du presenterar") must NOT falsely hold count at 2
+            page.set_content(
+                "<html><body>"
+                "<div data-participant-id='self' data-self-name='Du'>Du</div>"
+                "<div class='banner'>Du presenterar för alla</div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_PARTICIPANT_COUNT_JS) == 1
+
+            # True positive: human presenting still returns 2
+            page.set_content(
+                "<html><body>"
+                "<div data-participant-id='self' data-self-name='Du'>Du</div>"
+                "<div class='banner'>Evelina Björninen presenterar</div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_PARTICIPANT_COUNT_JS) == 2
+
+            # 6. _dismiss_consent_dialog: exact match + refuses error dialogs and substring traps ("Boka om")
+            from plugins.google_meet.meet_bot import _dismiss_consent_dialog
+
+            # Negative: "Boka om" contains substring "ok" — MUST NOT be clicked
+            page.set_content(
+                "<html><body><div role='dialog'>"
+                "<p>Vill du ändra tiden?</p>"
+                "<button onclick='window.__clicked=1'>Boka om</button>"
+                "<button onclick='window.__clicked=2'>Avbryt</button>"
+                "</div></body></html>"
+            )
+            assert _dismiss_consent_dialog(page, wait_ms=0) is False
+            assert page.evaluate("window.__clicked || 0") == 0
+
+            # Negative: denied/ended error dialog with exact "OK" button — MUST NOT be dismissed before _DENIED_PROBE_JS
+            page.set_content(
+                "<html><body><div role='alertdialog'>"
+                "<p>Mötet har avslutats av värden</p>"
+                "<button onclick='window.__clicked=3'>OK</button>"
+                "</div></body></html>"
+            )
+            assert _dismiss_consent_dialog(page, wait_ms=0) is False
+            assert page.evaluate("window.__clicked || 0") == 0
+
+            # Positive: real consent dialog with exact "OK" button — MUST be clicked
+            page.set_content(
+                "<html><body><div role='dialog'>"
+                "<p>Anteckningar förs i det här mötet</p>"
+                "<button onclick='window.__clicked=4'>OK</button>"
+                "</div></body></html>"
+            )
+            assert _dismiss_consent_dialog(page, wait_ms=0) is True
+            assert page.evaluate("window.__clicked || 0") == 4
         finally:
             browser.close()
 
