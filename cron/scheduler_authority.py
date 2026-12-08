@@ -38,6 +38,13 @@ def pause_for_unknown(job_id, execution_id, reason):
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
         record['pause_recorded'] = _pause_identity(paused)
         atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
+    elif paused:
+        import logging
+        logging.getLogger(__name__).error(
+            'pause_for_unknown paused job %s (execution_id=%s) without an admission journal at %s; '
+            'reconcile_pending cannot auto-resume an unjournaled pause',
+            job_id, execution_id, journal,
+        )
 
 
 def _lift_pause(job_id, pause):

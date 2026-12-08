@@ -1735,6 +1735,16 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._draining = True
         from gateway.run_runtime import drain_gateway_runtime
         await drain_gateway_runtime(self)
+        # Halt new cron dispatch immediately before draining/tearing down adapters and executors.
+        # Cooperative thread join still happens in _start_gateway_shutdown_tail so in-flight
+        # deliveries finish on the running event loop (#58818).
+        cron_stop = getattr(self, "_cron_stop", None)
+        if cron_stop is not None:
+            cron_stop.set()
+        cron_provider = getattr(self, "_cron_provider", None)
+        if cron_provider is not None:
+            from gateway.run import _stop_cron_provider
+            _stop_cron_provider(cron_provider)
         self._mark_api_runs_shutdown_requested()
         # getattr-guards: shutdown-path test doubles may lack the room worker / systemd watchdog.
         stop_room_worker = getattr(self, "_stop_hosted_room_worker", None)

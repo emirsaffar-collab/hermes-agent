@@ -154,3 +154,73 @@ def test_owner_pre_submit_executor_shutdown_returns_failed_not_unknown(monkeypat
         assert records == []
 
     asyncio.run(probe())
+
+
+def test_stop_begin_teardown_halts_cron_before_adapter_teardown():
+    """Gateway shutdown must signal cron_stop and stop cron_provider at the start of teardown
+    before adapters and executors are torn down, preventing shutdown-window cron fires."""
+    import threading
+    from gateway.run import GatewayRunner
+    from gateway.run_shutdown import GatewayShutdownMixin
+
+    events = []
+
+    class FakeProvider:
+        def stop(self):
+            events.append('cron_provider.stop')
+
+    runner = object.__new__(GatewayRunner)
+    runner._restart_requested = False
+    runner._running = True
+    runner._draining = False
+    runner._clear_plugin_message_injector = lambda: None
+    runner._mark_api_runs_shutdown_requested = lambda: (events.append('mark_api_shutdown'), 0)[1]
+    runner._cron_stop = threading.Event()
+    runner._cron_provider = FakeProvider()
+
+    async def _noop():
+        events.append('notify_sessions')
+
+    async def _noop_cancel():
+        events.append('cancel_reconnect')
+
+    runner._cancel_secondary_profile_reconnect_tasks = _noop_cancel
+    runner._notify_active_sessions_of_shutdown = _noop
+
+    ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
+    asyncio.run(GatewayRunner._stop_begin_teardown(runner, ctx))
+
+    assert runner._cron_stop.is_set() is True
+    assert 'cron_provider.stop' in events
+    assert events.index('cron_provider.stop') < events.index('mark_api_shutdown')
+    assert events.index('cron_provider.stop') < events.index('notify_sessions')
+
+
+def test_pause_for_unknown_logs_error_when_journal_missing(tmp_path, monkeypatch, caplog):
+    """pause_for_unknown must emit an ERROR log if called without an admission journal on disk
+    (since reconcile_pending cannot auto-resume an unjournaled pause), and stay silent when
+    the admission journal exists."""
+    import json
+    import logging
+    from cron import jobs, scheduler_authority
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job_a = jobs.create_job(prompt='unjournaled', schedule='every 1h', deliver='local')
+        job_b = jobs.create_job(prompt='journaled', schedule='every 1h', deliver='local')
+
+        # Negative case: missing journal -> ERROR logged
+        with caplog.at_level(logging.ERROR, logger='cron.scheduler_authority'):
+            scheduler_authority.pause_for_unknown(job_a['id'], 'exec-missing', 'reason-a')
+        assert any('without an admission journal' in r.message for r in caplog.records)
+
+        # Positive case: journal exists -> pause_recorded persisted, no ERROR logged
+        caplog.clear()
+        jp = scheduler_authority.journal_path(job_b['id'], 'exec-present')
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps({'params': {'job_id': job_b['id']}, 'receipt': None}), encoding='utf-8')
+        with caplog.at_level(logging.ERROR, logger='cron.scheduler_authority'):
+            scheduler_authority.pause_for_unknown(job_b['id'], 'exec-present', 'reason-b')
+        assert not any('without an admission journal' in r.message for r in caplog.records)
+        saved = json.loads(jp.read_text(encoding='utf-8'))
+        assert isinstance(saved.get('pause_recorded'), dict)

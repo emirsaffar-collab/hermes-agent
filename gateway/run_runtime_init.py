@@ -54,6 +54,8 @@ class GatewayRuntimeInitMixin:
         self._shutdown_event = asyncio.Event()
         self._exit_reason: Optional[str] = None
         self._exit_code: Optional[int] = None
+        self._cron_stop: Optional[threading.Event] = None
+        self._cron_provider: object = None
         self._profile_failed_platforms: Dict[str, Dict[Platform, asyncio.Task]] = {}
         self._profile_bot_platforms: Dict[str, set[Platform]] = {}
         self._systemd_watchdog = None

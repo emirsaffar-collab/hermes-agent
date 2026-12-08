@@ -1097,6 +1097,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(runner))
+        runner._cron_stop = cron_stop
+        runner._cron_provider = cron_provider
         # From here every exit (a READY publication that raises included) runs the shutdown tail,
         # which stops the cron ticker and housekeeping before the adapters they deliver through close.
         from gateway.run_runtime import publish_gateway_runtime_ready, wait_gateway_runtime
@@ -1116,6 +1118,9 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 warm_gateway_dashboard(runner)
             await wait_gateway_runtime(runner)
         finally:
+            cron_stop.set()
+            from gateway.run import _stop_cron_provider
+            _stop_cron_provider(cron_provider)
             try:
                 await runner.stop()
             finally:

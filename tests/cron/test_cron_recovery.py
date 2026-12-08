@@ -198,27 +198,30 @@ def test_canonical_cron_wake_gate_false_ends_session_and_skips_boot_recovery(tmp
         authority, db = _owner(tmp_path, monkeypatch)
 
         async def probe():
+            import dataclasses
             params = {'job_id': job['id'], 'request_id': 'fire-skip', 'extra_prompt': None}
             receipt = await session_cron.operation(authority, 'submit', params)
             sid = receipt['session_id']
-            row = claim_session_input(db, epoch=authority.epoch, session_id=sid)
+            claimed = db.admissions.claim(epoch=authority.epoch, session_id=sid)
+            assert claimed is not None and claimed is not False
+            row = dataclasses.asdict(claimed)
             from gateway.config import Platform
             from gateway.session_authority import SessionRef
             ref = SessionRef(authority.profile_id, sid)
             policy = authority.runner.adapters[Platform.LOCAL].policies[sid]
             with patch('cron.scheduler._run_job_script_with_claim_heartbeat', return_value=(True, '{"wakeAgent": false}')):
                 await session_cron.execute(authority, ref, row, policy)
-            settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                                 generation=row['generation'], outcome='completed',
-                                 result=authority.pending_results.pop(row['admission_id']))
+            db.admissions.settle(epoch=authority.epoch, admission_id=claimed.admission_id,
+                                 generation=claimed.generation, outcome='completed',
+                                 result=authority.pending_results.pop(claimed.admission_id))
             return sid
 
         try:
             sid = asyncio.run(probe())
-            srow = db.get_session(sid)
+            srow = db.sessions.get(sid)
             assert srow is not None
-            assert srow['ended_at'] is not None
-            assert srow['end_reason'] == 'cron_complete'
+            assert srow.ended_at is not None
+            assert srow.end_reason == 'cron_suppressed'
             assert sid not in local_receipt_ids(authority)
         finally:
             db.close()
