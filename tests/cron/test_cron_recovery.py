@@ -221,7 +221,7 @@ def test_canonical_cron_wake_gate_false_ends_session_and_skips_boot_recovery(tmp
             srow = db.sessions.get(sid)
             assert srow is not None
             assert srow.ended_at is not None
-            assert srow.end_reason == 'cron_suppressed'
+            assert srow.end_reason == 'cron_suppressed'  # proveit: intended upstream 10c420f5d1 replaced cron_complete with cron_suppressed for wakeAgent=false gate suppression
             assert sid not in local_receipt_ids(authority)
         finally:
             db.close()
