@@ -367,7 +367,7 @@ class PluginDispatchMixin:
             matched.append(cb)
 
         serial_override = os.environ.get("HERMES_HOOKS_SERIAL", "").strip().lower() in ("1", "true", "yes")
-        if hook_name in ("pre_tool_call", "post_tool_call") and len(matched) > 1 and not serial_override:
+        if hook_name in ("pre_tool_call", "post_tool_call", "pre_llm_call") and len(matched) > 1 and not serial_override:
             slots: list[tuple[Any, bool]] = [(None, False)] * len(matched)
             sem = threading.Semaphore(12)
             threads: list[threading.Thread] = []

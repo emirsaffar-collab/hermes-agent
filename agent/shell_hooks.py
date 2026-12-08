@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import unicodedata
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, UTC
@@ -670,10 +671,38 @@ _FAST_ACCEPT_ABSENT_RE: dict[str, re.Pattern[str]] = {
     "plane-html-guard-hermes.sh": re.compile(r"(plane|workitem|work-items|8087/mcp)"),
     "marker-corruption-guard.py": re.compile(r"(hermes-context-compression|omitted|must never be reproduced)"),
     "persona-save-guard.py": re.compile(r"(master-persona|persona|changelog|_version|v3\.\d|soul\.md|memory\.md|user\.md|generate\.py)"),
+    "data-integrity-pr-guard.py": re.compile(
+        r"(\b(gh|git|push|pr|pull|curl|api\.github\.com|github\.com|bash|sh|zsh|python[\d.]*|uv|node)\b|\.sh|\.py)"
+    ),
+    "critical-repo-pr-guard.py": re.compile(
+        r"(\b(gh|git|push|pr|pull|curl|api\.github\.com|github\.com|bash|sh|zsh|python[\d.]*|uv|node)\b|\.sh|\.py)"
+    ),
+    "drive-upload-guard.py": re.compile(
+        r"(\b(drive|gdrive|rclone|mediafileupload|mediaiobaseupload|googleapis|upload|create_file|update_file|bash|sh|zsh|python[\d.]*|uv|node|curl|wget)\b|files\(\)|\.(sh|py|pdf|xlsx|xls|docx|pptx|png|jpe?g|webp|csv))"
+    ),
 }
 
 # TTL window (seconds) matching destructive-guard.sh's 900s bypass ledger + 60s margin.
 _DG_BYPASS_LEDGER_TTL_S = 960
+
+
+# Strictly single-command read-only git inspection (no shell chaining/redirection/subshells,
+# no scratch/state.db) can safely fast-accept lease + PR/push/review guards (~270-300ms -> <0.1ms).
+_SLG_RO_GIT_RE = re.compile(
+    r"^\s*git(?:\s+-C\s+(?:\"[^\"]+\"|'[^']+'|\S+))?\s+"
+    r"(?:status|log|diff|rev-parse|show|ls-files|describe|shortlog|"
+    r"worktree\s+list|remote\s+-v|branch\s+(?:--show-current|--list|-a|-v|-vv))"
+    r"(?:\s+[^<>;&|$`()\n\r]*)?\s*$"
+)
+_SLG_UNSAFE_SHELL_RE = re.compile(r"[<>;&|$`()\n\r]|scratch|state\.db", re.IGNORECASE)
+_RO_GIT_SAFE_GUARDS = frozenset({
+    "sibling-lease-guard.sh",
+    "github-review-gate.sh",
+    "release-note-gate.py",
+    "data-integrity-pr-guard.py",
+    "critical-repo-pr-guard.py",
+    "upstream-post-guard.py",
+})
 
 
 def _fast_accept_pre_tool_hook(command: str, kwargs: dict[str, Any]) -> bool:
@@ -687,6 +716,10 @@ def _fast_accept_pre_tool_hook(command: str, kwargs: dict[str, Any]) -> bool:
     pat = _FAST_ACCEPT_ABSENT_RE.get(bname)
     if pat is None:
         return False
+    if bname in _RO_GIT_SAFE_GUARDS and kwargs.get("tool_name") == "terminal":
+        raw_cmd = str((kwargs.get("args") or {}).get("command") or "")
+        if raw_cmd and not _SLG_UNSAFE_SHELL_RE.search(raw_cmd) and _SLG_RO_GIT_RE.match(raw_cmd):
+            return True
     if bname == "destructive-guard.sh":
         # While a recent block exists in .recent-blocks.jsonl (<= 16m), never skip
         # destructive-guard.sh so cross-interpreter bypasses cannot evade the ledger.
@@ -730,6 +763,62 @@ def _fast_accept_pre_tool_hook(command: str, kwargs: dict[str, Any]) -> bool:
     return pat.search(s) is None
 
 
+# Bounded background worker pool for pure-observer post_tool_call shell hooks so they never
+# block tool return on the hot turn path (~100ms saved per tool call).
+_POST_TOOL_SHELL_EXECUTOR_LOCK = threading.Lock()
+_POST_TOOL_SHELL_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_POST_TOOL_SHELL_INFLIGHT: set[Future[Any]] = set()
+
+
+def _should_dispatch_post_tool_async() -> bool:
+    if os.environ.get("HERMES_POST_TOOL_SHELL_HOOKS_SYNC", "").strip().lower() in _TRUTHY:
+        return False
+    explicit = os.environ.get("HERMES_POST_TOOL_SHELL_HOOKS_ASYNC", "").strip().lower()
+    if explicit in _TRUTHY:
+        return True
+    if explicit in ("0", "false", "no", "off"):
+        return False
+    # Keep unit tests deterministic unless they opt in explicitly.
+    return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _submit_async_shell_hook(spec: ShellHookSpec, payload_json: str) -> None:
+    global _POST_TOOL_SHELL_EXECUTOR
+    with _POST_TOOL_SHELL_EXECUTOR_LOCK:
+        if _POST_TOOL_SHELL_EXECUTOR is None:
+            _POST_TOOL_SHELL_EXECUTOR = ThreadPoolExecutor(
+                max_workers=8, thread_name_prefix="shell-post-hook"
+            )
+        executor = _POST_TOOL_SHELL_EXECUTOR
+
+    def _run() -> None:
+        try:
+            _evaluate_result(spec, _spawn(spec, payload_json))
+        except Exception as exc:
+            logger.debug("async post_tool_call shell hook error (%s): %s", spec.command, exc)
+
+    fut = executor.submit(_run)
+    with _POST_TOOL_SHELL_EXECUTOR_LOCK:
+        _POST_TOOL_SHELL_INFLIGHT.add(fut)
+
+    def _cleanup(done: Future[Any]) -> None:
+        with _POST_TOOL_SHELL_EXECUTOR_LOCK:
+            _POST_TOOL_SHELL_INFLIGHT.discard(done)
+
+    fut.add_done_callback(_cleanup)
+
+
+def flush_async_shell_hooks(timeout: float = 5.0) -> None:
+    """Wait for any in-flight async post_tool_call shell hooks (used by tests/shutdown)."""
+    with _POST_TOOL_SHELL_EXECUTOR_LOCK:
+        pending = list(_POST_TOOL_SHELL_INFLIGHT)
+    deadline = time.monotonic() + max(0.0, timeout)
+    for fut in pending:
+        rem = max(0.0, deadline - time.monotonic())
+        with suppress(Exception):
+            fut.result(timeout=rem)
+
+
 def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]]]:
     """Build the closure that ``invoke_hook()`` will call per firing."""
 
@@ -744,7 +833,11 @@ def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]
             return None
         if spec.event == "pre_tool_call" and _fast_accept_pre_tool_hook(spec.command, kwargs):
             return None
-        return _evaluate_result(spec, _spawn(spec, _serialize_payload(spec.event, kwargs)))
+        payload_json = _serialize_payload(spec.event, kwargs)
+        if spec.event == "post_tool_call" and _should_dispatch_post_tool_async():
+            _submit_async_shell_hook(spec, payload_json)
+            return None
+        return _evaluate_result(spec, _spawn(spec, payload_json))
 
     _callback.__name__ = _callback.__qualname__ = f"shell_hook[{spec.event}:{spec.command}]"
     # Dispatcher contract: expose the tool matcher so invoke_hook can skip non-matching tools

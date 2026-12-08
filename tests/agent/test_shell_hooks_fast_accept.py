@@ -165,6 +165,45 @@ def test_fast_accept_disabled_while_recent_blocks_ledger_active(
     assert _fast_accept_pre_tool_hook(str(sib_dir / "destructive-guard.sh"), benign) is False
 
 
+def test_fast_accept_p2_pr_and_drive_guards_polarity():
+    benign = {"tool_name": "terminal", "args": {"command": "ls -la /Users/emirsaffar/workspace"}}
+    assert _fast_accept_pre_tool_hook("/x/data-integrity-pr-guard.py", benign) is True
+    assert _fast_accept_pre_tool_hook("/x/critical-repo-pr-guard.py", benign) is True
+    assert _fast_accept_pre_tool_hook("/x/drive-upload-guard.py", benign) is True
+
+    # Must NEVER skip PR / push / script / Drive upload commands
+    for guard in ("data-integrity-pr-guard.py", "critical-repo-pr-guard.py"):
+        assert _fast_accept_pre_tool_hook(f"/x/{guard}", {"tool_name": "terminal", "args": {"command": "git push origin feat/x"}}) is False
+        assert _fast_accept_pre_tool_hook(f"/x/{guard}", {"tool_name": "terminal", "args": {"command": "gh pr create --title x"}}) is False
+        assert _fast_accept_pre_tool_hook(f"/x/{guard}", {"tool_name": "terminal", "args": {"command": "python3 run.py"}}) is False
+
+    assert _fast_accept_pre_tool_hook("/x/drive-upload-guard.py", {"tool_name": "terminal", "args": {"command": "python3 upload.py report.pdf"}}) is False
+    assert _fast_accept_pre_tool_hook("/x/drive-upload-guard.py", {"tool_name": "terminal", "args": {"command": "rclone copy a.csv gdrive:folder"}}) is False
+    assert _fast_accept_pre_tool_hook("/x/drive-upload-guard.py", {"tool_name": "terminal", "args": {"command": "curl https://www.googleapis.com/upload/drive/v3/files"}}) is False
+
+    # sibling-lease-guard.sh read-only git fast-accept polarity
+    assert _fast_accept_pre_tool_hook("/x/sibling-lease-guard.sh", {"tool_name": "terminal", "args": {"command": "git status"}}) is True
+    assert _fast_accept_pre_tool_hook("/x/sibling-lease-guard.sh", {"tool_name": "terminal", "args": {"command": "git -C /Users/emirsaffar/repo log -n 5 --oneline"}}) is True
+    assert _fast_accept_pre_tool_hook("/x/sibling-lease-guard.sh", {"tool_name": "terminal", "args": {"command": "git diff --stat HEAD~1"}}) is True
+    # Mutating, chained, redirected, or scratch/state.db git commands MUST NEVER fast-accept
+    for dangerous in (
+        "git checkout feat/x",
+        "git commit -m hi",
+        "git push origin main",
+        "git branch -D old",
+        "git worktree add ../wt HEAD",
+        "git status > /tmp/out",
+        "git status && rm -rf /tmp/x",
+        "git status; git checkout main",
+        "git log $(cat secret)",
+        "git diff state.db",
+        "git status scratch/foo",
+    ):
+        assert _fast_accept_pre_tool_hook(
+            "/x/sibling-lease-guard.sh", {"tool_name": "terminal", "args": {"command": dangerous}}
+        ) is False, f"must NOT fast-accept: {dangerous}"
+
+
 @pytest.mark.allow_real_home_io
 def test_live_hooks_hermes_suites_agree_with_fast_accept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

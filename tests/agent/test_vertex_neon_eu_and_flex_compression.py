@@ -70,6 +70,53 @@ def test_neon_and_hydrogen_multi_region_policy_and_cooldown_fallback(monkeypatch
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_eu2") == ("global", False)
 
 
+def test_eu_large_session_outage_circuit_breaker_polarity(monkeypatch, caplog):
+    """P1: Large (>=55k) EU sessions stay on EU during transient single-session 429s,
+    demote cleanly to global during sustained outage (>=4 strikes/60s OR >=2 distinct
+    EU sessions/45s) when HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL=1, and NEVER spill when unset."""
+    monkeypatch.setenv("HERMES_VERTEX_NEON_REGION", "eu")
+    monkeypatch.setattr(va, "_vertex_config", dict)
+
+    # 1. With opt-in UNSET: even 5 strikes + 2 distinct sessions NEVER spill to global (DRZ invariant)
+    monkeypatch.delenv("HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL", raising=False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_drz", last_prompt_tokens=80_000) == ("eu", False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_drz2", last_prompt_tokens=80_000) == ("eu", False)
+    for _ in range(5):
+        va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_big_drz", last_prompt_tokens=80_000)
+    va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_big_drz2", last_prompt_tokens=80_000)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_drz", last_prompt_tokens=80_000) == ("eu", False)
+    assert va.get_session_vertex_region_affinity("s_big_drz") == "eu"
+
+    # 2. With opt-in SET: single-session transient 429s (strikes 1..3) protect warm 80k EU cache;
+    #    strike 4 within 60s trips outage-grade demotion to global with audit log.
+    va.reset_vertex_hybrid_router_state()
+    monkeypatch.setenv("HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL", "1")
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_single", last_prompt_tokens=80_000) == ("eu", False)
+    for strike in range(1, 4):
+        va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_big_single", last_prompt_tokens=80_000)
+        assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_single", last_prompt_tokens=80_000) == ("eu", False), f"should protect warm EU cache on strike {strike}"
+    with caplog.at_level("WARNING", logger="agent.vertex_adapter"):
+        va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_big_single", last_prompt_tokens=80_000)
+    assert va.get_session_vertex_region_affinity("s_big_single") == "global"
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_single", last_prompt_tokens=80_000) == ("global", False)
+    assert any("vertex_eu_outage_spill" in rec.message for rec in caplog.records)
+
+    # 3. With opt-in SET: >=2 distinct EU sessions hitting 429 within 45s trips multi-session outage demotion
+    va.reset_vertex_hybrid_router_state()
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_outage_a", last_prompt_tokens=90_000) == ("eu", False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_outage_b", last_prompt_tokens=90_000) == ("eu", False)
+    va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_outage_a", last_prompt_tokens=90_000)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_outage_a", last_prompt_tokens=90_000) == ("eu", False)
+    va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_outage_b", last_prompt_tokens=90_000)
+    assert va.get_session_vertex_region_affinity("s_outage_b") == "global"
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_outage_b", last_prompt_tokens=90_000) == ("global", False)
+
+    # 4. Post-compaction reset (-1) returns to eu once cooldown clears
+    va.reset_vertex_hybrid_router_state()
+    va._record_session_vertex_region_affinity("s_post_compact", "global")
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_post_compact", last_prompt_tokens=-1) == ("eu", False)
+
+
 def test_neon_canary_50_is_deterministic_sticky_and_balanced(monkeypatch):
     monkeypatch.setenv("HERMES_VERTEX_NEON_REGION", "canary_50")
     monkeypatch.setattr(va, "_vertex_config", dict)

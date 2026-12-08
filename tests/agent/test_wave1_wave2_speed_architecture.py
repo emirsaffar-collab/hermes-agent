@@ -114,3 +114,73 @@ def test_parallel_pre_tool_call_speed_and_precedence(monkeypatch):
 
 def test_vertex_regional_ttfb_stale_cap_default():
     assert sm.VERTEX_REGIONAL_TTFB_STALE_CAP_SECONDS == 75.0
+    assert sm.VERTEX_MULTI_REGION_TTFB_STALE_CAP_SECONDS == 150.0
+
+
+def test_vertex_multi_region_eu_us_uses_150s_ttfb_cap_while_single_region_keeps_75s():
+    from types import SimpleNamespace
+    from typing import Any
+
+    def _cap_for(url: str) -> float:
+        mon: Any = sm.StreamingWaitMonitor()
+        mon._stream_stale_timeout = 600.0
+        mon.clients = SimpleNamespace(diag={})
+        mon.agent = SimpleNamespace(provider="vertex", _last_routed_base_url=url, base_url=url)
+        return mon._effective_stale_timeout()
+
+    assert _cap_for("https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/uop-atlas/locations/eu/endpoints/openapi") == 150.0
+    assert _cap_for("https://aiplatform.us.rep.googleapis.com/v1beta1/projects/uop-atlas/locations/us/endpoints/openapi") == 150.0
+    assert _cap_for("https://aiplatform.googleapis.com/v1beta1/projects/uop-atlas/locations/global/endpoints/openapi") == 150.0
+    assert _cap_for("https://europe-west2-aiplatform.googleapis.com/v1beta1/projects/uop-atlas/locations/europe-west2/endpoints/openapi") == 75.0
+
+
+def test_pre_llm_call_runs_in_parallel_preserving_registration_order(monkeypatch):
+    monkeypatch.delenv("HERMES_HOOKS_SERIAL", raising=False)
+    pm = PluginManager()
+
+    def _hook(label: str):
+        def _cb(**_kwargs):
+            time.sleep(0.12)
+            return {"context": label}
+        return _cb
+
+    t0 = time.monotonic()
+    results = pm._run_hook_callbacks(
+        "pre_llm_call",
+        [_hook("first"), _hook("second"), _hook("third"), _hook("fourth")],
+        {"session_id": "s1"},
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.35, f"Expected parallel pre_llm_call (<0.35s), took {elapsed:.3f}s"
+    assert [r["context"] for r in results] == ["first", "second", "third", "fourth"]
+
+
+def test_post_tool_call_shell_hook_async_dispatch_and_sync_override(tmp_path, monkeypatch):
+    from agent import shell_hooks as sh
+
+    marker = tmp_path / "post_hook_ran.txt"
+    script = tmp_path / "slow_post.sh"
+    script.write_text(f"#!/bin/sh\nsleep 0.25\necho done > '{marker}'\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    spec = sh.ShellHookSpec(event="post_tool_call", command=str(script), matcher="terminal")
+    cb = sh._make_callback(spec)
+    monkeypatch.setattr("agent.safe_worker_policy.safe_worker_enabled", lambda: False)
+    monkeypatch.setattr("tools.context.host_feature_enabled", lambda _name: True)
+
+    # Async mode: returns immediately (<0.08s) while subprocess finishes in background
+    monkeypatch.delenv("HERMES_POST_TOOL_SHELL_HOOKS_SYNC", raising=False)
+    monkeypatch.setenv("HERMES_POST_TOOL_SHELL_HOOKS_ASYNC", "1")
+    t0 = time.monotonic()
+    assert cb(tool_name="terminal", args={"command": "ls"}) is None
+    assert (time.monotonic() - t0) < 0.12
+    sh.flush_async_shell_hooks(timeout=3.0)
+    assert marker.read_text(encoding="utf-8").strip() == "done"
+
+    # Sync escape hatch: blocks until subprocess completes
+    marker.unlink()
+    monkeypatch.setenv("HERMES_POST_TOOL_SHELL_HOOKS_SYNC", "1")
+    t1 = time.monotonic()
+    assert cb(tool_name="terminal", args={"command": "ls"}) is None
+    assert (time.monotonic() - t1) >= 0.20
+    assert marker.read_text(encoding="utf-8").strip() == "done"

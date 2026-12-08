@@ -404,8 +404,21 @@ def _sidebar_singleflight_cache(
     signature = inspect.signature(func)
     cache = OrderedDict()
     cache_lock = threading.Lock()
-    refresh_lock = threading.Lock()
+    key_locks: dict[Any, threading.Lock] = {}
+    key_locks_guard = threading.Lock()
     miss = object()
+
+    def _lock_for(key: Any) -> threading.Lock:
+        with key_locks_guard:
+            lk = key_locks.get(key)
+            if lk is None:
+                # Bound lock map size so distinct ephemeral query shapes never leak memory.
+                if len(key_locks) > _SIDEBAR_CACHE_MAX_ENTRIES * 4:
+                    for stale_k in [k for k, v in list(key_locks.items()) if not v.locked()]:
+                        key_locks.pop(stale_k, None)
+                lk = threading.Lock()
+                key_locks[key] = lk
+            return lk
 
     def _lookup(key, current_fp, *, evict_mismatch: bool = False):
         now = time.monotonic()
@@ -438,9 +451,9 @@ def _sidebar_singleflight_cache(
         if cached is not miss:
             return cached
 
-        # A plain Lock is intentional: FastAPI executes this sync handler in the AnyIO
-        # worker pool, so contenders sleep without holding the GIL.
-        with refresh_lock:
+        # Per-key Lock: distinct profile/query scopes never convoy behind a single global lock,
+        # while identical concurrent polls still coalesce to a single profile-DB scan.
+        with _lock_for(key):
             current_fp = fingerprint(bound.arguments) if fingerprint is not None else None
             cached = _lookup(key, current_fp, evict_mismatch=True)
             if cached is not miss:
@@ -973,11 +986,28 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     errors: list[dict[str, str]] = []
 
     for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
-        def _read(store, name=name, home=home):
+        db_path = _profile_state_db(home)
+        proj_db_path = home / "projects.db"
+        tree_cache_key = (
+            (f"projects_tree:{db_path}",
+             (_sidebar_db_fingerprint(db_path), _sidebar_db_fingerprint(proj_db_path)),
+             preview_limit, session_limit)
+            if db_path is not None and db_path.exists()
+            else None
+        )
+        cached_tree = _sidebar_profile_cache_get(tree_cache_key) if tree_cache_key is not None else None
+        if cached_tree is not None:
+            _merge_profile_tree(merged, cached_tree["projects"], name, preview_limit)
+            scoped_session_ids.extend(cached_tree["scoped_session_ids"])
+            continue
+
+        def _read(store, name=name, home=home, tree_cache_key=tree_cache_key):
             with _hermes_home_scope(home):
                 tree, _active_id = gateway_server._build_project_tree(
                     None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
                     include_discovered=False, persistence=store)
+                if tree_cache_key is not None:
+                    _sidebar_profile_cache_put(tree_cache_key, tree)
                 _merge_profile_tree(merged, tree["projects"], name, preview_limit)
                 scoped_session_ids.extend(tree["scoped_session_ids"])
         _read_profile_db(name, home, errors, _read)

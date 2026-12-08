@@ -99,10 +99,11 @@ def test_vertex_regional_ttfb_stale_cap_is_150s_while_post_chunk_and_global_stay
     call._resolve_stale_timeout()
 
     assert call._stream_stale_timeout == 600.0
-    # Regional Phase-1 (europe-west2 and eu REP) uses 75s fast failover cap.
+    # Single-region Phase-1 (europe-west2) uses 75s fast failover cap;
+    # multi-region eu REP uses 150s so healthy high-effort EU prefills are not self-killed at 75s.
     assert call._effective_stale_timeout() == 75.0
     call.agent._last_routed_base_url = "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/uop-atlas/locations/eu/endpoints/openapi"
-    assert call._effective_stale_timeout() == 75.0
+    assert call._effective_stale_timeout() == 150.0
 
     # Once first chunk arrives (Phase 2), unbounded interactive desktop gets full 600s floor.
     diag["first_chunk_at"] = 1001.0

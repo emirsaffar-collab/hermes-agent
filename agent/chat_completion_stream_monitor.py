@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 # Kills of one dispatched attempt whose worker never unwinds before the monitor gives up on it.
 _STALE_ABANDON_KILLS = 3
-# Phase-1 (pre-first-chunk TTFB) stale cap on regional Vertex endpoints (eu / europe-west2 /
+# Phase-1 (pre-first-chunk TTFB) stale cap on single-region Vertex endpoints (europe-west2 /
 # asia-southeast1): wedged regional TPU slots fail over to locations/global in 75s instead of 150s/600s.
 try:
     VERTEX_REGIONAL_TTFB_STALE_CAP_SECONDS = max(
@@ -29,6 +29,16 @@ try:
     )
 except (TypeError, ValueError):
     VERTEX_REGIONAL_TTFB_STALE_CAP_SECONDS = 75.0
+
+# Phase-1 (pre-first-chunk TTFB) stale cap on multi-region Vertex REP endpoints (eu / us):
+# matches locations/global (150s) so healthy gemini-4-neon high-effort prefills on eu (~72s+
+# under congestion) are not self-killed at 75s before the first chunk arrives.
+try:
+    VERTEX_MULTI_REGION_TTFB_STALE_CAP_SECONDS = max(
+        30.0, float(os.environ.get("HERMES_VERTEX_MULTI_REGION_TTFB_STALE_CAP_SECONDS", "150.0"))
+    )
+except (TypeError, ValueError):
+    VERTEX_MULTI_REGION_TTFB_STALE_CAP_SECONDS = 150.0
 
 # Phase-1 (pre-first-chunk TTFB) stale cap on locations/global: leaves >2x headroom over
 # observed gemini-4-neon high-effort TTFB (~72s max) while still failing over wedged global
@@ -49,6 +59,20 @@ try:
     )
 except (TypeError, ValueError):
     VERTEX_POST_CHUNK_STALE_CAP_SECONDS = 240.0
+
+
+def _is_vertex_multi_region_url(url: str) -> bool:
+    """Return True for multi-region Vertex REP URLs (eu, us) that serve Gemini 4 models."""
+    if not url:
+        return False
+    host = (urlsplit(url).hostname or "").lower()
+    if host.endswith(".rep.googleapis.com"):
+        return True
+    lowered = url.lower()
+    if "/locations/" in lowered:
+        loc = lowered.split("/locations/", 1)[1].split("/", 1)[0]
+        return loc in ("eu", "us")
+    return False
 
 
 def _is_vertex_regional_url(url: str) -> bool:
@@ -108,6 +132,8 @@ class StreamingWaitMonitor:
                 or getattr(agent, "base_url", None)
                 or ""
             )
+            if _is_vertex_multi_region_url(routed):
+                return min(stale, VERTEX_MULTI_REGION_TTFB_STALE_CAP_SECONDS)
             if _is_vertex_regional_url(routed):
                 return min(stale, VERTEX_REGIONAL_TTFB_STALE_CAP_SECONDS)
             if "aiplatform.googleapis.com" in routed or not routed:

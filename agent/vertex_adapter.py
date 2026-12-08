@@ -140,6 +140,14 @@ _prev_strikes = getattr(_prev_vertex_mod, "_session_regional_429_strikes", None)
 _session_regional_429_strikes: dict[str, tuple[int, float]] = (
     _prev_strikes if isinstance(_prev_strikes, dict) else {}
 )
+_prev_eu_outage = getattr(_prev_vertex_mod, "_eu_multi_region_429_sessions", None)
+_eu_multi_region_429_sessions: dict[str, float] = (
+    _prev_eu_outage if isinstance(_prev_eu_outage, dict) else {}
+)
+EU_MULTI_REGION_429_STRIKE_WINDOW_SECONDS = 60.0
+EU_MULTI_REGION_429_MAX_STRIKES = 4
+EU_MULTI_REGION_OUTAGE_WINDOW_SECONDS = 45.0
+EU_MULTI_REGION_OUTAGE_DISTINCT_SESSIONS = 2
 _prev_non_interactive = getattr(_prev_vertex_mod, "_non_interactive_session_ids", None)
 _non_interactive_session_ids: set[str] = (
     _prev_non_interactive if isinstance(_prev_non_interactive, set) else set()
@@ -341,16 +349,40 @@ def record_vertex_regional_429(
                     if _reg_v == tripped_region:
                         _session_region_affinity[_sid_k] = GLOBAL_VERTEX_REGION
                         _session_regional_429_strikes.pop(_sid_k, None)
-        if canon_sid and pinned_before in REGIONAL_VERTEX_REGIONS:
+        if canon_sid and (
+            pinned_before in REGIONAL_VERTEX_REGIONS
+            or (
+                pinned_before in MULTI_REGION_VERTEX_REGIONS
+                and (pinned_before != EU_MULTI_REGION_VERTEX_REGION or _allow_eu_global_spill())
+            )
+        ):
+            is_eu_mr = pinned_before == EU_MULTI_REGION_VERTEX_REGION
+            strike_window = (
+                EU_MULTI_REGION_429_STRIKE_WINDOW_SECONDS
+                if is_eu_mr
+                else REGIONAL_429_STRIKE_WINDOW_SECONDS
+            )
+            max_strikes = (
+                EU_MULTI_REGION_429_MAX_STRIKES
+                if is_eu_mr
+                else REGIONAL_429_MAX_STRIKES
+            )
             prev_count, first_ts = _session_regional_429_strikes.get(canon_sid, (0, now))
-            if (now - first_ts) > REGIONAL_429_STRIKE_WINDOW_SECONDS:
+            if (now - first_ts) > strike_window:
                 strikes = 1
                 first_ts = now
             else:
                 strikes = prev_count + 1
             _session_regional_429_strikes[canon_sid] = (strikes, first_ts)
-            if strikes >= REGIONAL_429_MAX_STRIKES:
+            if strikes >= max_strikes:
                 demote_repeat_striker = True
+            if is_eu_mr:
+                cutoff_ts = now - EU_MULTI_REGION_OUTAGE_WINDOW_SECONDS
+                for _old_k in [k for k, ts in _eu_multi_region_429_sessions.items() if ts < cutoff_ts]:
+                    _eu_multi_region_429_sessions.pop(_old_k, None)
+                _eu_multi_region_429_sessions[canon_sid] = now
+                if len(_eu_multi_region_429_sessions) >= EU_MULTI_REGION_OUTAGE_DISTINCT_SESSIONS:
+                    demote_repeat_striker = True
         until = _europe_west2_cooldown_until
     if tripped_region:
         _write_shared_cooldown(tripped_region, effective_cooldown)
@@ -364,6 +396,15 @@ def record_vertex_regional_429(
             or demote_repeat_striker
         )
     ):
+        if is_eu_rep_session:
+            logger.warning(
+                "vertex_eu_outage_spill: demoting session %s to locations/global "
+                "(last_prompt_tokens=%d, repeat_or_outage=%s, eu_429_sessions=%d)",
+                canon_sid or raw_sid,
+                int(last_prompt_tokens or 0),
+                demote_repeat_striker,
+                len(_eu_multi_region_429_sessions),
+            )
         _record_session_vertex_region_affinity(raw_sid, GLOBAL_VERTEX_REGION)
     return until
 
@@ -421,6 +462,7 @@ def reset_vertex_hybrid_router_state() -> None:
         _session_region_affinity.clear()
         _session_region_last_seen.clear()
         _session_regional_429_strikes.clear()
+        _eu_multi_region_429_sessions.clear()
         _non_interactive_session_ids.clear()
     _clear_shared_cooldowns()
 
@@ -633,7 +675,24 @@ def acquire_vertex_hybrid_region(
                 if session_id:
                     _record_session_vertex_region_affinity(session_id, target_mr)
                 return (target_mr, False)
+            pinned_mr = get_session_vertex_region_affinity(session_id) if session_id else None
+            if int(last_prompt_tokens or 0) == -1 and pinned_mr == GLOBAL_VERTEX_REGION:
+                # Post-compaction reset: allow returning to target_mr once cooldown clears.
+                reset_vertex_sticky_region(session_id)
+                pinned_mr = None
+            if pinned_mr == GLOBAL_VERTEX_REGION:
+                # Session was explicitly demoted to global after repeated/outage EU 429s;
+                # stay sticky on global to avoid thrashing warm global cache back to EU.
+                return (GLOBAL_VERTEX_REGION, False)
             if _region_cooldown_remaining(target_mr) > 0.0:
+                # Protect warm large EU sessions (>=55k tokens) on a single transient 429:
+                # only spill once record_vertex_regional_429 has demoted their affinity to global.
+                if (
+                    target_mr == EU_MULTI_REGION_VERTEX_REGION
+                    and pinned_mr == EU_MULTI_REGION_VERTEX_REGION
+                    and int(last_prompt_tokens or 0) >= GLOBAL_STICKY_EPOCH_MIN_TOKENS
+                ):
+                    return (target_mr, False)
                 if session_id:
                     _record_session_vertex_region_affinity(session_id, GLOBAL_VERTEX_REGION)
                 return (GLOBAL_VERTEX_REGION, False)

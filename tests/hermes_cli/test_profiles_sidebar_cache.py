@@ -275,6 +275,36 @@ class SidebarCacheTests(unittest.TestCase):
         self.assertEqual(scan()["rows"], [3])
         self.assertEqual(calls, 3)
 
+    def test_distinct_keys_do_not_convoy_behind_single_lock(self):
+        entered_a = threading.Event()
+        release_a = threading.Event()
+        finished_b = threading.Event()
+
+        @profiles._sidebar_singleflight_cache
+        def scan(profile: str = "all"):
+            if profile == "slow":
+                entered_a.set()
+                self.assertTrue(release_a.wait(timeout=3))
+            return {"profile": profile}
+
+        t_a = threading.Thread(target=lambda: scan("slow"))
+        t_a.start()
+        self.assertTrue(entered_a.wait(timeout=2))
+
+        res_b = []
+        def _run_b():
+            res_b.append(scan("fast"))
+            finished_b.set()
+
+        t_b = threading.Thread(target=_run_b)
+        t_b.start()
+        # "fast" key must finish immediately while "slow" key is still blocked
+        self.assertTrue(finished_b.wait(timeout=1.0))
+        self.assertEqual(res_b, [{"profile": "fast"}])
+        release_a.set()
+        t_a.join(timeout=2)
+        t_b.join(timeout=2)
+
 
 
 
