@@ -1148,8 +1148,22 @@ def _iter_option_values(segment: list[str], start: int, option: str) -> Iterator
             yield token[len(prefix):]
 
 
-def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterator[Path]:
-    """Yield the scripts the token at *index* executes, if any."""
+_NON_SCRIPT_DATA_EXTENSIONS = frozenset({
+    ".md", ".markdown", ".txt", ".rst", ".adoc",
+    ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".csv", ".tsv", ".xml", ".html", ".htm", ".svg", ".log",
+})
+
+
+def _references_at_with_kind(
+    segment: list[str], index: int, cwd: Optional[str]
+) -> Iterator[tuple[Path, bool]]:
+    """Yield ``(path, shell_invoked)`` for scripts executed by the token at *index*.
+
+    ``shell_invoked=True`` means an explicit POSIX shell invocation (``sh``/``bash``/... or
+    ``.``/``source``) that executes the target regardless of extension or shebang.
+    ``shell_invoked=False`` means the bare-path heuristic (token containing ``/`` or shell suffix).
+    """
     if index >= len(segment):
         return
     executable = segment[index]
@@ -1157,7 +1171,8 @@ def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterat
 
     if executable_name in {".", "source"}:
         if len(segment) > index + 1:
-            yield from _resolved_or_nothing(segment[index + 1], cwd)
+            for path in _resolved_or_nothing(segment[index + 1], cwd):
+                yield path, True
         return
 
     if executable_name in _SHELL_EXECUTABLES:
@@ -1178,27 +1193,43 @@ def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterat
                 continue
             break
         if arg_index < len(arguments) and arguments[arg_index] not in _SHELL_COMMAND_FLAGS:
-            yield from _resolved_or_nothing(arguments[arg_index], cwd)
+            for path in _resolved_or_nothing(arguments[arg_index], cwd):
+                yield path, True
         return
 
     # A bare "/" is pathlib's division operator in Python sources, not an executable; resolving it
     # hits the filesystem root and fails the regular-file check, hard-blocking innocent .py scripts.
     if executable.strip("/") and ("/" in executable or executable.endswith((".sh", ".bash", ".zsh"))):
-        yield from _resolved_or_nothing(executable, cwd)
+        for path in _resolved_or_nothing(executable, cwd):
+            yield path, False
+
+
+def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterator[Path]:
+    """Yield the scripts the token at *index* executes, if any."""
+    for path, _ in _references_at_with_kind(segment, index, cwd):
+        yield path
+
+
+def _iter_referenced_shell_scripts_with_kind(
+    command: str, *, cwd: Optional[str] = None
+) -> Iterator[tuple[Path, bool]]:
+    """Yield ``(path, shell_invoked)`` for scripts executed directly or through a POSIX shell."""
+    for segment in _iter_command_segments(command):
+        index = _command_token_index(segment)
+        if index is None:
+            continue
+        yield from _references_at_with_kind(segment, index, cwd)
+        peeled = _peel_transparent_prefixes(segment, index)
+        if peeled != index:
+            yield from _references_at_with_kind(segment, peeled, cwd)
 
 
 def _iter_referenced_shell_scripts(command: str, *, cwd: Optional[str] = None) -> Iterator[Path]:
     """Yield scripts executed directly or through a POSIX shell. Each segment is read at the
     original token AND at the peeled wrapper target — additive on purpose: peeling must never REMOVE
     a reference (a local ``./timeout`` is a script, not the coreutils wrapper)."""
-    for segment in _iter_command_segments(command):
-        index = _command_token_index(segment)
-        if index is None:
-            continue
-        yield from _references_at(segment, index, cwd)
-        peeled = _peel_transparent_prefixes(segment, index)
-        if peeled != index:
-            yield from _references_at(segment, peeled, cwd)
+    for path, _ in _iter_referenced_shell_scripts_with_kind(command, cwd=cwd):
+        yield path
 
 
 def _iter_shell_command_payloads(command: str) -> Iterator[str]:
@@ -1264,13 +1295,21 @@ def _collect_heredoc_written_scripts(
     return written
 
 
-def _walk_candidates(command: str, walk_command: str, cwd: Optional[str], executed: bool) -> list[tuple[Path, bool]]:
-    """Referenced-script candidates: executed-view paths first, then paths only mentioned in masked
-    bodies. A heredoc body written to a candidate path is that script's text (see the walk); a body
-    that is only written stays documentation (#88336)."""
-    candidates = [(path, executed) for path in _iter_referenced_shell_scripts(walk_command, cwd=cwd)]
+def _walk_candidates(
+    command: str, walk_command: str, cwd: Optional[str], executed: bool
+) -> list[tuple[Path, bool, bool]]:
+    """Referenced-script candidates: ``(path, executed, shell_invoked)``, executed-view paths first,
+    then paths only mentioned in masked bodies. A heredoc body written to a candidate path is that
+    script's text (see the walk); a body that is only written stays documentation (#88336)."""
+    candidates = [
+        (path, executed, shell_invoked)
+        for path, shell_invoked in _iter_referenced_shell_scripts_with_kind(walk_command, cwd=cwd)
+    ]
     if walk_command != command:
-        candidates += [(path, False) for path in _iter_referenced_shell_scripts(command, cwd=cwd)]
+        candidates += [
+            (path, False, shell_invoked)
+            for path, shell_invoked in _iter_referenced_shell_scripts_with_kind(command, cwd=cwd)
+        ]
     return candidates
 
 
@@ -1482,7 +1521,7 @@ def _contains_unsafe_gateway_action(
     # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
-    for script_path, candidate_executed in _walk_candidates(command, walk_command, cwd, executed):
+    for script_path, candidate_executed, shell_invoked in _walk_candidates(command, walk_command, cwd, executed):
         if _scan_written_bodies(written.pop(_resolve_lenient(script_path), []), recurse, cwd, candidate_executed):
             return True
         # Do not touch a FileProvider path even to discover whether the file is hydrated.
@@ -1528,6 +1567,17 @@ def _contains_unsafe_gateway_action(
                     )
                 continue
         if not script_text:
+            continue
+        # Non-executable documentation/data files referenced inside another script (depth >= 1)
+        # are not POSIX shell scripts unless explicitly passed to a shell (`bash`/`source`/`.`),
+        # carrying a `#!` shebang, or symlinked to a non-data extension.
+        if (
+            depth >= 1
+            and not shell_invoked
+            and script_path.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
+            and resolved.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
+            and not script_text.lstrip("\ufeff").startswith("#!")
+        ):
             continue
         # Relative references inside a script resolve against that script's directory, not the cwd.
         if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, candidate_executed):
