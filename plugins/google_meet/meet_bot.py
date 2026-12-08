@@ -1779,7 +1779,24 @@ _PARTICIPANT_COUNT_JS = r"""
     """
 _DENIED_PROBE_JS = r"""
     (() => {
-      const text = document.body ? document.body.innerText || '' : '';
+      const leaveBtns = document.querySelectorAll(
+        'button[aria-label*="eave call" i], button[aria-label*="ämna samtal" i], ' +
+        'button[aria-label*="Avsluta samtal" i], button[id="hangup-button"], ' +
+        'button[data-tid="hangup-main-btn"], button[data-tid*="hangup" i]'
+      );
+      for (const btn of leaveBtns) {
+        if (btn.closest && btn.closest('div[role="dialog"], div[role="alertdialog"]')) continue;
+        const cs = window.getComputedStyle ? window.getComputedStyle(btn) : null;
+        const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+        const visible = (!cs || (cs.display !== 'none' && cs.visibility !== 'hidden')) &&
+                        (!r || (r.width > 0 && r.height > 0));
+        if (visible) return false;
+      }
+      const rawText = document.body ? document.body.innerText || '' : '';
+      const text = rawText.replace(
+        /(?:efter att|när|after|when|once)\s+(?:mötet har avslutats|the meeting has ended|samtalet har avslutats|the call has ended)/gi,
+        ''
+      );
       return /You can't join this video call|You were removed from the meeting|No one responded to your request to join|Du kan inte gå med i det här videosamtalet|Du har tagits bort från mötet|Ingen svarade på din förfrågan|Samtalet har avslutats|Call ended|Mötet har avslutats|The meeting has ended|Du har lämnat mötet|Du lämnade mötet|You left the meeting|You've left the meeting|Återgå till startskärmen|Return to home screen|Hur var ljudet och bilden|How was the audio and video|Vi kunde inte släppa in dig|Sorry, we couldn't connect you|Ingen släppte in dig|No one let you in/i.test(text);
     })();
     """

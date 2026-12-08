@@ -884,6 +884,67 @@ def test_auth_redirect_fast_abort_and_storage_state_guard(tmp_path):
     assert _should_persist_auth_state(st_joined, "https://accounts.google.com/v3/signin/confirmidentifier") is False
 
 
+def test_denied_probe_ignores_gemini_banner_and_in_call_ui():
+    from playwright.sync_api import sync_playwright
+    from plugins.google_meet.meet_bot import _DENIED_PROBE_JS
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            # False-positive regression: Enterprise Plus Gemini banner while actively in-call
+            page.set_content(
+                "<html><body>"
+                "<button aria-label='Lämna samtal'>call_end</button>"
+                "<div>Ny Gemini är tillgängligt. Ingen inspelning skapas och ingen textningsdata "
+                "lagras efter att mötet har avslutats.</div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_DENIED_PROBE_JS) is False
+
+            # False-positive regression: live caption mentioning "Call ended" while actively in-call
+            page.set_content(
+                "<html><body>"
+                "<button aria-label='Leave call'>call_end</button>"
+                "<div>Live captions: someone said the meeting has ended yesterday.</div>"
+                "</body></html>"
+            )
+            assert page.evaluate(_DENIED_PROBE_JS) is False
+
+            # False-positive regression: Gemini disclaimer even without hangup button (pre-join / stripped DOM)
+            for disclaimer in (
+                "Ingen textningsdata lagras efter att mötet har avslutats.",
+                "No caption data is stored after the meeting has ended.",
+                "Data raderas när samtalet har avslutats.",
+            ):
+                page.set_content(f"<html><body><div>{disclaimer}</div></body></html>")
+                assert page.evaluate(_DENIED_PROBE_JS) is False, disclaimer
+
+            # True-positive polarity: actual post-call / kicked / denied screens (no visible hangup button)
+            for ended_txt in (
+                "Mötet har avslutats. Återgå till startskärmen",
+                "The meeting has ended. Return to home screen",
+                "Du har tagits bort från mötet",
+                "You were removed from the meeting",
+                "Du har lämnat mötet",
+                "Du kan inte gå med i det här videosamtalet",
+            ):
+                page.set_content(f"<html><body><h1>{ended_txt}</h1></body></html>")
+                assert page.evaluate(_DENIED_PROBE_JS) is True, ended_txt
+
+            # Hidden hangup button must NOT suppress a real ended screen
+            page.set_content(
+                "<html><body>"
+                "<button aria-label='Lämna samtal' style='display:none'>call_end</button>"
+                "<h1>Mötet har avslutats</h1>"
+                "</body></html>"
+            )
+            assert page.evaluate(_DENIED_PROBE_JS) is True
+        finally:
+            browser.close()
+
+
+
 
 
 
