@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -30,6 +31,12 @@ MAX_URL_REDIRECTS = 5
 MAX_CONSECUTIVE_ROLLBACKS_PER_HASH = 2
 
 _SNAPSHOT_FILENAME = "monitor_last_output.txt"
+_TRANSIENT_DEFER_NOOP_REASONS = frozenset({
+    "owner-in-flight",
+    "open-asks-timeout",
+    "lease-in-flight",
+    "in-flight",
+})
 
 
 @dataclass
@@ -43,9 +50,39 @@ class MonitorOutcome:
     error: Optional[str] = None
 
 
+def _normalize_output_for_hash(output: str) -> str:
+    """Strip volatile sibling-lease churn (`environment_changes.active_sibling_leases`)
+    from JSON monitor payloads when computing the change-detection hash. Non-JSON outputs
+    and JSON payloads without that key are hashed verbatim as exact UTF-8 bytes."""
+    if '"active_sibling_leases"' not in output or '"environment_changes"' not in output:
+        return output
+    prefix = ""
+    json_part = output
+    stripped = output.lstrip()
+    if stripped.startswith("STATUS=") and "\n" in stripped:
+        first_nl = output.find("\n")
+        prefix = output[: first_nl + 1]
+        json_part = output[first_nl + 1 :]
+    try:
+        parsed = json.loads(json_part)
+    except (json.JSONDecodeError, ValueError):
+        return output
+    if not isinstance(parsed, dict):
+        return output
+    env_changes = parsed.get("environment_changes")
+    if not isinstance(env_changes, dict) or "active_sibling_leases" not in env_changes:
+        return output
+    env_copy = dict(env_changes)
+    env_copy.pop("active_sibling_leases", None)
+    normalized = dict(parsed)
+    normalized["environment_changes"] = env_copy
+    return prefix + json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+
+
 def hash_monitor_output(output: str) -> str:
-    """Hash the monitor output as exact UTF-8 bytes (no normalization)."""
-    return hashlib.sha256(output.encode("utf-8", errors="replace")).hexdigest()
+    """Hash the monitor output as UTF-8 bytes (ignoring volatile sibling-lease churn)."""
+    normalized = _normalize_output_for_hash(output)
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
 
 
 def build_monitor_diff(old: str, new: str) -> str:
@@ -154,23 +191,41 @@ def job_has_monitor(job: dict) -> bool:
 
 
 def _is_transient_defer_monitor_output(output: str) -> bool:
-    """Return True if *output* starts with `STATUS=LEASE_IN_FLIGHT`, indicating an active
-    sibling/builder lease is still running. Suppresses the LLM wake WITHOUT overwriting
-    `last_output_hash`, so unchanged open asks do not re-trigger an identical wake loop
-    as soon as the lease expires."""
+    """Return True if *output* signals a transient in-flight defer (`STATUS=LEASE_IN_FLIGHT`
+    or JSON `noop_reason` in `owner-in-flight` / `open-asks-timeout` / `lease-in-flight`),
+    indicating an active sibling/builder lease is still running. Suppresses the LLM wake
+    WITHOUT overwriting `last_output_hash`, so unchanged open asks do not re-trigger an
+    identical wake loop as soon as the lease expires."""
     stripped = (output or "").strip()
     if not stripped:
         return False
     first_line = stripped.splitlines()[0].strip()
-    return first_line == "STATUS=LEASE_IN_FLIGHT"
+    if first_line == "STATUS=LEASE_IN_FLIGHT":
+        return True
+    candidate = stripped
+    if first_line.startswith("STATUS=") and "\n" in stripped:
+        candidate = stripped.split("\n", 1)[1].strip()
+    if candidate.startswith("{"):
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            reason = str(parsed.get("noop_reason") or "").strip().lower()
+            if reason in _TRANSIENT_DEFER_NOOP_REASONS:
+                return True
+    return False
 
 
 def _is_idle_monitor_output(output: str) -> bool:
-    """Return True if *output* is an explicit idle sentinel (`STATUS=NOOP_COMPLETE` or
-    `wakeAgent=false`) that should update the stored baseline hash without waking the LLM."""
+    """Return True if *output* is an explicit idle sentinel (`STATUS=NOOP_COMPLETE`,
+    `wakeAgent=false`, or empty JSON array `[]`) that should update the stored baseline
+    hash without waking the LLM."""
     stripped = (output or "").strip()
     if not stripped:
         return False
+    if stripped == "[]":
+        return True
     last_line = stripped.splitlines()[-1].strip()
     if stripped == "STATUS=NOOP_COMPLETE" or last_line == "STATUS=NOOP_COMPLETE":
         return True

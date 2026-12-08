@@ -898,3 +898,121 @@ def test_monitor_shutdown_sequence_discarding_stale_completion_and_restart(herme
     st_final = job_final["monitor_state"]
     assert st_final["last_output_hash"] == hash_b
     assert "rollback_count" not in st_final
+
+
+def test_monitor_json_owner_in_flight_is_transient_defer_and_preserves_hash(hermes_env, monkeypatch):
+    """Transient JSON defer (`noop_reason: owner-in-flight` / `open-asks-timeout`) must suppress
+    the wake WITHOUT overwriting `last_output_hash`, preventing re-wake storms when the owner finishes."""
+    from cron.jobs import get_job
+    from cron.monitor import hash_monitor_output
+    from cron.scheduler import SILENT_MARKER, run_job
+
+    active_payload = '{"status":"OPEN_ASKS_FOUND","actionable_open":[{"id":"ask-1"}],"wakeAgent":true}'
+    job = _make_monitor_job(hermes_env, f"printf '%s\\n' '{active_payload}'\n")
+    observed: dict = {}
+    _install_agent_stubs(monkeypatch, observed)
+
+    # Tick 1: real active payload wakes agent and persists active hash.
+    ok, _doc, final, err = run_job(job)
+    assert ok is True and err is None and final != SILENT_MARKER
+    assert observed["agent_runs"] == 1
+    active_hash = hash_monitor_output(active_payload)
+    j1 = get_job(job["id"])
+    assert j1 is not None
+    assert j1["monitor_state"]["last_output_hash"] == active_hash
+
+    # Tick 2: owner-in-flight JSON defer suppresses WITHOUT overwriting active_hash.
+    _write_script(
+        hermes_env,
+        "mon.sh",
+        'printf \'{"status":"NOOP_COMPLETE","noop_reason":"owner-in-flight","wakeAgent":false}\\n\'\n',
+    )
+    ok, _doc, final, err = run_job(j1)
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 1
+    j2 = get_job(job["id"])
+    assert j2 is not None
+    assert j2["monitor_state"]["last_output_hash"] == active_hash
+
+    # Tick 3: identical active payload after owner exits must STILL stay suppressed (no storm).
+    _write_script(hermes_env, "mon.sh", f"printf '%s\\n' '{active_payload}'\n")
+    ok, _doc, final, err = run_job(j2)
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 1
+
+
+def test_monitor_empty_json_array_is_idle_without_waking(hermes_env, monkeypatch):
+    """Bare empty JSON array `[]` updates monitor_state baseline without waking the LLM."""
+    from cron.jobs import get_job
+    from cron.monitor import hash_monitor_output
+    from cron.scheduler import SILENT_MARKER, run_job
+
+    job = _make_monitor_job(hermes_env, "printf '[{\"id\":1}]\\n'\n")
+    observed: dict = {}
+    _install_agent_stubs(monkeypatch, observed)
+
+    ok, _doc, final, err = run_job(job)
+    assert ok is True and err is None and observed["agent_runs"] == 1
+
+    # Return to empty queue `[]`: must suppress LLM wake and advance baseline hash to `[]`.
+    _write_script(hermes_env, "mon.sh", "printf '[]\\n'\n")
+    j1 = get_job(job["id"])
+    assert j1 is not None
+    ok, _doc, final, err = run_job(j1)
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 1
+    j2 = get_job(job["id"])
+    assert j2 is not None
+    assert j2["monitor_state"]["last_output_hash"] == hash_monitor_output("[]")
+
+    # Next item `[{"id":1}]` must wake again because baseline moved to `[]`.
+    _write_script(hermes_env, "mon.sh", "printf '[{\"id\":1}]\\n'\n")
+    ok, _doc, final, err = run_job(j2)
+    assert ok is True and err is None and final != SILENT_MARKER
+    assert observed["agent_runs"] == 2
+
+
+def test_monitor_hash_ignores_volatile_active_sibling_leases(hermes_env, monkeypatch):
+    """Changes ONLY inside `environment_changes.active_sibling_leases` must not alter the hash
+    or re-wake the agent, while real ask changes still wake and pass full unstripped context."""
+    from cron.jobs import get_job
+    from cron.monitor import hash_monitor_output
+    from cron.scheduler import SILENT_MARKER, run_job
+
+    p1 = 'STATUS=OPEN_ASKS_FOUND\n{"open":[{"id":"a1"}],"environment_changes":{"active_sibling_leases":["sess-1"],"commits":["c1"]}}'
+    p2 = 'STATUS=OPEN_ASKS_FOUND\n{"open":[{"id":"a1"}],"environment_changes":{"active_sibling_leases":["sess-2","sess-3"],"commits":["c1"]}}'
+    p3 = 'STATUS=OPEN_ASKS_FOUND\n{"open":[{"id":"a1"},{"id":"a2"}],"environment_changes":{"active_sibling_leases":["sess-4"],"commits":["c1"]}}'
+    assert hash_monitor_output(p1) == hash_monitor_output(p2)
+    assert hash_monitor_output(p1) != hash_monitor_output(p3)
+
+    job = _make_monitor_job(hermes_env, f"cat <<'EOF'\n{p1}\nEOF\n")
+    observed: dict = {}
+    _install_agent_stubs(monkeypatch, observed)
+
+    ok, _doc, final, err = run_job(job)
+    assert ok is True and err is None and observed["agent_runs"] == 1
+
+    # Sibling lease churn only -> suppressed!
+    _write_script(hermes_env, "mon.sh", f"cat <<'EOF'\n{p2}\nEOF\n")
+    j1 = get_job(job["id"])
+    assert j1 is not None
+    ok, _doc, final, err = run_job(j1)
+    assert ok is True and err is None and final == SILENT_MARKER
+    assert observed["agent_runs"] == 1
+
+    # Real new ask -> wakes AND keeps full unstripped active_sibling_leases in prompt!
+    _write_script(hermes_env, "mon.sh", f"cat <<'EOF'\n{p3}\nEOF\n")
+    j2 = get_job(job["id"])
+    assert j2 is not None
+    ok, _doc, final, err = run_job(j2)
+    assert ok is True and err is None and final != SILENT_MARKER
+    assert observed["agent_runs"] == 2
+    assert "sess-4" in observed["prompts"][-1]
+
+
+def test_parse_wake_gate_suppresses_status_lease_in_flight():
+    from cron.scheduler_prompt import _parse_wake_gate
+
+    assert _parse_wake_gate("STATUS=LEASE_IN_FLIGHT") is False
+    assert _parse_wake_gate("STATUS=LEASE_IN_FLIGHT\n{\"active_leases\":[]}") is False
+    assert _parse_wake_gate("STATUS=OPEN_ASKS_FOUND") is True

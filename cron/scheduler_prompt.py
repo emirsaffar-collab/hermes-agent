@@ -21,6 +21,7 @@ logger = logging.getLogger("cron.scheduler")
 _WAKE_KV_FALSE_RE = re.compile(r"^wake[_-]?agent\s*[:=]\s*(?:false|0|no)\s*$", re.IGNORECASE)
 _NOOP_FIRST_LINES = frozenset({
     "STATUS=NOOP_COMPLETE",
+    "STATUS=LEASE_IN_FLIGHT",
     "HEALTHY",
     "DEGRADED-ALERTED",
     "LOSS-ALERT-SENT",
