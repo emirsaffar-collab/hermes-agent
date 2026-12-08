@@ -86,8 +86,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
 
     async def observe(call):
         nonlocal attempted
-        attempted = True
         await save()
+        attempted = True
         try:
             receipt = await call('submit', params)
         except Exception as exc:

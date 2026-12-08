@@ -79,3 +79,78 @@ def test_lost_cron_ack_retains_identity_instead_of_reporting_failure(tmp_path, m
     records = list((get_hermes_home() / 'cron' / 'admissions').glob('*.json'))
     assert len(records) == 1
     assert json.loads(records[0].read_text())['params']['request_id'] == 'fire'
+
+
+def test_pre_submit_journal_save_failure_returns_failed_not_unknown(tmp_path, monkeypatch):
+    """If persisting the admission journal fails before ``submit`` is ever invoked
+    (e.g. ``RuntimeError: Executor shutdown has been called`` during gateway teardown),
+    the owner never received this fire and no journal exists on disk to reconcile a pause.
+    ``run_canonical_job`` must return a plain failure instead of raising ``CronExecutionUnknown``."""
+    from cron.scheduler_authority import run_canonical_job
+    from hermes_cli import gateway_client
+    from hermes_constants import get_hermes_home
+
+    submit_called = []
+
+    class Peer:
+        async def rpc(self, method, **params):
+            submit_called.append(method)
+            return {'session_id': 's', 'admission_id': 'a'}
+
+    @asynccontextmanager
+    async def connected():
+        yield Peer()
+
+    async def broken_to_thread(func, /, *args, **kwargs):
+        raise RuntimeError('Executor shutdown has been called')
+
+    monkeypatch.setattr(gateway_client, 'connect_gateway', connected)
+    monkeypatch.setattr(asyncio, 'to_thread', broken_to_thread)
+
+    result = run_canonical_job({'id': 'job'}, execution_id='fire-shutdown')
+    assert submit_called == []
+    assert result[0] is False
+    assert 'Executor shutdown has been called' in result[3]
+    records = list((get_hermes_home() / 'cron' / 'admissions').glob('*.json'))
+    assert records == []
+
+
+def test_owner_pre_submit_executor_shutdown_returns_failed_not_unknown(monkeypatch):
+    """Exact in-process owner reproduction of gateway teardown racing a cron fire:
+    ``owner_for_home()`` returns the live authority, ``save()`` hits ``Executor shutdown has been called``
+    before ``operation(authority, 'submit', ...)`` runs -> must return plain failure, never
+    ``CronExecutionUnknown``, and write 0 admission journals."""
+    import concurrent.futures
+    from types import SimpleNamespace
+    from cron.scheduler_authority import run_canonical_job
+    from gateway import session_cron
+    from hermes_constants import get_hermes_home
+
+    async def probe():
+        authority = SimpleNamespace(db=SimpleNamespace(db_path=str(get_hermes_home() / 'state.db')),
+                                    persistence=storage_handle(get_hermes_home()))
+        session_cron.bind_owner(authority)
+        ops = []
+
+        async def fake_op(owner, op, data, actor=None):
+            ops.append(op)
+            return {'session_id': 's', 'admission_id': 'a'}
+
+        async def broken_to_thread(func, /, *args, **kwargs):
+            raise RuntimeError('Executor shutdown has been called')
+
+        monkeypatch.setattr(session_cron, 'operation', fake_op)
+        monkeypatch.setattr(asyncio, 'to_thread', broken_to_thread)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(run_canonical_job, {'id': 'job'}, execution_id='owner-shutdown')
+                result = await asyncio.wrap_future(fut)
+        finally:
+            session_cron.unbind_owner(authority)
+        assert ops == []
+        assert result[0] is False
+        assert 'Executor shutdown has been called' in result[3]
+        records = list((get_hermes_home() / 'cron' / 'admissions').glob('*.json'))
+        assert records == []
+
+    asyncio.run(probe())
