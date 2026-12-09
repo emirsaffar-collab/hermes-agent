@@ -211,7 +211,14 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         return
     await ws.accept(subprotocol=getattr(ws, "_hermes_ws_subprotocol", None))
 
-    from speech.voice.gemini_live import GeminiLiveSession, load_gemini_live_config, resolve_vertex_auth
+    from speech.voice.gemini_live import (
+        GeminiLiveSession,
+        build_system_instruction,
+        load_gemini_live_config,
+        recall_memory_sync,
+        resolve_vertex_auth,
+        run_hermes_delegation,
+    )
 
     profile = (ws.query_params.get("profile") or "").strip() or None
     voice = (ws.query_params.get("voice") or "").strip() or None
@@ -222,7 +229,8 @@ async def gemini_live_ws(ws: WebSocket) -> None:
 
     def _load_cfg():
         with grant_home_scope(grant), _config_profile_scope(profile):
-            return load_gemini_live_config()
+            from hermes_constants import get_hermes_home
+            return load_gemini_live_config(), get_hermes_home()
 
     def _scoped_auth(c):
         # Every initial connect and 10-min resumption refresh resolves credentials
@@ -230,13 +238,30 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         with grant_home_scope(grant), _config_profile_scope(profile):
             return resolve_vertex_auth(c)
 
+    def _scoped_instruction(language_hint):
+        with grant_home_scope(grant), _config_profile_scope(profile):
+            return build_system_instruction(language_hint)
+
+    def _scoped_memory(query):
+        with grant_home_scope(grant), _config_profile_scope(profile):
+            return recall_memory_sync(query)
+
     try:
-        cfg = await asyncio.to_thread(_load_cfg)
+        cfg, scoped_home = await asyncio.to_thread(_load_cfg)
     except Exception:
         _log.exception("gemini-live config load failed")
         await ws.send_json({"type": "error", "code": "config_error", "message": "Voice bridge configuration error."})
         await ws.close(code=1011)
         return
+
+    async def _scoped_delegation(request_text, *, recent_transcript="", timeout_s=90.0):
+        return await run_hermes_delegation(
+            request_text,
+            recent_transcript=recent_transcript,
+            timeout_s=timeout_s,
+            profile=profile,
+            hermes_home=scoped_home,
+        )
 
     session = GeminiLiveSession(
         ws,
@@ -245,6 +270,9 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         voice=voice,
         language_hint=lang,
         auth_resolver=_scoped_auth,
+        delegation_runner=_scoped_delegation,
+        memory_recaller=_scoped_memory,
+        system_instruction_builder=_scoped_instruction,
     )
     await session.run()
 

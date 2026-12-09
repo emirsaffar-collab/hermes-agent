@@ -318,9 +318,126 @@ async def test_session_supersedes_previous_session_for_same_principal():
 
 
 def test_socket_registry_includes_gemini_live():
+    from hermes_cli.dashboard_auth.native_http import AUDIO_STREAM_PATHS
     from hermes_cli.web_routers.webapp import SOCKET_TICKETS
     from hermes_cli.web_session_sockets import AUDIO_SOCKETS, GEMINI_LIVE_SOCKET
 
     assert GEMINI_LIVE_SOCKET == "gemini-live"
     assert GEMINI_LIVE_SOCKET in AUDIO_SOCKETS
     assert SOCKET_TICKETS.get(GEMINI_LIVE_SOCKET) == ("gateway_ticket", False)
+    assert "/api/audio/gemini-live/ws" in AUDIO_STREAM_PATHS
+
+
+def test_extract_ambient_commitments_coalesces_progressive_partials():
+    transcript = [
+        {"role": "user", "text": "Påminn mig att ringa Jacob"},
+        {"role": "user", "text": "Påminn mig att ringa Jacob om betalplanen imorgon"},
+    ]
+    out = extract_ambient_commitments(transcript)
+    assert len(out) == 1
+    assert "betalplanen imorgon" in out[0]
+
+
+@pytest.mark.asyncio
+async def test_session_caps_live_captures_and_coalesces_partial_transcripts():
+    from speech.voice.gemini_live import MAX_LIVE_CAPTURES_PER_SESSION
+
+    fn_calls = [
+        {"id": f"cap-{i}", "name": "capture_task", "args": {"title": f"Unique task number {i} alpha"}}
+        for i in range(MAX_LIVE_CAPTURES_PER_SESSION + 3)
+    ]
+    vertex_ws = FakeVertexWebSocket([
+        {"setupComplete": {}},
+        {"serverContent": {"inputTranscription": {"text": "Påminn mig att skicka", "finished": False}}},
+        {"serverContent": {"inputTranscription": {"text": "Påminn mig att skicka fakturan idag", "finished": True}}},
+        {"toolCall": {"functionCalls": fn_calls}},
+    ])
+    client_ws = FakeClientWebSocket([])
+    posted = []
+
+    def fake_capture(**kwargs):
+        posted.append(kwargs["title"])
+        return {"ok": True, "id": f"id-{len(posted)}", "title": kwargs["title"], "detail": "", "category": "todo"}
+
+    async def fake_connect(_uri: str, _token: str):
+        return vertex_ws
+
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
+        principal_key="test:caps",
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        vertex_connector=fake_connect,
+        capture_poster=fake_capture,
+    )
+    run_task = asyncio.create_task(session.run())
+    for _ in range(50):
+        done_count = sum(1 for m in client_ws.sent_json if m.get("type") == "tool_done")
+        if done_count >= len(fn_calls):
+            break
+        await asyncio.sleep(0.02)
+
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
+    await asyncio.wait_for(run_task, timeout=3.0)
+
+    assert len(posted) == MAX_LIVE_CAPTURES_PER_SESSION
+    user_entries = [e for e in session._transcript if e.get("role") == "user"]
+    assert len(user_entries) == 1
+    assert user_entries[0]["text"] == "Påminn mig att skicka fakturan idag"
+
+
+@pytest.mark.asyncio
+async def test_session_bounds_vertex_go_away_resumption_storm():
+    from speech.voice.gemini_live import MAX_VERTEX_RESUMPTIONS
+
+    calls = 0
+
+    async def fake_connect(_uri: str, _token: str):
+        nonlocal calls
+        calls += 1
+        return FakeVertexWebSocket([
+            {"setupComplete": {}},
+            {"sessionResumptionUpdate": {"newHandle": f"h-{calls}", "resumable": True}},
+            {"goAway": {"timeLeft": "0s"}},
+        ])
+
+    client_ws = FakeClientWebSocket([])
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
+        principal_key="test:storm",
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        vertex_connector=fake_connect,
+    )
+    await asyncio.wait_for(session.run(), timeout=3.0)
+    assert calls == MAX_VERTEX_RESUMPTIONS + 1
+    assert any(m.get("type") == "error" and m.get("code") == "vertex_resume_exhausted" for m in client_ws.sent_json)
+
+
+def test_http_and_ws_route_auth_gates_fail_closed(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
+    from hermes_cli.web_routers import audio as audio_router
+
+    assert "/api/audio/gemini-live/status" not in PUBLIC_API_PATHS
+
+    app = FastAPI()
+    app.include_router(audio_router.router)
+    client = TestClient(app)
+
+    # Unauthenticated WS must fail closed with 4401 before accept.
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/api/audio/gemini-live/ws"):
+            pass
+    assert exc_info.value.code == 4401
+
+    # Bad Origin with mocked auth pass must fail closed with 4403 before accept.
+    monkeypatch.setattr(audio_router, "_ws_auth_ok", lambda _ws, allow_internal=False, socket=None: True)
+    monkeypatch.setattr(audio_router, "_ws_request_is_allowed", lambda _ws: False)
+    with pytest.raises(WebSocketDisconnect) as exc_origin:
+        with client.websocket_connect("/api/audio/gemini-live/ws"):
+            pass
+    assert exc_origin.value.code == 4403

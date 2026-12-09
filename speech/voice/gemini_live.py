@@ -73,7 +73,25 @@ _STOCKHOLM_TZ = ZoneInfo("Europe/Stockholm")
 # Track active sessions per principal so a reconnect cleanly tears down any
 # orphaned session instead of double-billing or fighting over audio state.
 _ACTIVE_SESSIONS: Dict[str, "GeminiLiveSession"] = {}
-_ACTIVE_SESSIONS_LOCK = asyncio.Lock()
+_ACTIVE_SESSIONS_LOCKS: Dict[int, asyncio.Lock] = {}
+
+MAX_CONCURRENT_HERMES_ASK = 2
+MAX_LIVE_CAPTURES_PER_SESSION = 10
+MAX_VERTEX_RESUMPTIONS = 5
+
+
+def _get_active_sessions_lock() -> asyncio.Lock:
+    """Return an asyncio.Lock bound to the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    lock = _ACTIVE_SESSIONS_LOCKS.get(key)
+    if lock is None:
+        # Keep the map bounded if many ephemeral loops run in tests.
+        if len(_ACTIVE_SESSIONS_LOCKS) > 16:
+            _ACTIVE_SESSIONS_LOCKS.clear()
+        lock = asyncio.Lock()
+        _ACTIVE_SESSIONS_LOCKS[key] = lock
+    return lock
 
 # Ambient end-of-call commitment detector (conservative on purpose so normal
 # small-talk never spams the Today queue).
@@ -179,6 +197,12 @@ def load_gemini_live_config() -> GeminiLiveConfig:
 
     idle_s = _int_opt("idle_pause_seconds", DEFAULT_IDLE_PAUSE_SECONDS, 15, 1800)
     max_s = _int_opt("max_session_seconds", DEFAULT_MAX_SESSION_SECONDS, 60, 7200)
+    ask_timeout_raw = sec.get("hermes_ask_timeout_seconds")
+    try:
+        ask_timeout = float(ask_timeout_raw) if ask_timeout_raw is not None else DEFAULT_HERMES_ASK_TIMEOUT_SECONDS
+    except (TypeError, ValueError):
+        ask_timeout = DEFAULT_HERMES_ASK_TIMEOUT_SECONDS
+    ask_timeout = max(10.0, min(300.0, ask_timeout))
     companion_url = str(sec.get("companion_url") or os.environ.get("HERMES_COMPANION_URL") or DEFAULT_COMPANION_URL).strip().rstrip("/")
     ambient = bool(sec.get("ambient_extraction", True))
     creds_path = str(sec.get("credentials_path") or "").strip() or None
@@ -193,6 +217,7 @@ def load_gemini_live_config() -> GeminiLiveConfig:
         max_session_seconds=max_s,
         companion_url=companion_url or DEFAULT_COMPANION_URL,
         ambient_extraction=ambient,
+        hermes_ask_timeout_seconds=ask_timeout,
         credentials_path=creds_path,
         project_id=project_id,
     )
@@ -233,7 +258,12 @@ def gemini_live_status() -> Dict[str, Any]:
 
 
 def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home())
+    except Exception:
+        return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
 
 
 def _compact_memory_context(max_chars: int = 1600) -> str:
@@ -359,9 +389,15 @@ def build_setup_message(
     language_hint: Optional[str] = None,
     resumption_handle: Optional[str] = None,
     enable_tools: bool = True,
+    system_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Construct the initial Vertex AI BidiGenerateContent `setup` message."""
     chosen_voice = normalize_voice_name(voice or cfg.voice)
+    instruction_text = (
+        system_instruction
+        if system_instruction is not None
+        else build_system_instruction(language_hint=language_hint)
+    )
     setup: Dict[str, Any] = {
         "model": build_vertex_model_resource(project_id, cfg.location, cfg.model),
         "generationConfig": {
@@ -375,7 +411,7 @@ def build_setup_message(
             },
         },
         "systemInstruction": {
-            "parts": [{"text": build_system_instruction(language_hint=language_hint)}]
+            "parts": [{"text": instruction_text}]
         },
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
@@ -535,6 +571,8 @@ async def run_hermes_delegation(
     recent_transcript: str = "",
     timeout_s: float = DEFAULT_HERMES_ASK_TIMEOUT_SECONDS,
     hermes_bin: Optional[str] = None,
+    profile: Optional[str] = None,
+    hermes_home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Delegate a spoken request to the full Hermes CLI single-query runtime."""
     prompt_body = (request_text or "").strip()
@@ -550,29 +588,43 @@ async def run_hermes_delegation(
     if not os.path.isfile(exe):
         return {"ok": False, "answer": "Hermes CLI binary is unavailable on the host."}
 
+    cmd: List[str] = [exe]
+    if profile and profile.strip() and profile.strip().lower() != "default":
+        cmd.extend(["-p", profile.strip()])
+    cmd.extend(["chat", "-Q", "-q", full_prompt])
+
+    env: Optional[Dict[str, str]] = None
+    if hermes_home is not None:
+        env = dict(os.environ)
+        env["HERMES_HOME"] = str(hermes_home)
+
     proc = await asyncio.create_subprocess_exec(
-        exe,
-        "chat",
-        "-Q",
-        "-q",
-        full_prompt,
+        *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
+    async def _kill_proc() -> None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except Exception:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
     except asyncio.TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        await _kill_proc()
         return {
             "ok": False,
             "answer": "Hermes is still working on that — it took longer than expected. Ask me to check again in a moment.",
         }
     except asyncio.CancelledError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
+        await _kill_proc()
         raise
 
     out = stdout_b.decode("utf-8", errors="replace").strip()
@@ -588,9 +640,11 @@ def extract_ambient_commitments(
 ) -> List[str]:
     """Deterministically pull missed user commitments from a finished call transcript."""
     captured = {re.sub(r"\s+", " ", t.strip().lower()) for t in (already_captured_titles or set()) if t}
-    out: List[str] = []
-    seen: set[str] = set()
-    for entry in transcript:
+    # Iterate newest-first so longer finalized utterances supersede earlier progressive partials,
+    # then reverse at the end to preserve chronological order.
+    candidates: List[str] = []
+    seen: List[str] = []
+    for entry in reversed(transcript):
         if entry.get("role") != "user":
             continue
         text = " ".join(str(entry.get("text") or "").split()).strip()
@@ -599,15 +653,16 @@ def extract_ambient_commitments(
         if not _AMBIENT_COMMITMENT_RE.search(text):
             continue
         norm = text.lower()
-        if norm in seen:
+        if any(s == norm or norm in s or s in norm for s in seen):
             continue
         if any(c and (c in norm or norm in c) for c in captured):
             continue
-        seen.add(norm)
-        out.append(text[:140])
-        if len(out) >= 5:
+        seen.append(norm)
+        candidates.append(text[:140])
+        if len(candidates) >= 5:
             break
-    return out
+    candidates.reverse()
+    return candidates
 
 
 async def _open_vertex_websocket(uri: str, access_token: str):
@@ -643,6 +698,7 @@ class GeminiLiveSession:
         delegation_runner: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
         capture_poster: Callable[..., Dict[str, Any]] = post_ambient_capture,
         memory_recaller: Callable[[str], Dict[str, Any]] = recall_memory_sync,
+        system_instruction_builder: Callable[[Optional[str]], str] = build_system_instruction,
     ) -> None:
         self.client_ws = client_ws
         self.cfg = cfg or load_gemini_live_config()
@@ -656,20 +712,47 @@ class GeminiLiveSession:
         self._delegation_runner = delegation_runner or run_hermes_delegation
         self._capture_poster = capture_poster
         self._memory_recaller = memory_recaller
+        self._system_instruction_builder = system_instruction_builder
 
         self._vertex_ws: Any = None
         self._vertex_send_lock = asyncio.Lock()
         self._client_send_lock = asyncio.Lock()
         self._closed = asyncio.Event()
         self._resumption_handle: Optional[str] = None
+        self._resumption_failures: int = 0
+        self._vertex_connected_at: float = 0.0
         self._tool_tasks: Dict[str, asyncio.Task[Any]] = {}
-        self._transcript: List[Dict[str, str]] = []
+        self._hermes_ask_sem = asyncio.Semaphore(MAX_CONCURRENT_HERMES_ASK)
+        self._transcript: List[Dict[str, Any]] = []
         self._captured_titles: set[str] = set()
+        self._live_capture_count: int = 0
         self._muted: bool = False
         self._started_at: float = time.monotonic()
         self._last_activity_at: float = self._started_at
         self._audio_chunks_in: int = 0
         self._audio_bytes_out: int = 0
+
+    def _record_transcript(self, role: str, text: str, *, finished: bool) -> None:
+        """Coalesce progressive partial transcription chunks for the same speaker turn."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        if self._transcript:
+            last = self._transcript[-1]
+            if last.get("role") == role and not last.get("finished", True):
+                prev = str(last.get("text") or "")
+                # Vertex may send either cumulative prefixes ("Påminn mig" -> "Påminn mig att")
+                # or incremental delta chunks ("Påminn" -> "mig att"). Merge safely either way.
+                if clean.lower().startswith(prev.lower()):
+                    last["text"] = clean
+                elif not prev.lower().endswith(clean.lower()):
+                    sep = "" if (not prev or clean[0] in ".,!?;:") else " "
+                    last["text"] = f"{prev}{sep}{clean}".strip()
+                last["finished"] = bool(finished)
+                return
+        self._transcript.append({"role": role, "text": clean, "finished": bool(finished)})
+        if len(self._transcript) > 200:
+            self._transcript = self._transcript[-200:]
 
     async def _send_client_json(self, payload: Dict[str, Any]) -> None:
         if self._closed.is_set():
@@ -730,12 +813,14 @@ class GeminiLiveSession:
             })
             return False
 
+        instruction_text = await asyncio.to_thread(self._system_instruction_builder, self.language_hint)
         setup_msg = build_setup_message(
             project_id=project_id,
             cfg=self.cfg,
             voice=self.voice,
             language_hint=self.language_hint,
             resumption_handle=self._resumption_handle if resuming else None,
+            system_instruction=instruction_text,
         )
         try:
             await vws.send(json.dumps(setup_msg, ensure_ascii=False))
@@ -763,7 +848,8 @@ class GeminiLiveSession:
             return False
 
         self._vertex_ws = vws
-        self._last_activity_at = time.monotonic()
+        self._vertex_connected_at = time.monotonic()
+        self._last_activity_at = self._vertex_connected_at
         if not resuming:
             await self._send_client_json({
                 "type": "ready",
@@ -799,27 +885,47 @@ class GeminiLiveSession:
             response_payload: Dict[str, Any]
             try:
                 if name == "capture_task":
-                    res = await asyncio.to_thread(
-                        self._capture_poster,
-                        title=str(args.get("title") or ""),
-                        detail=str(args.get("detail") or ""),
-                        due=str(args.get("due") or ""),
-                        category=str(args.get("category") or "todo"),
-                        session_id=self.session_id,
-                        companion_url=self.cfg.companion_url,
-                    )
-                    ok = bool(res.get("ok"))
-                    if ok and res.get("title"):
-                        self._captured_titles.add(str(res["title"]))
-                        await self._send_client_json({
-                            "type": "ambient_captured",
-                            "id": res.get("id", ""),
-                            "title": res.get("title", ""),
-                            "detail": res.get("detail", ""),
-                            "category": res.get("category", "todo"),
-                            "dedup": bool(res.get("dedup", False)),
-                        })
-                    response_payload = res
+                    raw_title = str(args.get("title") or "").strip()
+                    norm_title = re.sub(r"\s+", " ", raw_title.lower())
+                    if self._live_capture_count >= MAX_LIVE_CAPTURES_PER_SESSION:
+                        ok = False
+                        response_payload = {"ok": False, "error": "Session capture limit reached."}
+                    elif norm_title and any(
+                        c and (c == norm_title or c in norm_title or norm_title in c)
+                        for c in (re.sub(r"\s+", " ", t.strip().lower()) for t in self._captured_titles)
+                    ):
+                        ok = True
+                        response_payload = {"ok": True, "dedup": True, "title": raw_title}
+                    else:
+                        # Reserve the slot synchronously before yielding to the worker thread
+                        # so concurrent capture_task bursts cannot bypass the session cap.
+                        self._live_capture_count += 1
+                        if raw_title:
+                            self._captured_titles.add(raw_title)
+                        res = await asyncio.to_thread(
+                            self._capture_poster,
+                            title=raw_title,
+                            detail=str(args.get("detail") or ""),
+                            due=str(args.get("due") or ""),
+                            category=str(args.get("category") or "todo"),
+                            session_id=self.session_id,
+                            companion_url=self.cfg.companion_url,
+                        )
+                        ok = bool(res.get("ok"))
+                        if ok and res.get("title"):
+                            self._captured_titles.add(str(res["title"]))
+                            await self._send_client_json({
+                                "type": "ambient_captured",
+                                "id": res.get("id", ""),
+                                "title": res.get("title", ""),
+                                "detail": res.get("detail", ""),
+                                "category": res.get("category", "todo"),
+                                "dedup": bool(res.get("dedup", False)),
+                            })
+                        elif not ok:
+                            self._live_capture_count = max(0, self._live_capture_count - 1)
+                            self._captured_titles.discard(raw_title)
+                        response_payload = res
                 elif name == "recall_memory":
                     res = await asyncio.to_thread(
                         self._memory_recaller,
@@ -828,11 +934,12 @@ class GeminiLiveSession:
                     ok = bool(res.get("ok"))
                     response_payload = {"summary": res.get("summary", ""), "count": len(res.get("hits") or [])}
                 elif name == "hermes_ask":
-                    res = await self._delegation_runner(
-                        str(args.get("request") or ""),
-                        recent_transcript=self._recent_transcript_text(),
-                        timeout_s=self.cfg.hermes_ask_timeout_seconds,
-                    )
+                    async with self._hermes_ask_sem:
+                        res = await self._delegation_runner(
+                            str(args.get("request") or ""),
+                            recent_transcript=self._recent_transcript_text(),
+                            timeout_s=self.cfg.hermes_ask_timeout_seconds,
+                        )
                     ok = bool(res.get("ok"))
                     response_payload = {"ok": ok, "result": res.get("answer", "")}
                 else:
@@ -902,7 +1009,7 @@ class GeminiLiveSession:
             if isinstance(in_tx, dict) and in_tx.get("text"):
                 txt = str(in_tx["text"])
                 finished = bool(in_tx.get("finished", False))
-                self._transcript.append({"role": "user", "text": txt})
+                self._record_transcript("user", txt, finished=finished)
                 await self._send_client_json({
                     "type": "transcript",
                     "role": "user",
@@ -914,7 +1021,7 @@ class GeminiLiveSession:
             if isinstance(out_tx, dict) and out_tx.get("text"):
                 txt = str(out_tx["text"])
                 finished = bool(out_tx.get("finished", False))
-                self._transcript.append({"role": "assistant", "text": txt})
+                self._record_transcript("assistant", txt, finished=finished)
                 await self._send_client_json({
                     "type": "transcript",
                     "role": "assistant",
@@ -954,6 +1061,29 @@ class GeminiLiveSession:
 
         return False
 
+    async def _try_resume_vertex(self, vws: Any, *, planned: bool) -> bool:
+        """Attempt bounded session resumption with backoff to prevent infinite reconnect storms."""
+        # Reset failure counter if the previous connection stayed healthy for >= 30s.
+        if self._vertex_connected_at and (time.monotonic() - self._vertex_connected_at) >= 30.0:
+            self._resumption_failures = 0
+        self._resumption_failures += 1
+        with contextlib.suppress(Exception):
+            await vws.close()
+        self._vertex_ws = None
+        if self._resumption_failures > MAX_VERTEX_RESUMPTIONS:
+            await self._send_client_json({
+                "type": "error",
+                "code": "vertex_resume_exhausted",
+                "message": "Voice session could not resume after repeated upstream disconnects.",
+            })
+            return False
+        if not planned:
+            delay = min(8.0, 0.5 * (2 ** (self._resumption_failures - 1)))
+            await asyncio.sleep(delay)
+        if self._closed.is_set():
+            return False
+        return await self._connect_vertex(resuming=bool(self._resumption_handle))
+
     async def _pump_vertex_to_client(self) -> None:
         while not self._closed.is_set():
             vws = self._vertex_ws
@@ -969,11 +1099,10 @@ class GeminiLiveSession:
                 if self._resumption_handle:
                     logger.info("Vertex Gemini Live upstream closed; transparently resuming session=%s", self.session_id)
                     await self._send_client_json({"type": "resuming"})
-                    with contextlib.suppress(Exception):
-                        await vws.close()
-                    self._vertex_ws = None
-                    if await self._connect_vertex(resuming=True):
+                    if await self._try_resume_vertex(vws, planned=False):
                         continue
+                    self._closed.set()
+                    break
                 await self._send_client_json({
                     "type": "error",
                     "code": "vertex_disconnected",
@@ -991,10 +1120,7 @@ class GeminiLiveSession:
 
             should_resume = await self._handle_vertex_message(payload)
             if should_resume and not self._closed.is_set():
-                with contextlib.suppress(Exception):
-                    await vws.close()
-                self._vertex_ws = None
-                if not await self._connect_vertex(resuming=bool(self._resumption_handle)):
+                if not await self._try_resume_vertex(vws, planned=True):
                     self._closed.set()
                     break
 
@@ -1052,7 +1178,7 @@ class GeminiLiveSession:
             elif ftype == "text":
                 txt = str(frame.get("text") or "").strip()
                 if txt:
-                    self._transcript.append({"role": "user", "text": txt})
+                    self._record_transcript("user", txt, finished=True)
                     await self._send_vertex_json({
                         "clientContent": {
                             "turns": [{"role": "user", "parts": [{"text": txt}]}],
@@ -1114,7 +1240,8 @@ class GeminiLiveSession:
 
     async def run(self) -> None:
         """Run the full lifecycle of a Gemini Live session until close."""
-        async with _ACTIVE_SESSIONS_LOCK:
+        sessions_lock = _get_active_sessions_lock()
+        async with sessions_lock:
             previous = _ACTIVE_SESSIONS.get(self.principal_key)
             _ACTIVE_SESSIONS[self.principal_key] = self
         if previous is not None and previous is not self:
@@ -1148,7 +1275,7 @@ class GeminiLiveSession:
                 with contextlib.suppress(Exception):
                     await self._vertex_ws.close()
                 self._vertex_ws = None
-            async with _ACTIVE_SESSIONS_LOCK:
+            async with sessions_lock:
                 if _ACTIVE_SESSIONS.get(self.principal_key) is self:
                     _ACTIVE_SESSIONS.pop(self.principal_key, None)
             with contextlib.suppress(Exception):
