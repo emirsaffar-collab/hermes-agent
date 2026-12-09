@@ -17,8 +17,9 @@ import { readKey, writeKey } from './storage'
 // but its storage key follows the active connection. The local connection
 // keeps the BARE key — byte-identical behavior for single-backend users, the
 // same contract as `backendScopeKey` in @hermes/shared — while a remote
-// connection gets `<key>.remote.<encoded baseUrl>.<encoded profile>` by
-// default (the shape `workspaceCwdKey` already established). Gateway-wide
+// connection gets `<key>.remote.<encoded endpoint>.<encoded profile>` by
+// default (the shape `workspaceCwdKey` already established). The endpoint is
+// the dialed baseUrl, except for SSH (`connectionEndpoint`). Gateway-wide
 // mirrors (pins) pass `{ includeProfile: false }` so a profile switch cannot
 // fragment the cache and re-assert a stale copy.
 //
@@ -32,58 +33,56 @@ import { readKey, writeKey } from './storage'
 /** Minimal slice of HermesConnection this module keys on. */
 export interface ConnectionScopeDescriptor {
   baseUrl?: string
+  /** Registry id of the connection ("mini", "192-168-31-91"). */
   connectionId?: null | string
   mode?: 'local' | 'remote'
   profile?: null | string
+  /** The SSH target (`user@host`) of an SSH connection. */
   remoteHost?: null | string
   remoteKind?: 'cloud' | 'ssh' | 'url'
+  /** The configured SSH destination of an SSH connection; `port` is absent for 22. */
+  ssh?: { port?: null | number }
 }
 
-function resolveRemoteGatewayBase(connection: ConnectionScopeDescriptor): string {
-  if (connection.remoteKind === 'ssh' && connection.remoteHost) {
-    return `ssh://${connection.remoteHost}`
-  }
-
-  if (
-    connection.connectionId &&
-    connection.connectionId !== 'local' &&
-    connection.baseUrl &&
-    /^https?:\/\/127\.0\.0\.1:\d+/.test(connection.baseUrl)
-  ) {
-    return `ssh://${connection.connectionId}`
-  }
-
-  return connection.baseUrl || 'remote'
-}
-
-function legacyTunnelSuffix(
+function legacyTunnelSuffixes(
   connection: ConnectionScopeDescriptor | null | undefined,
   includeProfile = true
-): null | string {
-  if (connection?.mode !== 'remote' || !connection.baseUrl) {
-    return null
+): string[] {
+  if (connection?.mode !== 'remote') {
+    return []
   }
 
-  const resolved = resolveRemoteGatewayBase(connection)
+  const resolved = connectionEndpoint(connection)
+  const candidates: string[] = []
 
-  if (resolved === connection.baseUrl) {
-    return null
+  if (connection.remoteKind === 'ssh' && connection.remoteHost) {
+    const legacySshUrl = `ssh://${connection.remoteHost}`
+
+    if (legacySshUrl !== resolved) {
+      candidates.push(legacySshUrl)
+    }
   }
 
-  const base = encodeURIComponent(connection.baseUrl)
-
-  if (!includeProfile) {
-    return `.remote.${base}`
+  if (connection.baseUrl && connection.baseUrl !== resolved) {
+    candidates.push(connection.baseUrl)
   }
 
-  const profile = encodeURIComponent(connection.profile || 'default')
+  return candidates.map(raw => {
+    const base = encodeURIComponent(raw)
 
-  return `.remote.${base}.${profile}`
+    if (!includeProfile) {
+      return `.remote.${base}`
+    }
+
+    const profile = encodeURIComponent(connection.profile || 'default')
+
+    return `.remote.${base}.${profile}`
+  })
 }
 
 export interface ConnectionScopeOptions {
   /**
-   * When false, a remote suffix is `.remote.<baseUrl>` only. Use this for
+   * When false, a remote suffix is `.remote.<endpoint>` only. Use this for
    * gateway-wide mirrors (pins) so a profile switch cannot reload a stale
    * per-profile copy. Defaults to true — session order and other
    * profile-local lists stay isolated.
@@ -101,7 +100,7 @@ export function connectionScopeSuffix(
     return ''
   }
 
-  const base = encodeURIComponent(resolveRemoteGatewayBase(connection))
+  const base = encodeURIComponent(connectionEndpoint(connection))
 
   if (!includeProfile) {
     return `.remote.${base}`
@@ -110,6 +109,52 @@ export function connectionScopeSuffix(
   const profile = encodeURIComponent(connection.profile || 'default')
 
   return `.remote.${base}.${profile}`
+}
+
+/**
+ * The machine a remote scope belongs to. An SSH connection dials a loopback
+ * tunnel on a fresh port every launch, so its baseUrl names nothing stable and
+ * a scope keyed on it rotated every relaunch, stranding that connection's pins
+ * and order (HADESK-478). It is keyed on its registry id plus its SSH target
+ * instead: stable across tunnels, yet new when the connection is re-pointed at
+ * another host. Every other remote keeps its baseUrl, which is its real address.
+ */
+function connectionEndpoint(connection: ConnectionScopeDescriptor): string {
+  const id = connection.connectionId?.trim()
+  const target = sshTargetKey(connection)
+
+  if (connection.remoteKind === 'ssh' && id && target) {
+    return `ssh:${id}:${target}`
+  }
+
+  if (connection.remoteKind === 'ssh' && target) {
+    return `ssh://${target}`
+  }
+
+  if (id && id !== 'local' && connection.baseUrl && /^https?:\/\/127\.0\.0\.1:\d+/.test(connection.baseUrl)) {
+    return `ssh://${id}`
+  }
+
+  return connection.baseUrl || 'remote'
+}
+
+/**
+ * The SSH destination a scope is bound to: `user@host`, plus the configured
+ * SSH port when it is not 22, so re-pointing an entry from box:2222 to
+ * box:2223 is a new machine. Never the local tunnel port, which is fresh every
+ * launch. Port 22 is normalized away upstream, so a default-port key is the
+ * bare target. Empty for a descriptor that names no host.
+ */
+export function sshTargetKey(connection: ConnectionScopeDescriptor | null | undefined): string {
+  const host = connection?.remoteHost?.trim()
+
+  if (!host) {
+    return ''
+  }
+
+  const port = connection?.ssh?.port
+
+  return port && port !== 22 ? `${host}#${port}` : host
 }
 
 interface ScopedEntry<T> {
@@ -160,13 +205,12 @@ function loadEntry<T>(entry: ScopedEntry<T>): T {
   let raw = readKey(targetKey)
 
   if (raw === null) {
-    const legacySuffix = legacyTunnelSuffix(activeConnection, entry.includeProfile)
-
-    if (legacySuffix) {
+    for (const legacySuffix of legacyTunnelSuffixes(activeConnection, entry.includeProfile)) {
       raw = readKey(entry.key + legacySuffix)
 
       if (raw !== null) {
         writeKey(targetKey, raw)
+        break
       }
     }
   }

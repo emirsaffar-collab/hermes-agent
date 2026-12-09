@@ -1333,8 +1333,19 @@ def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
 
 
 def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool = False,
-                                first_ids: Optional[dict] = None, sort_positions: Optional[dict] = None):
-    """Collapse compaction generations so each logical message appears once."""
+                                first_ids: Optional[dict] = None, sort_positions: Optional[dict] = None,
+                                members: Optional[dict] = None):
+    """Collapse compaction generations so each logical message appears once (the protected tail is copied
+    into each generation: same role/content/timestamp, different ``active``/id); prefer the live row, then
+    the newest. The ONE definition every display projection shares. *rows* must be ordered by ``id``.
+
+    *drop_removed*: *rows* also hold the removed rows (``active=0, compacted=0``: rewound, or replaced by a
+    newer copy) and ``compacted``. A message whose newest copy is removed is not shown, so a rewind in a
+    compression child never brings back the parent's copy. Copies share the display key or ``message_uid``
+    (a micro-compaction merge also stands for the rows it absorbed). *first_ids* gets each kept row's id ->
+    its message's first durable row id, a removed copy's included (a carried tail's superseded original):
+    the key no compaction or rotation moves. *members* gets, per logical message (a hidden one included), the
+    ids of every row folded into it."""
     seen: dict[tuple[Any, ...], Any] = {}
     first_id: dict[tuple[Any, ...], int] = {}
     order_id: dict[tuple[Any, ...], int] = {}
@@ -1370,6 +1381,8 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
             continue
         key = key or _display_dedupe_key(holder, row)
         key = _fold_summary_carrier(row, key, uid_key)
+        if members is not None:
+            members.setdefault(key, []).append(row["id"])
         cur = seen.get(key)
         if cur is None or (row["active"], row["id"]) > (cur["active"], cur["id"]):
             seen[key] = row

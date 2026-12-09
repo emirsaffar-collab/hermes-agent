@@ -18,7 +18,8 @@
 import {
   dropPageFoldsCutByTheBoundary,
   dropPageRowsOfStoppedTurns,
-  dropReceiptTurnsThePageHolds
+  dropReceiptTurnsThePageHolds,
+  swapPageRowsCutByTheBoundaryForLiveCopy
 } from '@/app/chat/transcript-receipt-turns'
 import {
   committedFoldsOfLocalTurn,
@@ -98,7 +99,9 @@ export function transcriptBackfillAvailable(
  */
 function retiredOptimisticUserIndices(existing: ChatMessage[], olderPage: ChatMessage[]): Set<number> {
   const storedSubmissions = new Set(
-    olderPage.flatMap(message => (message.role === 'user' && message.submissionId ? [`user-${message.submissionId}`] : []))
+    olderPage.flatMap(message =>
+      message.role === 'user' && message.submissionId ? [`user-${message.submissionId}`] : []
+    )
   )
   const retired = new Set<number>()
 
@@ -603,12 +606,15 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
     return pending
   }
 
+  // A turn longer than the page: its live bubbles replace the page's partial copy.
+  const cut = swapPageRowsCutByTheBoundaryForLiveCopy(receiptDrop.window, refreshedTail)
+
   const rawPreviousTrailing = place(
-    receiptDrop.window.filter(message => !anchorNotice(message)),
+    cut.window.filter(message => !anchorNotice(message)),
     false
   )
 
-  const freshRows = dropPageRowsOfStoppedTurns(previous, dropPageFoldsCutByTheBoundary(previous, refreshedTail))
+  const freshRows = dropPageRowsOfStoppedTurns(previous, dropPageFoldsCutByTheBoundary(previous, cut.page))
   const refreshedTrailing = place(freshRows, true)
 
   const stored = [...byRowId.entries()]

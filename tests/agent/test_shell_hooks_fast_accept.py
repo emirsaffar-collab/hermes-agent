@@ -484,7 +484,7 @@ def test_parent_session_id_reaches_shell_hook_via_all_production_dispatch_paths(
 
 def test_code_kernel_cell_authority_propagates_parent_session_id(monkeypatch):
     """execute_code session kernel RPC forwards parent_session_id into handle_function_call."""
-    import model_tools
+    import tools.calls as tool_calls
     from tools.code_kernel import CellAuthority
 
     seen = {}
@@ -495,7 +495,7 @@ def test_code_kernel_cell_authority_propagates_parent_session_id(monkeypatch):
         seen.update(kwargs)
         return '{"ok": true}'
 
-    monkeypatch.setattr(model_tools, "handle_function_call", fake_handle)
+    monkeypatch.setattr(tool_calls, "handle_function_call", fake_handle)
     auth = CellAuthority(
         "task-k",
         session_id="child-k",

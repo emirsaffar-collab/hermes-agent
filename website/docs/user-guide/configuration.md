@@ -677,6 +677,8 @@ VERCEL_OIDC_TOKEN="$(vc project token)" hermes chat
 
 OIDC tokens are short-lived and should not be used as the documented deployment path.
 
+**Multiple profiles:** when one Hermes process serves several profiles (a multi-profile gateway), each profile's sandboxes run on that profile's own `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_TEAM_ID`, so every such profile must set all three in its own secret scope: its `.env`, or the secret source it is configured with. A profile without them gets no Vercel sandbox; it never falls back to another profile's credentials, and `VERCEL_OIDC_TOKEN` works only for a single-profile Hermes. `hermes doctor` and `hermes status --full` report what that gateway's backend will do for the profile: they read its own secret scope as the gateway does (blank values count as unset; for the default profile, the environment you run them in stands in for the gateway's own, so credentials set only in the gateway's service environment show as missing), skip a profile the gateway does not serve (`gateway.standalone: true`, parked, or run elsewhere by a plugin), and warn instead of failing when the default profile's `config.yaml` cannot be read.
+
 **Image:** `terminal.vercel_image` picks the container image for fresh sandboxes: a [Vercel managed image](https://vercel.com/docs/sandbox/concepts/images) such as `vercel/sandbox/universal:latest` (the default: Ubuntu, Node.js 24, Python 3.14), `vercel/sandbox/node:26` or `vercel/sandbox/python:3.14`, or a repository from your project's Vercel Container Registry (a bare name resolves to `latest`; a tag or digest pins it). The older `terminal.vercel_runtime` presets (`node24`, `node22`, `python3.13`) are [deprecated by Vercel](https://vercel.com/docs/sandbox/concepts/runtimes); a pinned runtime still works and overrides the image, but the two cannot be combined. Snapshot restores carry their own filesystem and send neither.
 
 **Persistence:** When `container_persistent: true`, Hermes snapshots the sandbox filesystem during cleanup and restores a later sandbox for the same task from that snapshot. Snapshot contents can include Hermes-synced credentials, skills, and cache files that were copied into the sandbox. This preserves filesystem state only; it does not preserve live sandbox identity, PID space, shell state, or running background processes.
@@ -684,6 +686,8 @@ OIDC tokens are short-lived and should not be used as the documented deployment 
 **Background commands:** `terminal(background=true)` uses Hermes' generic non-local background process flow. You can spawn, poll, wait, view logs, and kill processes through the normal process tool while the sandbox is alive. Hermes does not provide native Vercel detached-process recovery after cleanup or restart.
 
 **Disk sizing:** Vercel Sandbox does not currently support Hermes' `container_disk` resource knob. Leave `container_disk` unset or at the shared default `51200`; non-default values fail diagnostics and backend creation instead of being silently ignored.
+
+**CPU and memory:** Vercel fixes memory at 2048 MB per vCPU, so `container_cpu` sizes the sandbox, rounded down to a count Vercel offers (1 or an even number, at most 32; at least 1), and `container_memory` applies only when `container_cpu` is `0`.
 
 ### Singularity/Apptainer Backend
 
@@ -1224,7 +1228,7 @@ compression:
   enabled: true
   threshold: 0.50
 ```
-Uses your main provider and main model. Override per-task (e.g. `auxiliary.compression.provider: openrouter` + `model: google/gemini-2.5-flash`) if you want compression on a cheaper model than your main chat model.
+Uses your main provider and main model. Override per-task (e.g. `auxiliary.compression.provider: openrouter` + `model: google/gemini-3.5-flash-lite`) if you want compression on a cheaper model than your main chat model.
 
 **Force a specific provider** (OAuth or API-key based):
 ```yaml
@@ -1798,7 +1802,7 @@ auxiliary:
   # Image analysis (vision_analyze tool + browser screenshots)
   vision:
     provider: "auto"           # "auto", "openrouter", "nous", "codex", "main", etc.
-    model: ""                  # e.g. "openai/gpt-4o", "google/gemini-2.5-flash"
+    model: ""                  # e.g. "openai/gpt-4o", "google/gemini-3.5-flash-lite"
     base_url: ""               # Custom OpenAI-compatible endpoint (overrides provider)
     api_key: ""                # API key for base_url (OPENAI_API_KEY fallback: OpenAI hosts only)
     timeout: 120               # seconds — LLM API call timeout; vision payloads need generous timeout
@@ -1834,7 +1838,7 @@ auxiliary:
     #   - provider: nous
     #     model: deepseek/deepseek-chat
     #   - provider: openrouter
-    #     model: google/gemini-2.5-flash
+    #     model: google/gemini-3.5-flash-lite
     #     base_url: ""
     #     api_key: ""
     # max_concurrency: 2       # Optional: cap simultaneous compression LLM calls so
@@ -1903,7 +1907,7 @@ auxiliary:
       - provider: nous
         model: deepseek/deepseek-chat
       - provider: openrouter
-        model: google/gemini-2.5-flash
+        model: google/gemini-3.5-flash-lite
 ```
 
 When the primary auxiliary provider (`openrouter` / `openai/gpt-4o-mini`) returns a rate-limit, connection timeout, or payment-required error, Hermes walks the `fallback_chain` in order. It skips entries whose provider matches the already-failed provider, and tries each remaining entry until one succeeds or the chain is exhausted. If all fallbacks fail, Hermes falls back to the main agent model as a final safety net.
@@ -2034,7 +2038,7 @@ auxiliary:
 auxiliary:
   vision:
     provider: "openrouter"
-    model: "openai/gpt-4o"      # or "google/gemini-2.5-flash", etc.
+    model: "openai/gpt-4o"      # or "google/gemini-3.5-flash-lite", etc.
 ```
 
 **Using Codex OAuth** (ChatGPT Pro/Plus account — no API key needed):

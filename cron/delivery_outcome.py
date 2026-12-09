@@ -119,6 +119,9 @@ def _terminal(execution_id: str, job_id: Optional[str] = None) -> Optional[tuple
 
     row = get_status(str(execution_id))
     if row and row["status"] in _LEDGER_OUTCOME:
+        from cron.bot_chat_legacy import parked_execution
+        if row["status"] == "delivered" and parked_execution(str(execution_id)):
+            return None  # a parked Bot Chat send reached nobody yet; its hand-off settles the run
         delivery_error = None
         if row["status"] in ("failed", "unknown"):
             delivery_error = str(row.get("error") or f"delivery {row['status']}")

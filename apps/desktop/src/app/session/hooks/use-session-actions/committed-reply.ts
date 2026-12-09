@@ -28,11 +28,51 @@ export function replyAfterLastTool(message: ChatMessage): string {
   return chatMessageText({ ...message, parts: message.parts.slice(lastTool + 1) })
 }
 
+/** Text of the response that follows a folded tool round, not the commentary before it. */
+export function lastFoldedResponseText(message: ChatMessage): string {
+  let afterTool = false
+  let text = ''
+
+  for (const part of message.parts) {
+    if (part.type === 'tool-call') {
+      afterTool = true
+      text = ''
+
+      continue
+    }
+
+    if (afterTool && part.type === 'text') {
+      text = textWithoutReferenceLines(part.text).trim()
+    }
+  }
+
+  return afterTool ? text : ''
+}
+
 const spokenText = (message: ChatMessage) =>
   message.parts
     .flatMap(part => (part.type === 'text' ? [part.text] : []))
     .join(' ')
     .replace(/\s+/g, ' ')
+
+/**
+ * The part of a committed bubble a live row is held to. A live row that opens
+ * on a tool call began where a seal (interim narration) cut the turn, while
+ * history folds narration, tools and answer into one bubble: read that bubble
+ * from the same call on (call ids are unique to the turn). Null when the
+ * bubble does not hold that call.
+ */
+function committedFrom(message: ChatMessage, live: ChatMessage): ChatMessage | null {
+  const opening = live.parts[0]
+
+  if (opening?.type !== 'tool-call') {
+    return message
+  }
+
+  const at = message.parts.findIndex(part => part.type === 'tool-call' && part.toolCallId === opening.toolCallId)
+
+  return opening.toolCallId && at >= 0 ? { ...message, parts: message.parts.slice(at) } : null
+}
 
 /**
  * Whether a committed bubble already holds the reply a stale live snapshot was
@@ -85,35 +125,12 @@ export function pageReplyCommittingLiveRow(
 
   const said = spokenText(live).trim()
 
-  return page.findIndex(
-    (message, index) =>
-      index > pagePrompt &&
-      message.role === 'assistant' &&
-      committedNew(message) &&
-      committedReplyCovers(message, said) &&
-      extendsBetweenWords(spokenText(message).trim(), said)
-  )
-}
+  return page.findIndex((message, index) => {
+    const stored =
+      index > pagePrompt && message.role === 'assistant' && committedNew(message) ? committedFrom(message, live) : null
 
-/** Text of the response that follows a folded tool round, not the commentary before it. */
-export function lastFoldedResponseText(message: ChatMessage): string {
-  let afterTool = false
-  let text = ''
-
-  for (const part of message.parts) {
-    if (part.type === 'tool-call') {
-      afterTool = true
-      text = ''
-
-      continue
-    }
-
-    if (afterTool && part.type === 'text') {
-      text = textWithoutReferenceLines(part.text).trim()
-    }
-  }
-
-  return afterTool ? text : ''
+    return stored !== null && committedReplyCovers(stored, said) && extendsBetweenWords(spokenText(stored).trim(), said)
+  })
 }
 
 const toolCallIdsOf = (message: ChatMessage) =>
@@ -190,6 +207,12 @@ const foldCarriesText = (fold: ChatMessage, text: string) =>
  * segment, #119540) or as the final answer, equal or extended (#118670). This
  * holds with a partial or missing completion receipt, where full-bubble
  * equality sees neither.
+ *
+ * A still-streaming bubble with tool calls is that occurrence only through its
+ * answer after the tools: a fold that committed that response (equal or
+ * extended) proves the tools before it finished. A reconnect resume can land
+ * the committed reply ahead of the turn's `message.complete`, and keeping the
+ * live bubble then drew the answer twice until the next refresh.
  */
 export function durableFoldCoversLiveResponse(folds: ChatMessage[], live: ChatMessage): boolean {
   const liveToolIds = toolCallIdsOf(live)
@@ -197,7 +220,7 @@ export function durableFoldCoversLiveResponse(folds: ChatMessage[], live: ChatMe
   const sealed =
     live.pending !== true || live.interim === true || folds.some(fold => fold.durableComplete === true)
 
-  if (!folds.length || (liveToolIds.length && (!sealed || liveToolIds.some(id => !id)))) {
+  if (!folds.length || liveToolIds.some(id => !id)) {
     return false
   }
 
