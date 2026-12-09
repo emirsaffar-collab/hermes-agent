@@ -432,6 +432,23 @@ def _deterministic_capture_id(session_id: str, title: str) -> str:
     return f"voice-{digest}"
 
 
+def _load_companion_kiosk_token(hermes_home: Optional[Path] = None) -> str:
+    """Load COMPANION_KIOSK_TOKEN from env or ~/.hermes/.env (never log its value)."""
+    tok = os.environ.get("COMPANION_KIOSK_TOKEN", "").strip()
+    if tok:
+        return tok
+    env_path = (hermes_home or _hermes_home()) / ".env"
+    if env_path.is_file():
+        try:
+            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if s.startswith("COMPANION_KIOSK_TOKEN="):
+                    return s.split("=", 1)[1].strip().strip("'\"")
+        except OSError:
+            pass
+    return ""
+
+
 def post_ambient_capture(
     *,
     title: str,
@@ -441,6 +458,7 @@ def post_ambient_capture(
     session_id: str = "",
     source: str = "hermes-voice-live",
     companion_url: str = DEFAULT_COMPANION_URL,
+    kiosk_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send an ambient task/note to Hermes Companion (:8477) -> Today queue."""
     clean_title = (title or "").strip()[:140]
@@ -468,10 +486,14 @@ def post_ambient_capture(
         "created_at": int(time.time() * 1000),
     }
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = kiosk_token if kiosk_token is not None else _load_companion_kiosk_token()
+    if token:
+        headers["X-Companion-Token"] = token
     req = urllib.request.Request(
         f"{companion_url.rstrip('/')}/api/incoming/capture",
         data=data,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:

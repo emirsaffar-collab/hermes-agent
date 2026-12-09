@@ -441,3 +441,42 @@ def test_http_and_ws_route_auth_gates_fail_closed(monkeypatch):
         with client.websocket_connect("/api/audio/gemini-live/ws"):
             pass
     assert exc_origin.value.code == 4403
+
+
+def test_post_ambient_capture_attaches_companion_kiosk_token(tmp_path, monkeypatch):
+    from speech.voice import gemini_live as gl
+
+    env_file = tmp_path / ".env"
+    env_file.write_text('COMPANION_KIOSK_TOKEN="test-kiosk-tok-123"\n', encoding="utf-8")
+    monkeypatch.delenv("COMPANION_KIOSK_TOKEN", raising=False)
+    monkeypatch.setattr(gl, "_hermes_home", lambda: tmp_path)
+
+    captured = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return b'{"ok": true, "synced_id": "voice-abc", "dedup": false}'
+
+    def _fake_urlopen(req, timeout=5):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp()
+
+    monkeypatch.setattr(gl.urllib.request, "urlopen", _fake_urlopen)
+    res = gl.post_ambient_capture(
+        title="Ring revisorn",
+        detail="Stäm av moms",
+        due="imorgon",
+        session_id="sess-9",
+        companion_url="http://127.0.0.1:8477",
+    )
+    assert res["ok"] is True
+    assert captured["url"] == "http://127.0.0.1:8477/api/incoming/capture"
+    assert captured["headers"].get("x-companion-token") == "test-kiosk-tok-123"
+    assert captured["body"]["channel"] == "lugn_capture"
+    assert "Ring revisorn" in captured["body"]["text"]
