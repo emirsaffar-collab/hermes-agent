@@ -18,6 +18,69 @@ from agent.turn_preflight import PreflightGateVerdict, run_preflight_compression
 logger = logging.getLogger("agent.conversation_loop")
 
 
+def _effective_turn_rotation_cap(
+    agent: Any,
+    max_compression_attempts: int | None,
+    *,
+    productive: bool | None = None,
+) -> tuple[int, bool]:
+    """Return ``(effective_cap, is_productive)`` for per-turn compaction rotations.
+
+    Stalled/repeating turns stay capped at ``base = max(3, max_compression_attempts)``
+    (default 3). Turns actively making verified productive tool progress get a higher
+    bounded ceiling (``base * 3``, default 9) so legitimate multi-step work is not
+    silently truncated at 3 rotations while runaway loops remain bounded.
+    """
+    base_cap = max(3, int(max_compression_attempts or 3))
+    if productive is None:
+        _tg = getattr(agent, "_tool_guardrails", None)
+        _fn = getattr(_tg, "is_making_productive_progress", None)
+        if callable(_fn):
+            try:
+                productive = bool(_fn())
+            except Exception:
+                productive = False
+        else:
+            productive = False
+    return (base_cap * 3 if productive else base_cap), bool(productive)
+
+
+def _apply_compaction_rotation_cap(
+    agent: Any,
+    *,
+    max_compression_attempts: int,
+    productive: bool,
+    phase: str,
+) -> bool:
+    """Increment per-turn rotation count and clamp budget only when the effective cap is hit."""
+    rotations = int(getattr(agent, "_turn_compaction_rotations", 0) or 0) + 1
+    agent._turn_compaction_rotations = rotations
+    cap, is_productive = _effective_turn_rotation_cap(
+        agent, max_compression_attempts, productive=productive
+    )
+    if rotations >= cap:
+        agent._compaction_rotation_clamped = True
+        budget = getattr(agent, "iteration_budget", None)
+        old_max = getattr(budget, "max_total", None) if budget is not None else None
+        if budget is not None and getattr(budget, "remaining", 0) > 4:
+            new_max = budget.used + 4
+            with suppress(Exception):
+                budget.max_total = new_max
+            logger.warning(
+                "Compaction rotation cap reached in %s (%d/%d, productive=%s) — "
+                "clamping iteration_budget.max_total from %s to %s (+4 wrap-up calls)",
+                phase, rotations, cap, is_productive, old_max, new_max,
+            )
+        else:
+            logger.warning(
+                "Compaction rotation cap reached in %s (%d/%d, productive=%s) — "
+                "disabling further mid-turn rotations",
+                phase, rotations, cap, is_productive,
+            )
+        return True
+    return False
+
+
 def run_preflight_gate(
     agent: Any, *, request_pressure_tokens: Any, _moa_prepared_request: Any,
     pending_moa_prepared_request: Any, messages: Any, system_message: Any, user_message: Any,
@@ -99,6 +162,7 @@ def run_preflight_gate(
             f"{request_pressure_tokens:,}",
         )
     _pre_gate_sid = getattr(agent, "session_id", None)
+    _, _pre_gate_productive = _effective_turn_rotation_cap(agent, max_compression_attempts)
     _res = run_preflight_compression(
         agent, v, compressor=_compressor, request_pressure_tokens=request_pressure_tokens,
         provider_overflow_preflight=_provider_overflow_preflight,
@@ -114,15 +178,13 @@ def run_preflight_gate(
     if _was_force_rotate and getattr(agent, "_rotated_to_child_session", False):
         _res.compression_attempts = 0
     elif getattr(agent, "session_id", None) != _pre_gate_sid:
-        _rotations = int(getattr(agent, "_turn_compaction_rotations", 0) or 0) + 1
-        agent._turn_compaction_rotations = _rotations
-        _max_turn_rotations = max(3, int(max_compression_attempts or 3))
-        if _rotations >= _max_turn_rotations:
+        if _apply_compaction_rotation_cap(
+            agent,
+            max_compression_attempts=max_compression_attempts,
+            productive=_pre_gate_productive,
+            phase="preflight",
+        ):
             _res.compression_attempts = max_compression_attempts
-            _budget = getattr(agent, "iteration_budget", None)
-            if _budget is not None and getattr(_budget, "remaining", 0) > 4:
-                with suppress(Exception):
-                    _budget.max_total = _budget.used + 4
         else:
             _res.compression_attempts = 0
     return _res

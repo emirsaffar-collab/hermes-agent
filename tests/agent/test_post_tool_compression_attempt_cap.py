@@ -237,4 +237,124 @@ class TestPostToolCompressionAttemptCap:
 
         assert len(rotated_sids) == agent.max_compression_attempts
         assert agent._turn_compaction_rotations == agent.max_compression_attempts
+        assert agent._compaction_rotation_clamped is True
+
+    def test_productive_progress_allows_rotations_past_base_cap_up_to_bounded_ceiling(self, agent, caplog):
+        """Distinct productive tool calls must not be aborted at rotation #3, while still
+        respecting the bounded productive ceiling (base * 3 = 9) with an explicit warning
+        and annotated exit reason."""
+        import logging
+
+        agent.max_iterations = 40
+
+        def _distinct_tool_response(idx: int):
+            msg = SimpleNamespace(
+                content=f"step {idx}",
+                reasoning_content=None,
+                reasoning=None,
+                tool_calls=[
+                    SimpleNamespace(
+                        id=f"call_prod_{idx}",
+                        type="function",
+                        function=SimpleNamespace(
+                            name="web_search",
+                            arguments=json.dumps({"query": f"distinct_topic_{idx}"}),
+                        ),
+                    )
+                ],
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")],
+                model="test/model",
+                usage=None,
+            )
+
+        # 5 distinct productive tool calls + stop: must complete all 5 without clamping!
+        responses = [_distinct_tool_response(i) for i in range(5)] + [_stop_response()]
+        agent.client.chat.completions.create.side_effect = responses
+        rotated_sids = []
+
+        def _fake_rotating_compress(messages, system_message, **_kwargs):
+            new_sid = f"prod_seg_{len(rotated_sids) + 1}"
+            agent.session_id = new_sid
+            rotated_sids.append(new_sid)
+            return messages, "compressed prompt"
+
+        with (
+            patch.object(agent, "_compress_context", side_effect=_fake_rotating_compress),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch(
+                "tools.calls.handle_function_call",
+                lambda name, args, task_id=None, **kwargs: json.dumps({"ok": True, "q": args.get("query")}),
+            ),
+        ):
+            res = agent.run_conversation("legitimate multi-file merge work")
+
+        assert res["completed"] is True
+        assert len(rotated_sids) == 5
+        assert agent._turn_compaction_rotations == 5
+        assert agent._compaction_rotation_clamped is False
+
+        # Negative polarity on productive ceiling: 25 rotating productive calls STILL cap at 9
+        # and log an explicit warning + annotate turn_exit_reason with compaction_rotation_cap=9.
+        agent.client.chat.completions.create.side_effect = [
+            _distinct_tool_response(100 + i) for i in range(25)
+        ] + [_stop_response()]
+        rotated_sids_cap = []
+
+        def _fake_rotating_compress_cap(messages, system_message, **_kwargs):
+            new_sid = f"prod_cap_seg_{len(rotated_sids_cap) + 1}"
+            agent.session_id = new_sid
+            rotated_sids_cap.append(new_sid)
+            return messages, "compressed prompt"
+
+        with (
+            caplog.at_level(logging.WARNING, logger="agent.conversation_loop"),
+            patch.object(agent, "_compress_context", side_effect=_fake_rotating_compress_cap),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch(
+                "tools.calls.handle_function_call",
+                lambda name, args, task_id=None, **kwargs: json.dumps({"ok": True, "q": args.get("query")}),
+            ),
+        ):
+            res_cap = agent.run_conversation("extremely long productive work hitting bounded cap")
+
+        assert len(rotated_sids_cap) == agent.max_compression_attempts * 3
+        assert agent._turn_compaction_rotations == agent.max_compression_attempts * 3
+        assert agent._compaction_rotation_clamped is True
+        assert "compaction_rotation_cap=9" in str(res_cap.get("turn_exit_reason", ""))
+        assert str(res_cap.get("turn_exit_reason", "")).startswith("max_iterations_reached(")
+        assert any("Compaction rotation cap reached" in r.message for r in caplog.records)
+
+    def test_shallow_repeat_antithrash_active_at_0095_threshold(self):
+        """0.095 * 1,048,576 = 99,614 tokens must NOT silently disable shallow_repeat anti-thrash."""
+        from agent.context_compressor import ContextCompressor
+
+        cc = ContextCompressor(model="google/gemini-4-neon", threshold_percent=0.095, quiet_mode=True)
+        cc.context_length = 1_048_576
+        cc.threshold_tokens = 99_614  # 386 tokens below 100_000
+
+        # Compaction #1 lands at 96,000 (< 99,614, within top 5% shallow band >= 94,634)
+        cc._verify_compaction_cleared_threshold = True
+        cc.update_from_response({"prompt_tokens": 96_000})
+        assert cc._ineffective_compression_count == 0
+
+        # Compaction #2 lands shallow again at 96,500 -> strike 1
+        cc._verify_compaction_cleared_threshold = True
+        cc.update_from_response({"prompt_tokens": 96_500})
+        assert cc._ineffective_compression_count == 1
+
+        # Compaction #3 lands shallow again at 97,000 -> strike 2 trips anti-thrash breaker
+        cc._verify_compaction_cleared_threshold = True
+        cc.update_from_response({"prompt_tokens": 97_000})
+        assert cc._ineffective_compression_count == 2
+        assert cc._tripped() is True
+        should_now, reason = cc.should_compress_info(130_000)
+        assert should_now is False
+        assert reason == "ineffective"
+
 

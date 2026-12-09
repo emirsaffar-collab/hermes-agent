@@ -289,7 +289,7 @@ def record_response_usage(
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
     _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
-    if _loop_mod()._should_rearm_compression_budget(
+    if not getattr(agent, "_compaction_rotation_clamped", False) and _loop_mod()._should_rearm_compression_budget(
         compression_attempts, completed_compaction_pending=_completed_compaction_pending,
         prompt_tokens=usage_dict["prompt_tokens"], threshold_tokens=_compression_threshold,
     ):
