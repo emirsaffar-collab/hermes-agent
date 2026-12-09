@@ -1170,7 +1170,14 @@ _SQLITE_LIVE_DATA_EXTENSIONS = frozenset({
 # (e.g. `chmod +x`, `chmod a=rx`, `chmod 755`, `chmod --reference=...`), closing the
 # TOCTOU window where a pre-existing 0644 oversized data file is made executable before exec.
 _CHMOD_EXEC_RE = re.compile(
-    r"\bchmod\s+(?:-[a-zA-Z]+\s+)*(?:--\s+)?(?:--reference(?:=|\s)|[ugoas,]*[+=][rwxXst,]*[xX]|0?[0-7]{0,2}[1357][0-7]{0,2}(?:\s|$))"
+    r"\bchmod\s+"
+    r"(?:(?:-[a-zA-Z]+|--(?!reference(?:=|\s))[a-zA-Z-]+(?:=\S+)?)\s+)*"
+    r"(?:--\s+)?"
+    r"(?:"
+    r"--reference(?:=|\s)"
+    r"|(?:[ugoas]*(?:[+=-][rwxXstugo]*)+,)*[ugoas]*(?:[+=-][rwxXstugo]*)*[+=][rwxXstugo]*[xX](?:\S*)(?:\s|$)"
+    r"|0?[0-7]{0,2}[1357][0-7]{0,2}(?:\s|$)"
+    r")"
 )
 
 
