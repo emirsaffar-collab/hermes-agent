@@ -204,3 +204,46 @@ def test_remote_oversized_data_file_skips_unless_shebang(tmp_path):
         read_remote_script=lambda p: ("\ufeff#!/bin/sh\n" + big) if p.endswith("huge_cache.json") else None,
     )
     assert unsafe is True and refusal is not None
+
+
+def test_small_executable_shebangless_data_file_still_blocked(tmp_path):
+    """A chmod +x, shebang-less data file <= 1 MiB at depth >= 1 MUST still be scanned (ENOEXEC)."""
+    payload = tmp_path / "exec.log"
+    payload.write_text("hermes gateway restart\n", encoding="utf-8")
+    payload.chmod(0o755)
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(f"#!/bin/sh\n{payload}\n", encoding="utf-8")
+    unsafe, refusal = scan_gateway_lifecycle(f"sh {wrapper}", cwd=str(tmp_path))
+    assert unsafe is True and refusal is None
+
+
+def test_depth1_chmod_plus_x_then_exec_oversized_data_file_refuses(tmp_path):
+    """A depth-1 script granting +x before executing an oversized 0644 data file must fail closed."""
+    late = tmp_path / "late_exec.json"
+    late.write_text("hermes gateway restart\n" + ("x" * (1024 * 1024 + 4096)), encoding="utf-8")
+    late.chmod(0o644)
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(f"#!/bin/sh\nchmod +x {late} && {late}\n", encoding="utf-8")
+    unsafe, refusal = scan_gateway_lifecycle(f"sh {wrapper}", cwd=str(tmp_path))
+    assert unsafe is True and refusal is not None
+
+
+def test_depth1_chmod_644_still_skips_oversized_data_file(tmp_path):
+    """Non-exec chmod (e.g. 644/600) must not disable the oversized data-file skip."""
+    cache = tmp_path / "big_cache.json"
+    cache.write_text('{"k": "' + ("x" * (1024 * 1024 + 4096)) + '"}\n', encoding="utf-8")
+    cache.chmod(0o644)
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(f"#!/bin/sh\nchmod 644 {cache}\n{cache}\n", encoding="utf-8")
+    assert scan_gateway_lifecycle(f"sh {wrapper}", cwd=str(tmp_path)) == (False, None)
+
+
+def test_sqlite_db_wal_and_shm_sidecars_skip_cleanly(tmp_path):
+    """Oversized SQLite .db-wal / .db-shm sidecar paths skip cleanly at depth >= 1."""
+    wal = tmp_path / "state.db-wal"
+    shm = tmp_path / "state.db-shm"
+    wal.write_bytes(b"\x37\x7f\x06\x82" + b"x" * (1024 * 1024 + 4096))
+    shm.write_bytes(b"y" * (1024 * 1024 + 4096))
+    wrapper = tmp_path / "inspect.sh"
+    wrapper.write_text(f"#!/bin/sh\n{wal}\n{shm}\n", encoding="utf-8")
+    assert scan_gateway_lifecycle(f"sh {wrapper}", cwd=str(tmp_path)) == (False, None)

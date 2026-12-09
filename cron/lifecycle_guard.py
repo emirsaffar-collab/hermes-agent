@@ -1152,13 +1152,26 @@ _NON_SCRIPT_DATA_EXTENSIONS = frozenset({
     ".md", ".markdown", ".txt", ".rst", ".adoc",
     ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg",
     ".csv", ".tsv", ".xml", ".html", ".htm", ".svg", ".log",
-    ".db", ".sqlite", ".sqlite3", ".wal", ".shm",
+    ".db", ".db-wal", ".db-shm",
+    ".sqlite", ".sqlite-wal", ".sqlite-shm",
+    ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+    ".wal", ".shm",
     ".xlsx", ".xls", ".pdf", ".parquet", ".png", ".jpg", ".zip", ".gz",
 })
 
 _SQLITE_LIVE_DATA_EXTENSIONS = frozenset({
-    ".db", ".sqlite", ".sqlite3", ".wal", ".shm",
+    ".db", ".db-wal", ".db-shm",
+    ".sqlite", ".sqlite-wal", ".sqlite-shm",
+    ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+    ".wal", ".shm",
 })
+
+# Matches `chmod` invocations in the same script that can grant an execute bit at runtime
+# (e.g. `chmod +x`, `chmod a=rx`, `chmod 755`, `chmod --reference=...`), closing the
+# TOCTOU window where a pre-existing 0644 oversized data file is made executable before exec.
+_CHMOD_EXEC_RE = re.compile(
+    r"\bchmod\s+(?:-[a-zA-Z]+\s+)*(?:--\s+)?(?:--reference(?:=|\s)|[ugoas,]*[+=][rwxXst,]*[xX]|0?[0-7]{0,2}[1357][0-7]{0,2}(?:\s|$))"
+)
 
 
 def _references_at_with_kind(
@@ -1554,6 +1567,7 @@ def _contains_unsafe_gateway_action(
     # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
+    command_grants_exec = bool(_CHMOD_EXEC_RE.search(command))
     for script_path, candidate_executed, shell_invoked in _walk_candidates(command, walk_command, cwd, executed):
         if _scan_written_bodies(written.pop(_resolve_lenient(script_path), []), recurse, cwd, candidate_executed):
             return True
@@ -1576,11 +1590,13 @@ def _contains_unsafe_gateway_action(
         visited.add(resolved)
         # Never read more than the walk can still afford to tokenize; a file larger than the
         # remainder fails closed exactly like an oversized one. Non-executable data files
-        # (JSON/JSONL/MD/CSV/DB/log/etc.) that are neither shell-invoked nor executed at depth 0
-        # skip the size fail-closed check inside `_read_referenced_script` (after cloud-path,
-        # regular-file, execute-bit, and `#!` shebang checks).
+        # (JSON/JSONL/MD/CSV/DB/log/etc.) that are neither shell-invoked, executed at depth 0,
+        # nor preceded by an exec-granting `chmod` in this script skip the read/size cap inside
+        # `_read_referenced_script` (after cloud-path, regular-file, execute-bit, and `#!` checks)
+        # and `_sanitize_remote_script_text`.
         skip_non_exec_data = (
             not shell_invoked
+            and not command_grants_exec
             and (depth >= 1 or not candidate_executed)
             and script_path.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
             and resolved.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
@@ -1615,17 +1631,6 @@ def _contains_unsafe_gateway_action(
                     )
                 continue
         if not script_text:
-            continue
-        # Non-executable documentation/data files referenced inside another script (depth >= 1)
-        # are not POSIX shell scripts unless explicitly passed to a shell (`bash`/`source`/`.`),
-        # carrying a `#!` shebang, or symlinked to a non-data extension.
-        if (
-            depth >= 1
-            and not shell_invoked
-            and script_path.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
-            and resolved.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
-            and not script_text.lstrip("\ufeff").startswith("#!")
-        ):
             continue
         # Relative references inside a script resolve against that script's directory, not the cwd.
         if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, candidate_executed):
