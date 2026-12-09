@@ -1152,6 +1152,12 @@ _NON_SCRIPT_DATA_EXTENSIONS = frozenset({
     ".md", ".markdown", ".txt", ".rst", ".adoc",
     ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg",
     ".csv", ".tsv", ".xml", ".html", ".htm", ".svg", ".log",
+    ".db", ".sqlite", ".sqlite3", ".wal", ".shm",
+    ".xlsx", ".xls", ".pdf", ".parquet", ".png", ".jpg", ".zip", ".gz",
+})
+
+_SQLITE_LIVE_DATA_EXTENSIONS = frozenset({
+    ".db", ".sqlite", ".sqlite3", ".wal", ".shm",
 })
 
 
@@ -1315,18 +1321,25 @@ def _walk_candidates(
 
 # --- referenced-script reading ----------------------------------------------------------------
 
+def _is_shebang_prefix(data: bytes) -> bool:
+    """True when *data* starts with a POSIX ``#!`` shebang (ignoring an optional UTF-8 BOM)."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.startswith(b"#!")
+
+
 def _has_binary_magic(data: bytes) -> bool:
     """True when *data* starts with a known compiled-binary signature. Deliberately narrower than
     "contains a NUL": ``bash`` still executes a NUL-bearing script, so a padded script must not
     bypass the scan. A shebang always wins (interpreted, never binary). Extensions are not
     consulted: a suffixless script must still be scanned and fail closed if oversized."""
-    if data.startswith(b"#!"):
+    if _is_shebang_prefix(data):
         return False
     return data.startswith(_BINARY_MAGICS)
 
 
 def _read_referenced_script(
-    path: Path, *, max_bytes: Optional[int] = None
+    path: Path, *, max_bytes: Optional[int] = None, skip_non_exec_data: bool = False
 ) -> tuple[Optional[str], bool]:
     """Read a referenced script without racing SQLite connection lifecycle.
 
@@ -1339,8 +1352,16 @@ def _read_referenced_script(
 
     try:
         with offline_file_access(path, what="read referenced script"):
-            return _read_referenced_script_unlocked(path, max_bytes=max_bytes)
+            return _read_referenced_script_unlocked(
+                path, max_bytes=max_bytes, skip_non_exec_data=skip_non_exec_data
+            )
     except LiveConnectionError:
+        if (
+            skip_non_exec_data
+            and path.suffix.lower() in _SQLITE_LIVE_DATA_EXTENSIONS
+            and _resolve_lenient(path).suffix.lower() in _SQLITE_LIVE_DATA_EXTENSIONS
+        ):
+            return None, False
         return None, True
     except (OSError, ValueError):
         # Invalid path values, including embedded NULs, are not scripts.
@@ -1348,7 +1369,7 @@ def _read_referenced_script(
 
 
 def _read_referenced_script_unlocked(
-    path: Path, *, max_bytes: Optional[int] = None
+    path: Path, *, max_bytes: Optional[int] = None, skip_non_exec_data: bool = False
 ) -> tuple[Optional[str], bool]:
     """Return ``(text, unsafe)`` using bounded, regular-file-only reads.
 
@@ -1388,6 +1409,16 @@ def _read_referenced_script_unlocked(
         data = os.read(descriptor, _BINARY_SNIFF_BYTES)
         if _has_binary_magic(data):
             return None, False
+        # Skip oversized non-executable data files (JSON/JSONL/MD/CSV/DB/log/etc.) that carry
+        # neither execute permission nor a shebang, BEFORE the size fail-closed check. Cloud
+        # paths, non-regular files (devices/FIFOs), executable files, and `#!` scripts still
+        # enforce the full cap.
+        if (
+            skip_non_exec_data
+            and not (metadata.st_mode & 0o111)
+            and not _is_shebang_prefix(data)
+        ):
+            return None, False
         # A regular file whose size already exceeds the cap fails closed without reading it (the
         # walk budget can be far below 1 MiB).
         if metadata.st_size > byte_limit:
@@ -1414,7 +1445,7 @@ def _read_referenced_script_unlocked(
 
 
 def _sanitize_remote_script_text(
-    text: Optional[str], *, max_bytes: Optional[int] = None
+    text: Optional[str], *, max_bytes: Optional[int] = None, skip_non_exec_data: bool = False
 ) -> tuple[Optional[str], bool]:
     """Apply the local-read contract to text from an untrusted ``read_remote_script`` callback: NUL
     means binary (nothing to scan, checked first); oversized fails closed. Size compares re-encoded
@@ -1427,6 +1458,8 @@ def _sanitize_remote_script_text(
     #76762, #77703.
     """
     if not text or "\x00" in text:
+        return None, False
+    if skip_non_exec_data and not text.lstrip("\ufeff").startswith("#!"):
         return None, False
     byte_limit = _capped_read_limit(max_bytes)
     if len(text) > byte_limit:
@@ -1542,8 +1575,21 @@ def _contains_unsafe_gateway_action(
             break  # remaining candidates are all mentions
         visited.add(resolved)
         # Never read more than the walk can still afford to tokenize; a file larger than the
-        # remainder fails closed exactly like an oversized one.
-        script_text, unsafe = _read_referenced_script(script_path, max_bytes=budget.bytes_remaining)
+        # remainder fails closed exactly like an oversized one. Non-executable data files
+        # (JSON/JSONL/MD/CSV/DB/log/etc.) that are neither shell-invoked nor executed at depth 0
+        # skip the size fail-closed check inside `_read_referenced_script` (after cloud-path,
+        # regular-file, execute-bit, and `#!` shebang checks).
+        skip_non_exec_data = (
+            not shell_invoked
+            and (depth >= 1 or not candidate_executed)
+            and script_path.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
+            and resolved.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS
+        )
+        script_text, unsafe = _read_referenced_script(
+            script_path,
+            max_bytes=budget.bytes_remaining,
+            skip_non_exec_data=skip_non_exec_data,
+        )
         if unsafe:
             if candidate_executed:
                 return _refuse_unreadable(budget, script_path, _unreadable_reason(script_path))
@@ -1556,7 +1602,9 @@ def _contains_unsafe_gateway_action(
                     return _budget_exhausted(budget, "remote reads", depth)
                 break
             script_text, unsafe = _sanitize_remote_script_text(
-                read_remote_script(str(script_path)), max_bytes=budget.bytes_remaining
+                read_remote_script(str(script_path)),
+                max_bytes=budget.bytes_remaining,
+                skip_non_exec_data=skip_non_exec_data,
             )
             if unsafe:
                 if candidate_executed:
