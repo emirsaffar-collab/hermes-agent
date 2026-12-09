@@ -1298,11 +1298,11 @@ def test_budget_cap_daily_tier2_tier3_override_lifts_builder_owner_crons(tmp_pat
     monkeypatch.setenv("HERMES_AI_BUDGET_CAP_PATH", str(cap_file))
 
     now = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
-    # Record €205 of cron spend earlier today, then evaluate 2 hours later so 15m/1h session window is 0
+    # Record €205 of non-Tier-0 cron spend earlier today, then evaluate 2 hours later so 15m/1h session window is 0
     rsb.record_realtime_llm_call(
         session_id="cron_earlier_today",
         source="cron",
-        job_name="chat247-owner",
+        job_name="newintra-builder-owner",
         provider="vertex",
         model="google/gemini-4-argon",
         prompt_tokens=60_000_000,
@@ -1356,6 +1356,94 @@ def test_budget_cap_daily_tier2_tier3_override_lifts_builder_owner_crons(tmp_pat
     )
     assert v_allowed["allowed"] is True
     assert v_allowed["reason"] == "ok"
+
+
+def test_cron_tier3_decoupled_from_tier0_pool_and_respects_350_emergency_ceiling(tmp_path, monkeypatch):
+    """Tier-0 critical cron spend must not starve non-Tier-0 builder-owners at €195,
+    while whole-cron-fleet non-interactive spend is still hard-capped at €350/day."""
+    import datetime
+
+    db_file = tmp_path / "ai-spend-realtime.db"
+    status_file = tmp_path / "ai-cost-realtime-status.json"
+    cap_file = tmp_path / "ai-budget-cap.json"
+    monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
+    monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+    monkeypatch.setenv("HERMES_AI_BUDGET_CAP_PATH", str(cap_file))
+
+    now = datetime.datetime(2026, 11, 25, 12, 0, tzinfo=rsb._STOCKHOLM_TZ).timestamp()
+    # €150+ Tier-0 critical cron burn + €90 non-Tier-0 builder-owner burn -> total >= €240 (>= €195)
+    rsb.record_realtime_llm_call(
+        session_id="cron_t0_burn",
+        source="cron",
+        job_name="chat247-owner",
+        provider="vertex",
+        model="google/gemini-4-argon",
+        prompt_tokens=45_000_000,
+        uncached_input_tokens=45_000_000,
+        cache_read_tokens=0,
+        output_tokens=10_000_000,
+        request_id="rid_t0_150",
+        ts=now,
+    )
+    rsb.record_realtime_llm_call(
+        session_id="cron_nt0_burn",
+        source="cron",
+        job_name="newintra-builder-owner",
+        provider="vertex",
+        model="google/gemini-4-argon",
+        prompt_tokens=25_000_000,
+        uncached_input_tokens=25_000_000,
+        cache_read_tokens=0,
+        output_tokens=5_000_000,
+        request_id="rid_nt0_80",
+        ts=now,
+    )
+    eval_now = now + 7200.0
+    v_builder = rsb.evaluate_realtime_spend_breaker(
+        session_id="cron_lager-builder-owner",
+        source="cron",
+        job_name="lager-builder-owner",
+        model="google/gemini-4-argon",
+        provider="vertex",
+        now=eval_now,
+    )
+    assert v_builder["allowed"] is True, v_builder
+
+    # background_review is still blocked at €195 on total non-interactive spend
+    v_bg = rsb.evaluate_realtime_spend_breaker(
+        session_id="bg_review_post_t0",
+        source="background_review",
+        model="google/gemini-4-argon",
+        provider="vertex",
+        now=eval_now,
+    )
+    assert v_bg["allowed"] is False, v_bg
+    assert "tier3_daily_hard_cap" in v_bg["reason"]
+
+    # Push total non-interactive spend past €350 emergency ceiling -> cron builder-owner blocked
+    rsb.record_realtime_llm_call(
+        session_id="cron_t0_spike",
+        source="cron",
+        job_name="chat247-owner",
+        provider="vertex",
+        model="google/gemini-4-argon",
+        prompt_tokens=45_000_000,
+        uncached_input_tokens=45_000_000,
+        cache_read_tokens=0,
+        output_tokens=10_000_000,
+        request_id="rid_t0_spike_150",
+        ts=now,
+    )
+    v_emergency = rsb.evaluate_realtime_spend_breaker(
+        session_id="cron_lager-builder-owner",
+        source="cron",
+        job_name="lager-builder-owner",
+        model="google/gemini-4-argon",
+        provider="vertex",
+        now=eval_now,
+    )
+    assert v_emergency["allowed"] is False, v_emergency
+    assert "tier3_cron_emergency_daily_cap" in v_emergency["reason"]
 
 
 def test_desktop_turn_usage_records_ledger_and_non_tier0_0cache_breaker_at_060_eur(tmp_path, monkeypatch):

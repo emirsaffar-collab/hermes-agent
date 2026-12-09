@@ -425,6 +425,7 @@ TIER0_CRITICAL_CRON_15M_SAFETY_CAP_EUR = 12.00
 TIER2_ESTATE_15M_BURST_EUR = 8.00
 TIER2_DAILY_SOFT_CAP_EUR = 150.00
 TIER3_DAILY_HARD_CAP_EUR = 195.00
+TIER3_CRON_EMERGENCY_DAILY_CAP_EUR = 350.00
 _CF92_ITER0_FIX_REV = 3
 
 _TIER0_CRITICAL_PREFIXES: tuple[str, ...] = (
@@ -2003,6 +2004,14 @@ def evaluate_realtime_spend_breaker(
         if active_cap is not None
         else TIER3_DAILY_HARD_CAP_EUR
     )
+    eff_tier3_cron_emergency_eur = (
+        float(
+            active_cap.get("tier3_cron_emergency_daily_cap_eur")
+            or max(TIER3_CRON_EMERGENCY_DAILY_CAP_EUR, eff_tier3_hard_eur)
+        )
+        if active_cap is not None
+        else TIER3_CRON_EMERGENCY_DAILY_CAP_EUR
+    )
     eff_tier2_soft_eur = (
         float(active_cap.get("tier2_daily_soft_cap_eur") or TIER2_DAILY_SOFT_CAP_EUR)
         if active_cap is not None
@@ -2013,17 +2022,35 @@ def evaluate_realtime_spend_breaker(
         if active_cap is not None
         else TIER2_ESTATE_15M_BURST_EUR
     )
-    tier3_pool_today = (
-        non_interactive_today
-        if src in _DECOUPLED_NON_INTERACTIVE_SOURCES
-        else max(non_interactive_today, estate_today)
-    )
+    # Whole-cron-fleet emergency ceiling (€350/day default): protects total non-interactive spend
+    # even when Tier-0 critical crons are decoupled from non-Tier-0 cron Tier-3 evaluation.
+    if src == "cron" and non_interactive_today >= eff_tier3_cron_emergency_eur:
+        return {
+            "allowed": False,
+            "reason": (
+                f"tier3_cron_emergency_daily_cap (non-interactive today €{non_interactive_today:.2f} "
+                f">= €{eff_tier3_cron_emergency_eur:.2f})"
+            ),
+            "estate_net_eur_today": estate_today,
+            "non_interactive_net_eur_today": non_interactive_today,
+            "tier2_pool_net_eur_today": tier2_non_tier0_today,
+        }
+    # For source=cron, evaluate Tier-3 against tier2_non_tier0_today (mirroring Tier-2 line 2030)
+    # so Tier-0 critical-cron burn cannot contaminate and starve non-Tier-0 builder-owners out of
+    # their own €150 soft / €195 hard daily budget.
+    if src == "cron":
+        tier3_pool_today = tier2_non_tier0_today
+    elif src in _DECOUPLED_NON_INTERACTIVE_SOURCES:
+        tier3_pool_today = non_interactive_today
+    else:
+        tier3_pool_today = max(non_interactive_today, estate_today)
     if tier3_pool_today >= eff_tier3_hard_eur:
         return {
             "allowed": False,
             "reason": f"tier3_daily_hard_cap (pool today €{tier3_pool_today:.2f} >= €{eff_tier3_hard_eur:.2f})",
             "estate_net_eur_today": estate_today,
             "non_interactive_net_eur_today": non_interactive_today,
+            "tier2_pool_net_eur_today": tier2_non_tier0_today,
         }
 
     # Tier 2: Daily Soft Cap (€150/day net default) or 15m Burst (€8/15m default on non-Tier-0 pool) suppresses background_review and non-Tier-0 crons
