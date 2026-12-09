@@ -162,14 +162,14 @@ class TestDynamicRouteSecretFile:
 
     def test_dynamic_route_secret_file_resolves_on_reload(self, tmp_path, monkeypatch):
         sf = _write_secret_file(tmp_path, "dyn.secret", SECRET_A)
-        adapter = WebhookAdapter(_config(routes={}))
         subs = {"dyn": {"secret_file": sf, "prompt": "hi"}}
         subs_path = tmp_path / "subscriptions.json"
         subs_path.write_text(json.dumps(subs), encoding="utf-8")
 
         import gateway.platforms.webhook as wh
         monkeypatch.setattr(wh, "_DYNAMIC_ROUTES_FILENAME", subs_path.name)
-        monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home", lambda: tmp_path)
+        adapter = WebhookAdapter(_config(routes={}))
 
         adapter._reload_dynamic_routes()
         assert "dyn" in adapter._dynamic_routes
@@ -177,17 +177,22 @@ class TestDynamicRouteSecretFile:
         assert "secret_file" not in adapter._dynamic_routes["dyn"]
 
     def test_dynamic_route_bad_file_skips_route(self, tmp_path, monkeypatch):
-        adapter = WebhookAdapter(_config(routes={}))
-        subs = {"dyn": {"secret_file": str(tmp_path / "nope.secret"), "prompt": "hi"}}
+        sf_good = _write_secret_file(tmp_path, "good.secret", SECRET_A)
+        subs = {
+            "dyn": {"secret_file": str(tmp_path / "nope.secret"), "prompt": "hi"},
+            "good": {"secret_file": sf_good, "prompt": "ok"},
+        }
         subs_path = tmp_path / "subscriptions.json"
         subs_path.write_text(json.dumps(subs), encoding="utf-8")
 
         import gateway.platforms.webhook as wh
         monkeypatch.setattr(wh, "_DYNAMIC_ROUTES_FILENAME", subs_path.name)
-        monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home", lambda: tmp_path)
+        adapter = WebhookAdapter(_config(routes={}))
 
         adapter._reload_dynamic_routes()
         assert "dyn" not in adapter._dynamic_routes, "bad block must skip, not crash"
+        assert "good" in adapter._dynamic_routes, "valid sibling route must still load"
 
 
 class TestSecretFileHttpRoundTrip:
