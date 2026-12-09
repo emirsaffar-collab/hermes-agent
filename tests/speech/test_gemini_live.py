@@ -318,7 +318,9 @@ async def test_session_supersedes_previous_session_for_same_principal():
 
 
 def test_socket_registry_includes_gemini_live():
+    from hermes_cli.web_routers.webapp import SOCKET_TICKETS
     from hermes_cli.web_session_sockets import AUDIO_SOCKETS, GEMINI_LIVE_SOCKET
 
     assert GEMINI_LIVE_SOCKET == "gemini-live"
     assert GEMINI_LIVE_SOCKET in AUDIO_SOCKETS
+    assert SOCKET_TICKETS.get(GEMINI_LIVE_SOCKET) == ("gateway_ticket", False)
