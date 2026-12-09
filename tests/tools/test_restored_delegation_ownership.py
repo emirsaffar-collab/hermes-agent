@@ -108,3 +108,52 @@ def test_owns_event_callback_beats_restored_flag():
 
     assert len(results) == 1
     assert reg.completion_queue.empty()
+
+
+def test_restore_filters_live_other_owner_and_replays_dead_owner(tmp_path, monkeypatch):
+    """Startup replay skips pending completions owned by another live process and replays dead owners."""
+    import os
+    import agent.subagents.background as ad
+
+    monkeypatch.setattr(ad, "_scope", lambda: profile_scope(home=tmp_path))
+    live_pid = os.getpid() + 100001
+    dead_pid = os.getpid() + 100002
+    monkeypatch.setattr(ad, "_owner_liveness", lambda: (lambda pid, started: int(pid) == live_pid))
+
+    for did, session_key in (("d-live-other", "LIVE_SESS"), ("d-dead-other", "DEAD_SESS")):
+        ad._persist_dispatch({
+            "delegation_id": did,
+            "goal": "g",
+            "context": None,
+            "toolsets": None,
+            "role": "leaf",
+            "model": "m",
+            "session_key": session_key,
+            "origin_ui_session_id": "",
+            "parent_session_id": session_key,
+            "status": "running",
+            "dispatched_at": time.time() - 2.0,
+            "completed_at": None,
+            "interrupt_fn": None,
+        })
+        ad._persist_completion(
+            _delegation_event(session_key=session_key, delegation_id=did),
+            {"summary": "ok"},
+        )
+
+    db_path = store_location(ad._scope())
+    assert db_path is not None
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("UPDATE async_delegations SET owner_pid=?, owner_started_at=? WHERE delegation_id=?",
+                     (live_pid, 111, "d-live-other"))
+        conn.execute("UPDATE async_delegations SET owner_pid=?, owner_started_at=? WHERE delegation_id=?",
+                     (dead_pid, 222, "d-dead-other"))
+        conn.commit()
+
+    q = queue.Queue()
+    restored = ad.restore_undelivered_completions(q)
+    assert restored == 1
+    got = q.get_nowait()
+    assert got["delegation_id"] == "d-dead-other"
+    assert got["restored"] is True
+    assert q.empty()

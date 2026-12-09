@@ -350,10 +350,24 @@ def restore_undelivered_completions(target_queue) -> int:
         return 0  # nothing to replay; a replay must not create (or migrate) the ledger (#123265)
     recover_abandoned_delegations()
     with _ledger_reader() as reader:
-        if not reader.coordination.has_replayable_completions():
-            return 0
+        owners = reader.coordination.list_replayable_completion_owners()
+    if not owners:
+        return 0
+    alive = _owner_liveness()
+    my_pid = os.getpid()
+    live_owners = frozenset(
+        owner for owner in owners
+        if owner.pid is not None and int(owner.pid) != my_pid
+        and alive is not None and alive(owner.pid, owner.started_at)
+    )
+    if len(live_owners) == len(owners):
+        return 0
     with _DB_LOCK, _ledger() as store:
-        return _offer_pending(store.coordination.take_replayable_completions(), target_queue, startup=True)
+        return _offer_pending(
+            store.coordination.take_replayable_completions(live_owners=live_owners),
+            target_queue,
+            startup=True,
+        )
 
 
 def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:

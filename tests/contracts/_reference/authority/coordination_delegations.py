@@ -160,15 +160,36 @@ class DelegationLedger:
             written += 1
         return written
 
-    def take_replayable_completions(self) -> tuple[PendingCompletion, ...]:
+    def take_replayable_completions(
+        self,
+        *,
+        live_owners: frozenset[RecordedOwner] = frozenset(),
+    ) -> tuple[PendingCompletion, ...]:
         now = time.time()
-        rows = sorted((row for row in self._ledger().values() if row["state"] != "running"
-                       and row["delivery_state"] == DeliveryState.PENDING and row["event"] is not None), key=_replay_order)
+        rows = sorted(
+            (
+                row for row in self._ledger().values()
+                if row["state"] != "running"
+                and row["delivery_state"] == DeliveryState.PENDING
+                and row["event"] is not None
+                and (not live_owners or _owner(row) not in live_owners)
+            ),
+            key=_replay_order,
+        )
         return self._offer(rows, now)
 
     def has_replayable_completions(self) -> bool:
         return any(row["state"] != "running" and row["delivery_state"] == DeliveryState.PENDING and row["event"] is not None
                    for row in self._ledger().values())
+
+    def list_replayable_completion_owners(self) -> frozenset[RecordedOwner]:
+        return frozenset(
+            _owner(row)
+            for row in self._ledger().values()
+            if row["state"] != "running"
+            and row["delivery_state"] == DeliveryState.PENDING
+            and row["event"] is not None
+        )
 
     def _offer(self, rows: list[dict[str, Any]], now: float) -> tuple[PendingCompletion, ...]:
         """The pending replay without the queue: a row past the replay age is dropped, the rest returned."""

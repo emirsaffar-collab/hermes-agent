@@ -591,11 +591,14 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         with translated():
             return self._ledger_write(_do)
 
-    # Every finished, undelivered completion to replay, oldest first; one past the replay age cap is dropped.
-    def take_replayable_completions(self) -> tuple[PendingCompletion, ...]:
-        import os
+    # Every finished, undelivered completion to replay, oldest first; rows whose owner is in ``live_owners`` are
+    # skipped untouched, and any remaining row past the replay age cap is dropped.
+    def take_replayable_completions(
+        self,
+        *,
+        live_owners: frozenset[RecordedOwner] = frozenset(),
+    ) -> tuple[PendingCompletion, ...]:
         now = time.time()
-        my_pid = os.getpid()
         def _do(conn):
             raw_rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at, owner_pid, owner_started_at
                    FROM async_delegations
@@ -604,7 +607,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             rows = [
                 (did, payload, comp, disp)
                 for did, payload, comp, disp, pid, started in raw_rows
-                if pid is None or int(pid) == my_pid or holder_process_is_dead(pid, started)
+                if not live_owners or RecordedOwner(pid=pid, started_at=started) not in live_owners
             ]
             return _replay_pending(conn, rows, now)
         with translated():
@@ -807,6 +810,15 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                    LIMIT 1""").fetchone()
         with translated():
             return self._ledger_read(_read) is not None
+
+    def list_replayable_completion_owners(self) -> frozenset[RecordedOwner]:
+        def _read(conn):
+            return conn.execute("""SELECT DISTINCT owner_pid, owner_started_at
+                   FROM async_delegations
+                   WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL""").fetchall()
+        with translated():
+            rows = self._ledger_read(_read)
+        return frozenset(RecordedOwner(pid=pid, started_at=started) for pid, started in rows)
 
     # The owner stamps of the completions ``sweep_orphaned_completions`` would consider.
     def list_orphan_completion_owners(self, *, now: float) -> frozenset[RecordedOwner]:

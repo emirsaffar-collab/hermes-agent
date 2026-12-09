@@ -137,6 +137,27 @@ def test_has_replayable_completions_answers_the_startup_select(backend, scope_a,
     assert coord.has_replayable_completions() is False
 
 
+def test_replayable_completions_skips_live_owners_untouched(backend, scope_a, clock):
+    # CONTRACT: list_replayable_completion_owners returns distinct owner stamps; take_replayable_completions(live_owners=...) skips rows owned by live_owners (even past 48 h) without dropping them, while replaying other owners.
+    coord = backend.open(scope_a).coordination
+    live_owner = OwnerStamp(pid=5151, started_at=999)
+    live_rec = RecordedOwner(5151, 999)
+    live_did = DelegationId("d-live")
+    coord.record_delegation_dispatch(
+        delegation_id=live_did, origin_session="route-1", origin_ui_session_id="ui-1",
+        parent_session_id=SessionId("parent-1"), dispatched_at=NOW, owner=live_owner,
+        task={"goal": "g"}, origin_session_id="origin-1",
+    )
+    dead_did = dispatch(coord, "d-dead")
+    complete(coord, live_did, at=NOW - 49 * 3600)
+    complete(coord, dead_did, at=NOW - 10)
+    assert coord.list_replayable_completion_owners() == frozenset({live_rec, RecordedOwner(4242, 777)})
+    offered = coord.take_replayable_completions(live_owners=frozenset({live_rec}))
+    assert [item.delegation_id for item in offered] == [dead_did]
+    # Live owner's old row was skipped, not dropped.
+    assert coord.get_delegation(delegation_id=live_did).delivery_state is DeliveryState.PENDING
+
+
 def test_orphan_sweep_takes_dead_owners_idle_rows(backend, scope_a, clock):
     # CONTRACT: candidates are terminal, pending, with an event, idle past 60 s and without a claim younger than 300 s; a row in exclude_ids or with a live owner (not in dead_owners) is skipped.
     coord = backend.open(scope_a).coordination

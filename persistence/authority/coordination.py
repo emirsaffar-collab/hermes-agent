@@ -543,8 +543,8 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """Boot recovery in one write. First each subagent recovery whose record is still ``running`` or ``claimed`` and stamped with its dead owner is written as given, with ``limits`` applied after each when given (:meth:`persistence.authority.subagents.SubagentLedger.apply_subagent_limits`); others are skipped. Then each delegation recovery whose row still has its expected state and ``updated_at`` becomes ``unknown`` with the given event, result and completion time, ``updated_at`` now and the recovery's delivery; others are skipped. Returns the delegation rows written."""
         ...
 
-    def take_replayable_completions(self) -> tuple[PendingCompletion, ...]:
-        """One write over the startup select (state not ``running``, delivery ``pending``, an event; completion time then id): rows older than :data:`DELEGATION_REPLAY_MAX_AGE_SECONDS` are dropped with their claim cleared, the rest returned."""
+    def take_replayable_completions(self, *, live_owners: frozenset[RecordedOwner] = frozenset()) -> tuple[PendingCompletion, ...]:
+        """One write over the startup select (state not ``running``, delivery ``pending``, an event; completion time then id): rows whose owner is in ``live_owners`` are skipped untouched, rows older than :data:`DELEGATION_REPLAY_MAX_AGE_SECONDS` are dropped with their claim cleared, the rest returned."""
         ...
 
     def sweep_orphaned_completions(self, *, now: float, exclude_ids: frozenset[DelegationId] = frozenset(), dead_owners: frozenset[RecordedOwner], lost_ids: frozenset[DelegationId] = frozenset()) -> tuple[PendingCompletion, ...]:
@@ -661,6 +661,10 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def has_replayable_completions(self) -> bool:
         """One read: whether :meth:`take_replayable_completions` has a row to return or drop."""
+        ...
+
+    def list_replayable_completion_owners(self) -> frozenset[RecordedOwner]:
+        """One read: the distinct owner stamps over the startup-replayable completion predicate."""
         ...
 
     def list_orphan_completion_owners(self, *, now: float) -> frozenset[RecordedOwner]:

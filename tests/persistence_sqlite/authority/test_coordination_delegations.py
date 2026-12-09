@@ -451,6 +451,7 @@ LEDGER_READS: dict[str, Callable[[Any], Any]] = {
     "get_delegation": lambda c: c.get_delegation(delegation_id="a"),
     "list_finished_delegations": lambda c: c.list_finished_delegations(origin_ui_session_id="ui-1"),
     "list_inflight_delegations": lambda c: c.list_inflight_delegations(),
+    "list_replayable_completion_owners": lambda c: c.list_replayable_completion_owners(),
     "list_orphan_completion_owners": lambda c: c.list_orphan_completion_owners(now=NOW),
     "list_orphan_completions": lambda c: c.list_orphan_completions(now=NOW),
 }
