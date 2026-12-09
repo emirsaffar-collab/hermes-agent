@@ -480,3 +480,107 @@ def test_post_ambient_capture_attaches_companion_kiosk_token(tmp_path, monkeypat
     assert captured["headers"].get("x-companion-token") == "test-kiosk-tok-123"
     assert captured["body"]["channel"] == "lugn_capture"
     assert "Ring revisorn" in captured["body"]["text"]
+
+
+def test_merge_transcript_chunk_preserves_raw_whitespace_and_subwords():
+    from speech.voice.gemini_live import merge_transcript_chunk
+
+    # Real Vertex EU chunk sequence captured in live probe: leading/trailing spaces carry word boundaries.
+    acc = ""
+    for chunk in ["Hej! Ja, ", "jag", " hör dig", " jättebra. Hur kan", " jag hjälpa dig idag?"]:
+        acc = merge_transcript_chunk(acc, chunk)
+    assert acc == "Hej! Ja, jag hör dig jättebra. Hur kan jag hjälpa dig idag?"
+
+    # Sub-word split must NOT inject a space in the middle of a word.
+    assert merge_transcript_chunk("betal", "planen") == "betalplanen"
+    # Cumulative prefix supersedes cleanly.
+    assert merge_transcript_chunk("Påminn mig", "Påminn mig att ringa Jacob") == "Påminn mig att ringa Jacob"
+    # Sentence punctuation followed by a letter inserts a single space.
+    assert merge_transcript_chunk("Hej.", "Hur mår du?") == "Hej. Hur mår du?"
+
+
+def test_build_system_instruction_uses_techzola_brand():
+    from speech.voice.gemini_live import build_system_instruction
+
+    prompt = build_system_instruction("sv")
+    assert "You are Techzola," in prompt
+    assert "You are Hermes," not in prompt
+    assert "checking with Hermes" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_vertex_final_false_two_turns_and_jsonl_persistence(tmp_path):
+    """Real Vertex gemini-3.8-live never sets finished=true; turns must seal on speaker switch/turnComplete/interrupted and persist on close."""
+    log_path = tmp_path / "talk-sessions.jsonl"
+    client_ws = FakeClientWebSocket([])
+    # Exact wire shape returned by Vertex EU gemini-3.8-live (no `finished` field anywhere).
+    vertex_ws = FakeVertexWebSocket([
+        {"setupComplete": {}},
+        {"serverContent": {"inputTranscription": {"text": "Hej, hör "}}},
+        {"serverContent": {"inputTranscription": {"text": "du mig?"}}},
+        {"serverContent": {"outputTranscription": {"text": "Hej! Ja, "}}},
+        {"serverContent": {"outputTranscription": {"text": "jag"}}},
+        {"serverContent": {"outputTranscription": {"text": " hör dig jättebra."}}},
+        {"serverContent": {"turnComplete": True}},
+        {"serverContent": {"inputTranscription": {"text": "Påminn mig att granska betal"}}},
+        {"serverContent": {"inputTranscription": {"text": "planen imorgon."}}},
+        {"serverContent": {"outputTranscription": {"text": "Självklart, "}}},
+        {"serverContent": {"interrupted": True}},
+        {"serverContent": {"inputTranscription": {"text": "Tack!"}}},
+        {"serverContent": {"outputTranscription": {"text": "Varsågod!"}}},
+        {"serverContent": {"turnComplete": True}},
+    ])
+
+    async def fake_connect(_uri: str, _tok: str):
+        return vertex_ws
+
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(
+            ambient_extraction=False,
+            persist_transcripts=True,
+            transcript_log_path=str(log_path),
+        ),
+        principal_key="emir",
+        auth_resolver=lambda _cfg: ("fake-token", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+
+    run_task = asyncio.create_task(session.run())
+    for _ in range(100):
+        turn_completes = [m for m in client_ws.sent_json if m.get("type") == "turn_complete"]
+        if len(turn_completes) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
+    await asyncio.wait_for(run_task, timeout=3.0)
+
+    # Every forwarded transcript keeps raw text (no .strip() loss).
+    forwarded_out = [
+        m["text"] for m in client_ws.sent_json if m.get("type") == "transcript" and m.get("role") == "assistant"
+    ]
+    assert forwarded_out[:3] == ["Hej! Ja, ", "jag", " hör dig jättebra."]
+
+    # Durable JSONL log written with 0o600 permissions and 6 cleanly separated turns.
+    assert log_path.is_file()
+    mode = log_path.stat().st_mode & 0o777
+    assert mode == 0o600
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["principal"] == "emir"
+    assert row["model"] == "gemini-3.8-live"
+    assert [(t["role"], t["text"]) for t in row["turns"]] == [
+        ("user", "Hej, hör du mig?"),
+        ("assistant", "Hej! Ja, jag hör dig jättebra."),
+        ("user", "Påminn mig att granska betalplanen imorgon."),
+        ("assistant", "Självklart,"),
+        ("user", "Tack!"),
+        ("assistant", "Varsågod!"),
+    ]
+    assert all(t["final"] is True for t in row["turns"])
+    # Assistant label in recent transcript text uses Techzola, not Hermes.
+    summary = session._recent_transcript_text()
+    assert "Techzola: Varsågod!" in summary
+    assert "Hermes:" not in summary

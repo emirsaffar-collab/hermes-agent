@@ -51,6 +51,7 @@ DEFAULT_GEMINI_LIVE_MODEL = "gemini-3.8-live"
 DEFAULT_GEMINI_LIVE_LOCATION = "eu"
 DEFAULT_GEMINI_LIVE_API_VERSION = "v1"
 DEFAULT_GEMINI_LIVE_VOICE = "Aoede"
+DEFAULT_ASSISTANT_NAME = os.environ.get("HERMES_GEMINI_LIVE_ASSISTANT_NAME", "Techzola").strip() or "Techzola"
 DEFAULT_IDLE_PAUSE_SECONDS = 90
 DEFAULT_MAX_SESSION_SECONDS = 3600
 DEFAULT_COMPANION_URL = "http://127.0.0.1:8477"
@@ -133,6 +134,31 @@ class GeminiLiveConfig:
     hermes_ask_timeout_seconds: float = DEFAULT_HERMES_ASK_TIMEOUT_SECONDS
     credentials_path: Optional[str] = None
     project_id: Optional[str] = None
+    persist_transcripts: bool = True
+    transcript_log_path: Optional[str] = None
+
+
+def merge_transcript_chunk(previous: str, incoming: str) -> str:
+    """Merge a streaming Vertex transcript chunk while preserving raw whitespace boundaries."""
+    if not incoming:
+        return previous
+    if not previous:
+        return incoming.lstrip()
+    if not incoming.strip():
+        return previous if previous[-1].isspace() else f"{previous} "
+    prev_trim = previous.strip()
+    inc_trim = incoming.strip()
+    if prev_trim and inc_trim.lower().startswith(prev_trim.lower()) and len(inc_trim) > len(prev_trim):
+        return incoming.lstrip()
+    if prev_trim and inc_trim.lower() == prev_trim.lower():
+        return previous
+    if previous[-1].isspace() and incoming[0].isspace():
+        return f"{previous.rstrip()} {incoming.lstrip()}"
+    if previous[-1].isspace() or incoming[0].isspace():
+        return f"{previous}{incoming}"
+    if previous[-1] in ".!?;:" and incoming[0].isalpha():
+        return f"{previous} {incoming}"
+    return f"{previous}{incoming}"
 
 
 def normalize_voice_name(voice: Optional[str]) -> str:
@@ -205,6 +231,8 @@ def load_gemini_live_config() -> GeminiLiveConfig:
     ask_timeout = max(10.0, min(300.0, ask_timeout))
     companion_url = str(sec.get("companion_url") or os.environ.get("HERMES_COMPANION_URL") or DEFAULT_COMPANION_URL).strip().rstrip("/")
     ambient = bool(sec.get("ambient_extraction", True))
+    persist_tx = bool(sec.get("persist_transcripts", True))
+    tx_log_path = str(sec.get("transcript_log_path") or os.environ.get("HERMES_GEMINI_LIVE_TRANSCRIPT_LOG") or "").strip() or None
     creds_path = str(sec.get("credentials_path") or "").strip() or None
     project_id = str(sec.get("project_id") or "").strip() or None
 
@@ -220,6 +248,8 @@ def load_gemini_live_config() -> GeminiLiveConfig:
         hermes_ask_timeout_seconds=ask_timeout,
         credentials_path=creds_path,
         project_id=project_id,
+        persist_transcripts=persist_tx,
+        transcript_log_path=tx_log_path,
     )
 
 
@@ -292,8 +322,9 @@ def build_system_instruction(language_hint: Optional[str] = None) -> str:
         lang_line = f"Preferred starting language: {language_hint}. Still mirror whichever language (Swedish or English) the user speaks.\n"
 
     context_block = _compact_memory_context()
+    assistant_name = DEFAULT_ASSISTANT_NAME
     return (
-        "You are Hermes, Emir's personal AI assistant on his phone. "
+        f"You are {assistant_name}, Emir's personal AI assistant on his phone. "
         "Speak naturally, warmly, and concisely in plain spoken sentences — never read markdown, bullet syntax, file paths, or raw URLs aloud. "
         "Match the user's language seamlessly (Swedish or English) and switch immediately if the user switches.\n"
         f"{lang_line}"
@@ -304,7 +335,7 @@ def build_system_instruction(language_hint: Optional[str] = None) -> str:
         "Confirm briefly in one short phrase once saved.\n"
         "- Use `recall_memory` for quick lookups of prior facts, people, preferences, or past conversations.\n"
         "- Use `hermes_ask` whenever the user wants real work done: checking Gmail, Google Chat, Calendar, Plane tickets, ERP One, files, repos, or drafting a reply. "
-        "Tell the user briefly that you're checking with Hermes, then relay the concise factual result once it returns.\n"
+        "Tell the user briefly that you're checking that right now, then relay the concise factual result once it returns.\n"
         "- Safety rule: NEVER claim an email, chat message, or production change was sent or executed unless `hermes_ask` explicitly returned that receipt. Outbound comms are staged as drafts for Emir's approval.\n\n"
         f"Context:\n{context_block}"
     )
@@ -750,31 +781,110 @@ class GeminiLiveSession:
         self._live_capture_count: int = 0
         self._muted: bool = False
         self._started_at: float = time.monotonic()
+        self._started_wall: str = datetime.now(_STOCKHOLM_TZ).isoformat(timespec="seconds")
         self._last_activity_at: float = self._started_at
         self._audio_chunks_in: int = 0
         self._audio_bytes_out: int = 0
+        self._transcript_persisted: bool = False
+
+    def _seal_transcript(self, role: Optional[str] = None) -> None:
+        """Mark the latest open transcript turn as finished on turn_complete/interrupted/speaker switch."""
+        if not self._transcript:
+            return
+        last = self._transcript[-1]
+        if role is None or last.get("role") == role:
+            last["finished"] = True
+            last["text"] = str(last.get("text") or "").strip()
 
     def _record_transcript(self, role: str, text: str, *, finished: bool) -> None:
-        """Coalesce progressive partial transcription chunks for the same speaker turn."""
-        clean = str(text or "").strip()
-        if not clean:
+        """Coalesce streaming Vertex transcription chunks without stripping raw whitespace boundaries."""
+        raw = str(text or "")
+        if not raw:
+            return
+        if not raw.strip():
+            # Whitespace-only delta: preserve as separator on active same-speaker turn, ignore otherwise.
+            if self._transcript and self._transcript[-1].get("role") == role and not self._transcript[-1].get("finished", True):
+                self._transcript[-1]["text"] = merge_transcript_chunk(str(self._transcript[-1].get("text") or ""), raw)
+                if finished:
+                    self._transcript[-1]["finished"] = True
             return
         if self._transcript:
             last = self._transcript[-1]
             if last.get("role") == role and not last.get("finished", True):
                 prev = str(last.get("text") or "")
-                # Vertex may send either cumulative prefixes ("Påminn mig" -> "Påminn mig att")
-                # or incremental delta chunks ("Påminn" -> "mig att"). Merge safely either way.
-                if clean.lower().startswith(prev.lower()):
-                    last["text"] = clean
-                elif not prev.lower().endswith(clean.lower()):
-                    sep = "" if (not prev or clean[0] in ".,!?;:") else " "
-                    last["text"] = f"{prev}{sep}{clean}".strip()
+                merged = merge_transcript_chunk(prev, raw)
+                last["text"] = merged.strip() if finished else merged
                 last["finished"] = bool(finished)
                 return
-        self._transcript.append({"role": role, "text": clean, "finished": bool(finished)})
+            if last.get("role") != role and not last.get("finished", True):
+                # Speaker switched while Vertex left previous turn with final=false.
+                last["finished"] = True
+                last["text"] = str(last.get("text") or "").strip()
+        initial = raw.strip() if finished else raw.lstrip()
+        self._transcript.append({"role": role, "text": initial, "finished": bool(finished)})
         if len(self._transcript) > 200:
             self._transcript = self._transcript[-200:]
+
+    def _resolve_transcript_log_path(self) -> Optional[Path]:
+        if not self.cfg.persist_transcripts:
+            return None
+        if self.cfg.transcript_log_path:
+            return Path(self.cfg.transcript_log_path).expanduser()
+        # Avoid polluting live ~/.hermes/state during pytest runs unless a log path was explicitly set.
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+        return _hermes_home() / "state" / "talk-transcripts" / "talk-sessions.jsonl"
+
+    def _persist_transcript(self) -> Optional[Path]:
+        """Append one durable JSONL record of this Talk session's finalized turns on close."""
+        if self._transcript_persisted:
+            return None
+        self._seal_transcript()
+        turns = [
+            {
+                "role": str(entry.get("role") or ""),
+                "text": str(entry.get("text") or "").strip(),
+                "final": bool(entry.get("finished", True)),
+            }
+            for entry in self._transcript
+            if str(entry.get("text") or "").strip()
+        ]
+        if not turns:
+            self._transcript_persisted = True
+            return None
+        log_path = self._resolve_transcript_log_path()
+        if log_path is None:
+            self._transcript_persisted = True
+            return None
+        record = {
+            "session_id": self.session_id,
+            "principal": self.principal_key,
+            "model": self.cfg.model,
+            "location": self.cfg.location,
+            "voice": self.voice,
+            "language_hint": self.language_hint,
+            "started_at": self._started_wall,
+            "ended_at": datetime.now(_STOCKHOLM_TZ).isoformat(timespec="seconds"),
+            "duration_seconds": round(max(0.0, time.monotonic() - self._started_at), 2),
+            "turns": turns,
+            "captured_tasks": sorted(self._captured_titles),
+            "audio_chunks_in": self._audio_chunks_in,
+            "audio_bytes_out": self._audio_bytes_out,
+        }
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._transcript_persisted = True
+            return log_path
+        except Exception as exc:
+            logger.warning(
+                "Gemini Live transcript persist failed (session=%s): %s",
+                self.session_id,
+                sanitize_error_message(exc),
+            )
+            return None
 
     async def _send_client_json(self, payload: Dict[str, Any]) -> None:
         if self._closed.is_set():
@@ -807,7 +917,7 @@ class GeminiLiveSession:
     def _recent_transcript_text(self, max_entries: int = 10) -> str:
         lines = []
         for item in self._transcript[-max_entries:]:
-            role = "Emir" if item.get("role") == "user" else "Hermes"
+            role = "Emir" if item.get("role") == "user" else DEFAULT_ASSISTANT_NAME
             txt = item.get("text", "").strip()
             if txt:
                 lines.append(f"{role}: {txt}")
@@ -1025,6 +1135,7 @@ class GeminiLiveSession:
         server_content = data.get("serverContent")
         if isinstance(server_content, dict):
             if server_content.get("interrupted"):
+                self._seal_transcript()
                 await self._send_client_json({"type": "interrupted"})
 
             in_tx = server_content.get("inputTranscription")
@@ -1065,6 +1176,7 @@ class GeminiLiveSession:
                             pass
 
             if server_content.get("turnComplete"):
+                self._seal_transcript()
                 await self._send_client_json({"type": "turn_complete"})
 
         # 4. Tool calls & cancellations
@@ -1302,5 +1414,7 @@ class GeminiLiveSession:
                     _ACTIVE_SESSIONS.pop(self.principal_key, None)
             with contextlib.suppress(Exception):
                 await self._finalize_ambient_extraction()
+            with contextlib.suppress(Exception):
+                self._persist_transcript()
             with contextlib.suppress(Exception):
                 await self.client_ws.close()
