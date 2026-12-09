@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 372
+   "undecided": 373
   },
   "rpc": {
    "authority": 121,
@@ -10,7 +10,7 @@
    "undecided": 188
   },
   "websocket": {
-   "undecided": 10
+   "undecided": 11
   }
  },
  "decisions": [
@@ -52,6 +52,7 @@
   {"current_path": "hermes_cli.web_routers.analytics:get_models_analytics", "decision": "undecided", "handler": "GET /api/analytics/models", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.analytics:get_usage_analytics", "decision": "undecided", "handler": "GET /api/analytics/usage", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_elevenlabs_voices", "decision": "undecided", "handler": "GET /api/audio/elevenlabs/voices", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.audio:get_gemini_live_status", "decision": "undecided", "handler": "GET /api/audio/gemini-live/status", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_client_voice_config", "decision": "undecided", "handler": "GET /api/audio/voice-config", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_voice_live_status", "decision": "undecided", "handler": "GET /api/audio/voice-live/status", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.dashboard_auth.routes:api_auth_me", "decision": "undecided", "handler": "GET /api/auth/me", "kind": "http", "ref": ""},
@@ -395,6 +396,7 @@
   {"current_path": "hermes_cli.web_routers.tools:select_toolset_model", "decision": "undecided", "handler": "PUT /api/tools/toolsets/{name}/model", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.tools:select_toolset_provider", "decision": "undecided", "handler": "PUT /api/tools/toolsets/{name}/provider", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:set_webhook_enabled", "decision": "undecided", "handler": "PUT /api/webhooks/{name}/enabled", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_routers.audio:gemini_live_ws", "decision": "undecided", "handler": "WS /api/audio/gemini-live/ws", "kind": "websocket", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:speak_stream_ws", "decision": "undecided", "handler": "WS /api/audio/speak-stream", "kind": "websocket", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:transcribe_stream_ws", "decision": "undecided", "handler": "WS /api/audio/transcribe-stream", "kind": "websocket", "ref": ""},
   {"current_path": "hermes_cli.web_routers.chat_ws:console_ws", "decision": "undecided", "handler": "WS /api/console", "kind": "websocket", "ref": ""},

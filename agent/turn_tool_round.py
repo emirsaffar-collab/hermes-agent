@@ -267,7 +267,13 @@ def run_tool_round(
     # Refund the iteration when the ONLY tool was execute_code (programmatic tool
     # calling) — cheap RPC-style calls shouldn't eat the budget, up to 20 per turn.
     _turn_rotations = int(getattr(agent, "_turn_compaction_rotations", 0) or 0)
-    _max_turn_rotations = max(3, int(max_compression_attempts or 3))
+    from agent.turn_preflight_gate import (
+        _apply_compaction_rotation_cap,
+        _effective_turn_rotation_cap,
+    )
+    _max_turn_rotations, _pre_ptc_productive = _effective_turn_rotation_cap(
+        agent, max_compression_attempts
+    )
     if {tc.function.name for tc in assistant_message.tool_calls} == {"execute_code"}:
         if _turn_rotations < _max_turn_rotations:
             try:
@@ -311,14 +317,13 @@ def run_tool_round(
     if _was_force_rotate and getattr(agent, "_rotated_to_child_session", False):
         compression_attempts = 0
     elif getattr(agent, "session_id", None) != _pre_ptc_sid:
-        _rotations = int(getattr(agent, "_turn_compaction_rotations", 0) or 0) + 1
-        agent._turn_compaction_rotations = _rotations
-        if _rotations >= _max_turn_rotations:
+        if _apply_compaction_rotation_cap(
+            agent,
+            max_compression_attempts=max_compression_attempts,
+            productive=_pre_ptc_productive,
+            phase="post_tool",
+        ):
             compression_attempts = max_compression_attempts
-            _budget = getattr(agent, "iteration_budget", None)
-            if _budget is not None and getattr(_budget, "remaining", 0) > 4:
-                with suppress(Exception):
-                    _budget.max_total = _budget.used + 4
         else:
             compression_attempts = 0
     else:

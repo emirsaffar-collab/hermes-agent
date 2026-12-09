@@ -3472,7 +3472,9 @@ class ContextCompressor(
             if not self._verify_compaction_cleared_threshold:
                 clear_line = (
                     self.threshold_tokens - int(self.threshold_tokens * 0.05)
-                    if (self.threshold_tokens >= 100_000 and self._last_post_compaction_prompt_tokens > 0)
+                    # Floor at 64k (not 100k): 0.095 * 1,048,576 = 99,614 previously
+                    # missed >= 100_000 by 386 tokens and silently disabled anti-thrash.
+                    if (self.threshold_tokens >= 64_000 and self._last_post_compaction_prompt_tokens > 0)
                     else self.threshold_tokens
                 )
                 if self.last_prompt_tokens < clear_line:
@@ -3503,7 +3505,7 @@ class ContextCompressor(
                         )
                 else:
                     shallow_repeat = (
-                        self.threshold_tokens >= 100_000
+                        self.threshold_tokens >= 64_000
                         and self._last_post_compaction_prompt_tokens > 0
                         and self.last_prompt_tokens >= self.threshold_tokens - int(self.threshold_tokens * 0.05)
                     )

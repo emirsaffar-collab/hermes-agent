@@ -23,7 +23,11 @@ from hermes_cli.web_deps import late
 from hermes_cli.web_server_chat import _ws_auth_ok, _ws_request_is_allowed
 from hermes_cli.web_server_gateway import _read_dashboard_json_response, _split_text_for_speak_stream
 from hermes_cli.web_server_surface import policy
-from hermes_cli.web_session_sockets import SPEAK_STREAM_SOCKET, TRANSCRIBE_STREAM_SOCKET
+from hermes_cli.web_session_sockets import (
+    GEMINI_LIVE_SOCKET,
+    SPEAK_STREAM_SOCKET,
+    TRANSCRIBE_STREAM_SOCKET,
+)
 from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 from hermes_cli.web_models import (
     AudioTranscriptionRequest,
@@ -185,6 +189,57 @@ async def get_client_voice_config(request: Request, profile: Optional[str] = Non
         return {"ok": True, "stt": fallback, "tts": dict(fallback)}
 
     return {"ok": True, **result}
+
+
+@router.get("/api/audio/gemini-live/status")
+async def get_gemini_live_status(profile: Optional[str] = None):
+    """Availability and non-secret config for the Vertex Gemini Live bidirectional voice bridge."""
+    from speech.voice.gemini_live import gemini_live_status
+    with http_failure("Gemini Live status resolution failed", 500, "Gemini Live status failed"):
+        result = await _run_config_scoped(profile, gemini_live_status)
+    return {"ok": True, **result}
+
+
+@router.websocket("/api/audio/gemini-live/ws")
+async def gemini_live_ws(ws: WebSocket) -> None:
+    """Full-duplex raw-PCM WebSocket bridge to Vertex AI Gemini Live (`gemini-3.8-live` EU)."""
+    if not _ws_auth_ok(ws, socket=GEMINI_LIVE_SOCKET):
+        await ws.close(code=4401)
+        return
+    if not _ws_request_is_allowed(ws):
+        await ws.close(code=4403)
+        return
+    await ws.accept(subprotocol=getattr(ws, "_hermes_ws_subprotocol", None))
+
+    from speech.voice.gemini_live import GeminiLiveSession, load_gemini_live_config
+
+    profile = (ws.query_params.get("profile") or "").strip() or None
+    voice = (ws.query_params.get("voice") or "").strip() or None
+    lang = (ws.query_params.get("lang") or "").strip() or None
+    grant = getattr(ws, "_hermes_native_grant", None)
+    identity = getattr(ws, "_hermes_auth_identity", None) or {}
+    principal_key = f"{profile or 'default'}:{identity.get('user_id') or 'local'}"
+
+    def _load_cfg():
+        with grant_home_scope(grant), _config_profile_scope(profile):
+            return load_gemini_live_config()
+
+    try:
+        cfg = await asyncio.to_thread(_load_cfg)
+    except Exception:
+        _log.exception("gemini-live config load failed")
+        await ws.send_json({"type": "error", "code": "config_error", "message": "Voice bridge configuration error."})
+        await ws.close(code=1011)
+        return
+
+    session = GeminiLiveSession(
+        ws,
+        cfg=cfg,
+        principal_key=principal_key,
+        voice=voice,
+        language_hint=lang,
+    )
+    await session.run()
 
 
 @router.get("/api/audio/voice-live/status")

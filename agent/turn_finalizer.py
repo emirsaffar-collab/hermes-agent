@@ -138,7 +138,15 @@ def _resolve_budget_fallback(
         final_response is None and budget_exhausted and not interrupted and not failed
         and str(_turn_exit_reason) in {"unknown", "budget_exhausted"}
     ):
-        _turn_exit_reason = f"max_iterations_reached({api_call_count}/{_eff_max})"
+        _rot_clamped = bool(getattr(agent, "_compaction_rotation_clamped", False))
+        _rot_count = int(getattr(agent, "_turn_compaction_rotations", 0) or 0)
+        if _rot_clamped:
+            _turn_exit_reason = (
+                f"max_iterations_reached({api_call_count}/{_eff_max}; "
+                f"compaction_rotation_cap={_rot_count})"
+            )
+        else:
+            _turn_exit_reason = f"max_iterations_reached({api_call_count}/{_eff_max})"
         if _pending_verification_response:
             # A verification gate withheld a composed answer, then the budget ran out:
             # preserve it rather than make another fallible call. The explicit pending
@@ -152,10 +160,16 @@ def _resolve_budget_fallback(
             preserved_verification_fallback = True
         else:
             # _handle_max_iterations makes one extra toolless request for a summary.
-            agent._emit_diagnostic_status(
-                f"⚠️ Iteration budget exhausted ({api_call_count}/{agent.max_iterations}) "
-                "— asking model to summarise"
-            )
+            if _rot_clamped:
+                agent._emit_diagnostic_status(
+                    f"⚠️ Compaction rotation cap reached ({_rot_count} rotations; "
+                    f"clamped at {api_call_count}/{_eff_max}) — asking model to summarise"
+                )
+            else:
+                agent._emit_diagnostic_status(
+                    f"⚠️ Iteration budget exhausted ({api_call_count}/{agent.max_iterations}) "
+                    "— asking model to summarise"
+                )
             if not agent.quiet_mode:
                 agent._safe_print(
                     f"\n⚠️  Iteration budget exhausted ({api_call_count}/{agent.max_iterations}) "
