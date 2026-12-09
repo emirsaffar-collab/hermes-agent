@@ -211,7 +211,7 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         return
     await ws.accept(subprotocol=getattr(ws, "_hermes_ws_subprotocol", None))
 
-    from speech.voice.gemini_live import GeminiLiveSession, load_gemini_live_config
+    from speech.voice.gemini_live import GeminiLiveSession, load_gemini_live_config, resolve_vertex_auth
 
     profile = (ws.query_params.get("profile") or "").strip() or None
     voice = (ws.query_params.get("voice") or "").strip() or None
@@ -223,6 +223,12 @@ async def gemini_live_ws(ws: WebSocket) -> None:
     def _load_cfg():
         with grant_home_scope(grant), _config_profile_scope(profile):
             return load_gemini_live_config()
+
+    def _scoped_auth(c):
+        # Every initial connect and 10-min resumption refresh resolves credentials
+        # under the requesting profile's secret scope (mirrors speak_stream_ws).
+        with grant_home_scope(grant), _config_profile_scope(profile):
+            return resolve_vertex_auth(c)
 
     try:
         cfg = await asyncio.to_thread(_load_cfg)
@@ -238,6 +244,7 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         principal_key=principal_key,
         voice=voice,
         language_hint=lang,
+        auth_resolver=_scoped_auth,
     )
     await session.run()
 
