@@ -3891,11 +3891,29 @@ def _launch_external_cron_worker(job: dict) -> bool:
         )
     except Exception:
         require_restart_safe_scope = False
-    dispatch = restart_safe_gateway_child_argv(
-        command,
-        unit_suffix=f"cron-{job_id}-exec-{execution_id}",
-        require_restart_safe_scope=require_restart_safe_scope,
-    )
+    # CF-DARWIN-EXT-CRON (2026-12-10): macOS has no systemd user scope, so upstream always runs
+    # cron in-process there and long agent jobs compete with interactive sessions for the one
+    # gateway process (GIL/CPU). Opt-in per job via cron.external_workers_darwin (job ids, or
+    # "*"): such jobs run as a direct external subprocess (same handoff as the Linux degraded
+    # path). Default: empty list -> unchanged in-process behaviour.
+    darwin_external = False
+    if sys.platform == "darwin":
+        try:
+            _darwin_allow = (load_config_readonly().get("cron") or {}).get("external_workers_darwin") or []
+        except Exception:
+            _darwin_allow = []
+        darwin_external = isinstance(_darwin_allow, list) and (
+            job_id in _darwin_allow or "*" in _darwin_allow
+        )
+    if darwin_external:
+        from gateway.systemd_scope import GatewayChildDispatch
+        dispatch = GatewayChildDispatch("degraded", command)
+    else:
+        dispatch = restart_safe_gateway_child_argv(
+            command,
+            unit_suffix=f"cron-{job_id}-exec-{execution_id}",
+            require_restart_safe_scope=require_restart_safe_scope,
+        )
     if dispatch.mode == "in_process":
         return False
 
