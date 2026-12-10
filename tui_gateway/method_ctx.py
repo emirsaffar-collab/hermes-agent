@@ -133,6 +133,8 @@ def bind_module(module_globals: dict, server, *, skip=()) -> None:
         if isinstance(obj, contextvars.ContextVar) and isinstance(prev, contextvars.ContextVar):
             obj = module_globals[name] = prev
         if isinstance(obj, types.FunctionType):
+            if prev is obj and obj.__module__ != mod_name:
+                continue  # identical shared imported helper aliased in >1 split module
             if isinstance(prev, types.FunctionType):
                 owner = getattr(prev, "_hermes_split_module", None)
                 if owner and owner != mod_name:
