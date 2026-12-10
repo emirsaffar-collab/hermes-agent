@@ -1,12 +1,24 @@
 """Cron job scheduling system for Hermes Agent."""
 
+# The restart-safe external worker runs as ``-m cron.scheduler``, which executes this package
+# first: boot PM dependencies before ``cron.jobs`` reaches a third-party import. A no-op
+# unless ``_launch_external_cron_worker`` marked this process. See cron/worker_bootstrap.py.
+from cron.worker_bootstrap import worker_bootstrap as _boot_external_worker
+
+_boot_external_worker()
+
 from cron.jobs import (
+    JOBS_FILE,
     create_job,
     get_job,
     list_jobs,
     mark_job_run,
     parse_schedule,
+    pause_job,
+    rearm_oneshot,
     remove_job,
+    resume_job,
+    trigger_job,
     update_job,
 )
 
@@ -25,13 +37,18 @@ from gateway.outbound import send  # explicit `deliver: <platform>:<chat>` targe
 from hermes_cli import sqlite_util
 
 __all__ = [  # noqa: F822
+    "JOBS_FILE",
     "create_job",
     "get_job",
     "list_jobs",
     "mark_job_run",
     "parse_schedule",
+    "pause_job",
+    "rearm_oneshot",
     "remove_job",
+    "resume_job",
     "tick",
+    "trigger_job",
     "update_job",
 ]
 
