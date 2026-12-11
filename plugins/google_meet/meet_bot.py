@@ -1683,28 +1683,81 @@ _CAPTION_OBSERVER_JS = r"""
   window.__hermesActiveSpeaker = () => {
     const botRe = /(notetaker|tl\s*;?\s*dv|tldv|mötesanteckningar|motesanteckningar|techzola\s+(?:assistant|meeting|agent|notetaker|bot|m[öo]tes)|meetings@techzola|moten@techzola|fireflies|otter\.ai)/i;
     const selfRe = /^(\s*(du|you|mig|me)\s*)$/i;
-    // 1. Check active-speaker indicators on Meet & Teams participant tiles
-    const tiles = Array.from(document.querySelectorAll('[data-participant-id], [data-requested-participant-id], [data-cid="calling-participant-stream"], [data-tid="roster-participant"]'));
-    for (const t of tiles) {
-      const isSpeaking = !!(
-        t.querySelector('[aria-label*="speaking" i], [aria-label*="pratar" i], [aria-label*="talar" i], [data-tid="voice-level-stream-outline"], .kssMZb, .S7urwe, .HX2H7, [jsname="tgaKEf"][data-speaking="true"]') ||
-        t.getAttribute('data-is-speaking') === 'true' ||
-        t.classList.contains('active-speaker')
+    const isVisible = (el) => {
+      if (!el) return false;
+      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+      try {
+        const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05)) return false;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (r && (r.width <= 0 || r.height <= 0)) return false;
+      } catch (_e) {}
+      return true;
+    };
+    const isMutedTile = (t) => !!(
+      t.getAttribute('data-is-muted') === 'true' ||
+      t.querySelector('[data-is-muted="true"], [aria-label*="microphone is off" i], [aria-label*="mikrofonen är av" i], [aria-label*="muted" i]')
+    );
+    const hasAnimatedAudioBars = (t) => {
+      const barsRoot = t.querySelector('.kssMZb, .S7urwe, .HX2H7');
+      if (!barsRoot || !isVisible(barsRoot)) return false;
+      const kids = Array.from(barsRoot.querySelectorAll('div, span')).filter((k) => isVisible(k));
+      if (kids.length < 2) return false;
+      const heights = kids.map((k) => (k.getBoundingClientRect ? k.getBoundingClientRect().height : 0)).filter((h) => h > 0);
+      if (heights.length < 2) return false;
+      const minH = Math.min(...heights);
+      const maxH = Math.max(...heights);
+      // Silent Meet indicator renders identical static dots (maxH - minH ~= 0); active speech bounces bar heights.
+      return (maxH - minH) >= 1.5 && maxH >= 6;
+    };
+    const isTileActivelySpeaking = (t) => {
+      if (!t || !isVisible(t) || isMutedTile(t)) return false;
+      if (t.getAttribute('data-is-speaking') === 'true' || t.classList.contains('active-speaker')) return true;
+      const explicitEl = t.querySelector(
+        '[aria-label*="speaking" i], [aria-label*="pratar" i], [aria-label*="talar" i], [data-tid="voice-level-stream-outline"], [jsname="tgaKEf"][data-speaking="true"]'
       );
-      if (!isSpeaking) continue;
+      if (explicitEl && isVisible(explicitEl)) return true;
+      return hasAnimatedAudioBars(t);
+    };
+    // 1. Check active-speaker indicators on Meet & Teams participant tiles (exclude static/unanimated containers)
+    const tiles = Array.from(document.querySelectorAll('[data-participant-id], [data-requested-participant-id], [data-cid="calling-participant-stream"], [data-tid="roster-participant"]'));
+    let tileSpk = null;
+    for (const t of tiles) {
+      if (!isTileActivelySpeaking(t)) continue;
       const spk = window.__hermesExtractTileName(t);
-      if (spk && !botRe.test(spk) && !selfRe.test(spk)) return spk;
+      if (spk && !botRe.test(spk) && !selfRe.test(spk)) {
+        tileSpk = spk;
+        break;
+      }
     }
-    // 2. Fallback: latest speaker header scoped inside the live caption region
+    // 2. Live caption speaker (always inspected so a sticky spotlight/screen-share tile cannot starve captions)
+    let capSpk = null;
+    let capTextSig = '';
     const capRoot = findCaptionRoot();
     if (capRoot) {
       const spkEls = capRoot.querySelectorAll('div.KcIKyf, div.zs7s8d, span[jsname="YSxPC"], span.NWpY1d');
       if (spkEls.length) {
         const lastSpk = window.__hermesCleanSpeakerName(spkEls[spkEls.length - 1].innerText || '');
-        if (lastSpk && !botRe.test(lastSpk) && !selfRe.test(lastSpk)) return lastSpk;
+        if (lastSpk && !botRe.test(lastSpk) && !selfRe.test(lastSpk)) {
+          capSpk = lastSpk;
+          capTextSig = (capRoot.innerText || '').slice(-120);
+        }
       }
     }
-    return null;
+    const nowSec = Date.now() / 1000.0;
+    if (capSpk && capTextSig && capTextSig !== (window.__hermesLastCapSig || '')) {
+      window.__hermesLastCapSig = capTextSig;
+      window.__hermesLastCapSpk = capSpk;
+      window.__hermesLastCapTs = nowSec;
+    }
+    if (tileSpk) {
+      // If live captions actively changed speaker within the last 3s and disagree with a stuck tile, trust live captions.
+      if (window.__hermesLastCapSpk && (nowSec - (window.__hermesLastCapTs || 0)) <= 3.0 && window.__hermesLastCapSpk !== tileSpk) {
+        return window.__hermesLastCapSpk;
+      }
+      return tileSpk;
+    }
+    return capSpk || null;
   };
   setInterval(() => {
     const spk = window.__hermesActiveSpeaker && window.__hermesActiveSpeaker();
