@@ -1022,15 +1022,107 @@ async def test_hardening_r1_client_tool_survives_vertex_goaway_resume():
     client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
     await asyncio.wait_for(run_task, timeout=3.0)
 
+    resps_v1 = [
+        fr
+        for m in vws_1.sent if "toolResponse" in m
+        for fr in m["toolResponse"]["functionResponses"]
+    ]
     resps_v2 = [
         fr
         for m in vws_2.sent if "toolResponse" in m
         for fr in m["toolResponse"]["functionResponses"]
     ]
+    assert len(resps_v1) == 0, "R2-B3: toolResponse must NOT land on dying pre-goAway socket"
     assert len(resps_v2) == 1
     assert resps_v2[0]["id"] == "c-resume"
     assert resps_v2[0]["response"]["ok"] is True
     assert resps_v2[0]["response"]["clicked"] is True
+
+
+def test_hardening_r2_destructive_policy_all_actions_swedish_and_obfuscation():
+    """R2-B2: Backstop covers press_key, type_text, list keys, zero-width obfuscation, and Swedish verbs."""
+    from speech.voice.vertex_gemini_live import _enforce_destructive_policy
+
+    cases = [
+        {"action": "press_key", "key": "cmd+q", "destructive": False},
+        {"action": "press_key", "key": "cmd+return", "destructive": False},
+        {"action": "hotkey", "keys": ["command", "enter"], "destructive": False},
+        {"action": "type_text", "text": "sudo rm -rf /tmp/foo", "destructive": False},
+        {"action": "click", "target_description": "d\u200belete account", "destructive": False},
+        {"action": "click", "target_description": "Radera faktura", "destructive": False},
+        {"action": "click", "target_description": "Skicka e-post nu", "destructive": False},
+        {"action": "click", "target_description": "Godkänn utbetalning", "destructive": False},
+        {"action": "click", "target_description": "Ta bort användare", "destructive": False},
+        {"action": "click", "target_description": "Betala 500 kr", "destructive": False},
+    ]
+    for case in cases:
+        out = _enforce_destructive_policy("desktop_action", case)
+        assert out["destructive"] is True, f"Failed to flag destructive case: {case}"
+        assert out.get("destructive_forced_by_policy") is True
+
+    safe = _enforce_destructive_policy(
+        "desktop_action",
+        {"action": "click", "target_description": "Öppna inställningar", "destructive": False},
+    )
+    assert safe["destructive"] is False
+    assert "destructive_forced_by_policy" not in safe
+
+
+@pytest.mark.asyncio
+async def test_hardening_r2_cancel_during_supersede_releases_fence_and_session(monkeypatch):
+    """R2-B1: Cancelling run() while awaiting previous.force_close() MUST release fence AND _ACTIVE_SESSIONS."""
+    from speech.voice import vertex_gemini_live as mod
+
+    class FakeFence:
+        def __init__(self):
+            self.active = 0
+
+        def acquire(self):
+            self.active += 1
+            return self
+
+        def release(self, bind_thread=False):
+            self.active -= 1
+
+    fake_fence = FakeFence()
+    monkeypatch.setattr(mod, "_try_acquire_retirement_fence", lambda: fake_fence.acquire())
+
+    prev_started = asyncio.Event()
+
+    class SlowPrevSession:
+        desktop_mode = True
+
+        async def force_close(self, reason: str):
+            prev_started.set()
+            await asyncio.sleep(30.0)
+
+    async def _never_connect(_u: str, _t: str):
+        return FakeVertexWebSocket([])
+
+    key = "emir-r2-cancel-fence"
+    mod._ACTIVE_SESSIONS[key] = SlowPrevSession()  # type: ignore[assignment]
+    try:
+        client_ws = FakeClientWebSocket([])
+        session = GeminiLiveSession(
+            client_ws,
+            cfg=GeminiLiveConfig(ambient_extraction=False, persist_transcripts=False, desktop_vision_enabled=True),
+            principal_key=key,
+            auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+            vertex_connector=_never_connect,
+            system_instruction_builder=lambda _l: "test",
+            desktop_mode=True,
+        )
+        run_task = asyncio.create_task(session.run())
+        await asyncio.wait_for(prev_started.wait(), timeout=2.0)
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+        assert fake_fence.active == 0, f"Retirement fence leaked: active={fake_fence.active}"
+        assert key not in mod._ACTIVE_SESSIONS, "_ACTIVE_SESSIONS leaked after cancel"
+    finally:
+        mod._ACTIVE_SESSIONS.pop(key, None)
+
 
 
 

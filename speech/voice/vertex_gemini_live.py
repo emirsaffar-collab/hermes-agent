@@ -64,19 +64,37 @@ DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS = 30.0
 DEFAULT_CLIENT_TOOL_RESULT_MAX_BYTES = 32_768
 _JPEG_MAGIC = b"\xff\xd8\xff"
 
-# Deterministic server-side backstop for desktop_action destructive classification (F4).
-# Even if the LLM claims destructive=False, any matching target/text/hotkey forces
+import unicodedata
+
+# Deterministic server-side backstop for desktop_action destructive classification (F4 / R2-B2).
+# Even if the LLM claims destructive=False, any matching target/text/hotkey (English OR Swedish,
+# across ALL desktop_action types including press_key, type_text, hotkey, click) forces
 # destructive=True so the Air HUD 2s countdown & Esc-abort gate ALWAYS arms.
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad]")
 _DESTRUCTIVE_DESKTOP_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:delete|remove|erase|trash|purge|wipe|destroy|revoke|terminate|kill|"
     r"send|submit|approve|confirm|pay|purchase|buy|transfer|wire|sign|publish|"
-    r"merge|deploy|push|release|drop|truncate|sudo|rm)\b"
-    r"|cmd\+(?:q|backspace|delete|return|enter)"
-    r"|command\+(?:q|backspace|delete|return|enter)"
-    r"|ctrl\+alt\+del"
+    r"merge|deploy|push|release|drop|truncate|sudo|rm|"
+    r"radera|ta\s+bort|skicka|godkänn|godkann|betala|signera|publicera|"
+    r"avsluta|släng|slang|töm|tom|bekräfta|bekrafta|överför|overfor|köp|kop|makulera)\b"
+    r"|(?:cmd|command|ctrl|control|meta|super)[\s+\-]+(?:q|w|backspace|delete|return|enter)"
+    r"|ctrl[\s+\-]+alt[\s+\-]+del"
     r")"
 )
+
+
+def _normalize_policy_value(val: Any) -> str:
+    """Flatten strings/lists into NFKC-normalized text with zero-width chars stripped."""
+    if val is None:
+        return ""
+    if isinstance(val, (list, tuple)):
+        parts = [_normalize_policy_value(item) for item in val]
+        joined_plus = "+".join(p for p in parts if p)
+        joined_space = " ".join(p for p in parts if p)
+        return f"{joined_plus} {joined_space}".strip()
+    text = unicodedata.normalize("NFKC", str(val))
+    return _ZERO_WIDTH_RE.sub("", text)
 
 
 def _enforce_destructive_policy(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -86,12 +104,11 @@ def _enforce_destructive_policy(name: str, args: Dict[str, Any]) -> Dict[str, An
         return out
     if out.get("destructive") is True:
         return out
-    action = str(out.get("action") or "").strip().lower()
     inspect_fields = " ".join(
-        str(out.get(k) or "")
-        for k in ("target_description", "text", "keys", "action")
+        _normalize_policy_value(out.get(k))
+        for k in ("target_description", "text", "key", "keys", "hotkey", "shortcut", "label", "action")
     )
-    if action in ("hotkey", "key", "type", "click", "double_click", "right_click") and _DESTRUCTIVE_DESKTOP_RE.search(inspect_fields):
+    if _DESTRUCTIVE_DESKTOP_RE.search(inspect_fields):
         out["destructive"] = True
         out["destructive_forced_by_policy"] = True
     return out
@@ -1361,6 +1378,10 @@ class GeminiLiveSession:
 
         # 2. GoAway notice before 10-minute Vertex connection expiry
         if "goAway" in data:
+            # R2-B3: Immediately clear _vertex_ready so any in-flight tool finishing
+            # during the goAway window waits for the resumed Vertex socket instead of
+            # writing toolResponse onto the dying socket.
+            self._vertex_ready.clear()
             await self._send_client_json({"type": "resuming"})
             return True
 
@@ -1825,39 +1846,38 @@ class GeminiLiveSession:
             return
 
         sessions_lock = _get_active_sessions_lock()
-        previous: Optional[GeminiLiveSession] = None
-        conflict_other_surface = False
-        async with sessions_lock:
-            existing = _ACTIVE_SESSIONS.get(self.principal_key)
-            if (
-                existing is not None
-                and existing is not self
-                and existing.desktop_mode != self.desktop_mode
-                and not self.replace_other_surface
-            ):
-                conflict_other_surface = True
-            else:
-                previous = existing
-                _ACTIVE_SESSIONS[self.principal_key] = self
-
-        if conflict_other_surface:
-            if fence is not None:
-                with contextlib.suppress(Exception):
-                    fence.release(bind_thread=False)
-            await self._send_client_json({
-                "type": "error",
-                "code": "session_conflict",
-                "message": "Another live session surface is active for this profile; pass replace=1 to take over.",
-            })
-            with contextlib.suppress(Exception):
-                await self.client_ws.close(code=4409, reason="session_conflict")
-            return
-
-        if previous is not None and previous is not self:
-            with contextlib.suppress(Exception):
-                await previous.force_close("superseded")
-
+        registered = False
         try:
+            previous: Optional[GeminiLiveSession] = None
+            conflict_other_surface = False
+            async with sessions_lock:
+                existing = _ACTIVE_SESSIONS.get(self.principal_key)
+                if (
+                    existing is not None
+                    and existing is not self
+                    and existing.desktop_mode != self.desktop_mode
+                    and not self.replace_other_surface
+                ):
+                    conflict_other_surface = True
+                else:
+                    previous = existing
+                    _ACTIVE_SESSIONS[self.principal_key] = self
+                    registered = True
+
+            if conflict_other_surface:
+                await self._send_client_json({
+                    "type": "error",
+                    "code": "session_conflict",
+                    "message": "Another live session surface is active for this profile; pass replace=1 to take over.",
+                })
+                with contextlib.suppress(Exception):
+                    await self.client_ws.close(code=4409, reason="session_conflict")
+                return
+
+            if previous is not None and previous is not self:
+                with contextlib.suppress(Exception):
+                    await previous.force_close("superseded")
+
             if not await self._connect_vertex(resuming=False):
                 return
 
@@ -1889,7 +1909,8 @@ class GeminiLiveSession:
                 with contextlib.suppress(Exception):
                     await self._vertex_ws.close()
                 self._vertex_ws = None
-            async with sessions_lock:
+            if registered:
+                # Shield cleanup from cancellation so _ACTIVE_SESSIONS NEVER leaks (R2-B1)
                 if _ACTIVE_SESSIONS.get(self.principal_key) is self:
                     _ACTIVE_SESSIONS.pop(self.principal_key, None)
             if fence is not None:
