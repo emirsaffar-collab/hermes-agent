@@ -9,16 +9,19 @@ import { DiffCount } from '@/components/ui/diff-count'
 import { Tip } from '@/components/ui/tooltip'
 import { useDelayedTrue } from '@/hooks/use-delayed-true'
 import { useI18n } from '@/i18n'
+import { sessionTitle } from '@/lib/chat-runtime'
 import { displayPath } from '@/lib/display-path'
 import { cn } from '@/lib/utils'
 import { $panesFlipped } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
+import { $projectTree } from '@/store/project-tree'
 import {
   $reviewDiff,
   $reviewDiffLoading,
   $reviewFiles,
   $reviewIsRepo,
   $reviewLoading,
+  $reviewPinnedChatId,
   $reviewRevertTarget,
   $reviewScope,
   $reviewScopeCwd,
@@ -46,6 +49,8 @@ import {
   updateReviewComment
 } from '@/store/review-comments'
 import { $currentCwd } from '@/store/session'
+import { $cronSessions, $messagingSessions, $sessions, $unlistedSessionOwnerRows } from '@/store/session'
+import { loadedSessionRow } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 
 import { SidebarPanelLabel } from '../../shell/sidebar-label'
@@ -177,7 +182,12 @@ export function ReviewPane() {
         </RightSidebarSectionHeader>
       )}
 
-      {showChrome && <ReviewScopeRow />}
+      {showChrome && (
+        <>
+          <ReviewPinnedChat />
+          <ReviewScopeRow />
+        </>
+      )}
 
       {showChrome ? (
         hasFiles ? (
@@ -307,4 +317,45 @@ export function ReviewPane() {
       />
     </aside>
   )
+}
+
+/** Names the chat this Review belongs to while another chat is focused: the pane keeps its chat's
+ *  repo (it never jumps to the focused one), so the label says whose diff is on screen. */
+function ReviewPinnedChat() {
+  const { t } = useI18n()
+  const pinned = useStore($reviewPinnedChatId)
+  const title = useLoadedSessionTitle(pinned)
+
+  if (!pinned) {
+    return null
+  }
+
+  const label = title ? t.statusStack.coding.pinnedTo(title) : t.statusStack.coding.pinnedToOtherChat
+
+  return (
+    <div
+      className="flex min-w-0 items-center gap-1.5 px-3 pb-1.5 text-[0.7rem] text-(--ui-text-tertiary)"
+      data-slot="review-pinned-chat"
+      data-suppress-pane-reveal-side=""
+    >
+      <Codicon aria-hidden name="pinned" size="0.75rem" />
+      <span className="min-w-0 truncate" title={label}>
+        {label}
+      </span>
+    </div>
+  )
+}
+
+/** A chat's title from every slice the sidebar has loaded (recents, cron, messaging, unlisted rows,
+ *  and the project tree, where an older tile's row often lives), re-read when any of them lands. */
+function useLoadedSessionTitle(storedSessionId: null | string): null | string {
+  useStore($sessions)
+  useStore($cronSessions)
+  useStore($messagingSessions)
+  useStore($unlistedSessionOwnerRows)
+  useStore($projectTree)
+
+  const row = storedSessionId ? loadedSessionRow(storedSessionId) : undefined
+
+  return row ? sessionTitle(row) : null
 }

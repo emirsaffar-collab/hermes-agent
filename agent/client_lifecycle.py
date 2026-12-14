@@ -210,7 +210,7 @@ class ClientLifecycleMixin:
             # ``cron:<job>:<uuid>``, subagents: ``subagent-N-xxxx``), which differs from session_id;
             # cleanup_vm(session_id) only invalidates ShellFileOperations env cache, so agent close
             # must release read/write/skill trackers for task_id, rotated parent IDs, and all owned task IDs (#114446).
-            from tools.file_tools import clear_file_ops_cache
+            from tools.builtin.files.tool import clear_file_ops_cache
             from tools.skills_tool_dedup import clear_skill_view_state
             owners = {
                 task_id,

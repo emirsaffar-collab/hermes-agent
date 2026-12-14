@@ -5,6 +5,7 @@ import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc }
 import type { GatewayEndpoint } from './local-gateway'
 import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, localGatewayDial, nativeGatewayHttpHeaders, registerRemoteGatewayTickets, restartLocalGatewayBehind, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
+import { looksBinary } from './looks-binary'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
 const localGatewayDials = createLocalGatewayDials()
 configurePythonGatewayTicketClient(createGatewayTicketResolver(
@@ -54,6 +55,7 @@ import {
   appVersionInfo,
   type AppVersionInfo,
   assertSourceUpdateChannel,
+  desktopVersionInfo,
   nativeAboutVersion,
   packagedReleaseChannel
 } from './app-version'
@@ -447,6 +449,7 @@ import {
   buildRegistryProfileRoutes,
   isLocalEnumerationFailure,
   localRouteFallbackProfiles,
+  profileRouteConnections,
   undialedSshRouteSeeds
 } from './plugin-profile-routes'
 import { resolvePortalBaseUrl } from './portal-session'
@@ -455,6 +458,7 @@ import { readPreUpdateBackupEnabled } from './pre-update-backup-config'
 import { registerPreparedSubmissions } from './prepared-submissions'
 import { attachPresenceSource, sendToEveryWindow } from './presence'
 import { capturePreviewContents } from './preview-capture'
+import { installPreviewFileScope } from './preview-file-scope'
 import { onPreviewWatchOwnerDestroyed, sendPreviewFileChangedToOwner } from './preview-file-watch'
 import { previewGuestInputAction } from './preview-guest-escape'
 import { registerPreviewGuestIpc } from './preview-guest-ipc'
@@ -549,7 +553,11 @@ import {
   revalidateRemoteConnection,
   revalidateSuspectPooledRemoteBackends
 } from './remote-liveness'
-import { resolveRemoteOauthTicket, rosterSourceEnumerationTimeoutMs } from './remote-oauth-ticket'
+import {
+  resolveRemoteOauthTicket,
+  rosterSourceEnumerationTimeoutMs,
+  withRosterEnumerationDeadline
+} from './remote-oauth-ticket'
 import { createRemoteOwnerCache } from './remote-owner-cache'
 import { remoteSessionCookies } from './remote-session-cookies'
 import {
@@ -579,6 +587,7 @@ import {
 } from './secret-storage-policy'
 import { selectPathsDialogProperties } from './select-paths-dialog'
 import { selectRunnableBinary } from './select-runnable-binary'
+import { denyAllPermissions, installSessionPermissionPolicy } from './session-permission-policy'
 import {
   buildInstanceWindowUrl,
   buildSessionWindowUrl,
@@ -670,6 +679,7 @@ import type { ElectronUpdaterClientDeps } from './updater/electron-updater-clien
 import { ExternalStrategy } from './updater/external'
 import { readUpdatesFeedBaseFromConfig, resolveFeedBaseUrl } from './updater/feed-config'
 import { UpdateOperation } from './updater/operation'
+import { packageUpdateGateways, type PackageUpdateHandoff } from './updater/package-update-gateways'
 import { createDesktopPrestageController, registerPrestageIpc } from './updater/prestage-controller'
 import {
   type ConsumedRelaunch,
@@ -1686,27 +1696,6 @@ const PREVIEW_LANGUAGE_BY_EXT = {
   '.yaml': 'yaml',
   '.yml': 'yaml',
   '.zsh': 'shell'
-}
-
-function looksBinary(buffer) {
-  if (!buffer.length) {
-    return false
-  }
-
-  let suspicious = 0
-
-  for (const byte of buffer) {
-    if (byte === 0) {
-      return true
-    }
-
-    // Allow common whitespace controls: tab, LF, CR.
-    if (byte < 32 && byte !== 9 && byte !== 10 && byte !== 13) {
-      suspicious += 1
-    }
-  }
-
-  return suspicious / buffer.length > 0.12
 }
 
 function previewFileMetadata(filePath, mimeType) {
@@ -3425,6 +3414,7 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
 
     if (appInstallerMod) {
       const payload: PayloadInfo = requireBundledPayload(mechanism)
+      const handoff = packageUpdateHandoff(payload)
 
       return appInstallerMod.createAppInstallerStrategy(
         {
@@ -3434,7 +3424,8 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
           feedBaseUrl: resolveDesktopFeedBaseUrl(), identityName: PRODUCT_IDENTITY.msixAppIdWithOrg,
           resourcesPath: process.resourcesPath,
           appVersion: INSTALL_STAMP?.channelBuild?.windowsVersion ?? app.getVersion(),
-          log: rememberLog, teardownBundledBackend, restoreBundledBackend, emitUpdateProgress
+          log: rememberLog, teardownBundledBackend: handoff.teardown, restoreBundledBackend: handoff.restore,
+          emitUpdateProgress
         },
         target
       )
@@ -3442,12 +3433,13 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
 
     if (storeMod) {
       const payload: PayloadInfo = requireBundledPayload(mechanism)
+      const handoff = packageUpdateHandoff(payload)
 
       return storeMod.createStoreStrategy({
         python: payload.storePython, module: 'hermes_cli.windows_store_update',
         pythonPath: payloadPythonPath(payload), env: process.env,
         windowHandle: () => (BrowserWindow.getFocusedWindow() ?? mainWindow)?.getNativeWindowHandle() ?? null,
-        appVersion: app.getVersion(), teardown: teardownBundledBackend, restore: restoreBundledBackend,
+        appVersion: app.getVersion(), teardown: handoff.teardown, restore: handoff.restore,
         emitProgress: emitUpdateProgress, quit: () => app.quit(),
         registerPendingRelaunch: (fromVersion: string): Promise<RelaunchRegistration> =>
           registerUpdateRelaunch(app, fromVersion, {
@@ -3597,6 +3589,13 @@ async function teardownBundledBackend(): Promise<void> {
     backendStartFailure = new AggregateError(errors, 'Backend shutdown failed')
     throw backendStartFailure
   }
+}
+
+function packageUpdateHandoff(payload: PayloadInfo): PackageUpdateHandoff {
+  return packageUpdateGateways({
+    python: payload.storePython, pythonPath: payloadPythonPath(payload), env: process.env, hermesHome: HERMES_HOME,
+    ownerPid: process.pid, log: rememberLog, teardown: teardownBundledBackend, restore: restoreBundledBackend
+  })
 }
 
 async function restoreBundledBackend(): Promise<void> {
@@ -6624,21 +6623,9 @@ function installDownloadHandling() {
 }
 
 function installMediaPermissions() {
-  // Async request handler: the prompt-style path (most platforms).
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-    callback(isMediaCapturePermission(permission, details))
-  })
-
-  // Synchronous check handler: Chromium consults this for getUserMedia on
-  // Windows in addition to (or instead of) the request handler. Without it,
-  // the check defaults to false and capture is denied before the request
-  // handler ever runs. The check handler carries no mediaTypes metadata, so
-  // the shared predicate runs with `undefined` details and allows the capture
-  // permissions — identical policy to the request handler below, just without
-  // the metadata refinement (absent metadata is allowed there too).
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-    return isMediaCapturePermission(permission, undefined)
-  })
+  // The app's own windows: microphone/camera capture and fullscreen (see
+  // isMediaCapturePermission for the Windows check-handler and metadata rules).
+  installSessionPermissionPolicy(session.defaultSession, isMediaCapturePermission)
 }
 
 // ---------------------------------------------------------------------------
@@ -6679,7 +6666,8 @@ function getOauthSession() {
     return oauthSession
   }
 
-  oauthSession = session.fromPartition(OAUTH_SESSION_PARTITION)
+  // Sign-in pages in this jar never need a browser permission.
+  oauthSession = installSessionPermissionPolicy(session.fromPartition(OAUTH_SESSION_PARTITION), denyAllPermissions)
   installRemoteHeaderRulesOnSession(oauthSession)
 
   return oauthSession
@@ -6724,7 +6712,7 @@ function oauthSessionForPartition(partition) {
   let sess = oauthSessionsByPartition.get(partition)
 
   if (!sess) {
-    sess = session.fromPartition(partition)
+    sess = installSessionPermissionPolicy(session.fromPartition(partition), denyAllPermissions)
     oauthSessionsByPartition.set(partition, sess)
     installRemoteHeaderRulesOnSession(sess)
   }
@@ -7470,12 +7458,11 @@ async function freshGatewayWsUrl(profile, webContentsId) {
 //     the existing bearer transport (REST + ws-ticket) is reused as-is.
 // No embedded window and no partition cookies are involved for cloud.
 
-// Hermes Cloud (hermes-cloud-runtime.ts): the desktop portal session shares the encrypted
-// native token store (and its keychain-optional policy) with gateway tokens; rows the local
-// gateway saved for its Nous accounts mint through that gateway, which is never spawned
-// just to list (null); a Cloud row's own dial starts it (startLocalGateway), even on a remote primary.
-const localGatewayCall = async (requestPath, request) =>
-  fetchJsonForBackend(await ensureRegistryBackend(LOCAL_CONNECTION_ID, 'default', '', { authHost: true }), requestPath, request)
+// Hermes Cloud (hermes-cloud-runtime.ts): the portal session shares the encrypted native token store (and its
+// keychain-optional policy) with gateway tokens; rows the local gateway saved mint through it, never spawned just to
+// list (null) or to name it (passive); a Cloud row's own dial starts it (startLocalGateway), even on a remote primary.
+const localGatewayDescriptor = (passive = false) => ensureRegistryBackend(LOCAL_CONNECTION_ID, 'default', '', { authHost: true, passive })
+const localGatewayCall = async (requestPath, request) => fetchJsonForBackend(await localGatewayDescriptor(), requestPath, request)
 const hermesCloud = createHermesCloudRuntime({
   userDataDir: () => app.getPath('userData'),
   portalBaseUrl: resolvePortalBaseUrl,
@@ -7493,6 +7480,7 @@ const hermesCloud = createHermesCloudRuntime({
   openExternal: url => shell.openExternal(url),
   localGateway: () =>
     shouldDeferLocalEnumeration(localRouteForRoster(), backendPool.keys(), LOCAL_CONNECTION_ID) ? null : localGatewayCall,
+  localGatewayDescriptor: () => localGatewayDescriptor(true).catch(() => null),
   startLocalGateway: () => localGatewayCall,
   readRegistry: readDesktopConnectionsRegistry,
   log: rememberLog
@@ -11480,10 +11468,9 @@ function installPreviewGuestEscapeHatch() {
 }
 
 /**
- * Give the preview pane's `<webview>` guests a preload — and ONLY those
- * guests. The pane's webview is the one `webview` tag in the app and it
- * always carries the `persist:hermes-preview` partition, so the partition is
- * the ownership key: any future webview that does not opt into that partition
+ * Give the preview pane's `<webview>` guests a preload and a file:// gate (preview-file-scope.ts) — and ONLY
+ * those guests. The pane's webview is the one `webview` tag in the app and it always carries a preview-family
+ * partition, so the partition is the ownership key: any future webview that does not opt into that partition
  * inherits nothing from this mechanism.
  *
  * The preload (preview-guest-preload-entry.ts) never opens anything itself.
@@ -11502,7 +11489,7 @@ function installPreviewGuestPreload() {
 
     contents.on('will-attach-webview', (_attachEvent, webPreferences, params) => {
       applyPreviewGuestAttachPrefs(webPreferences, params.partition, PREVIEW_GUEST_PRELOAD_PATH, p =>
-        session.fromPartition(p)
+        installPreviewFileScope(session.fromPartition(p))
       )
     })
   })
@@ -13775,7 +13762,7 @@ ipcMain.handle('hermes:local-backend:probe', async () => {
 ipcMain.handle('hermes:connection-config:get', async (_event, profile) =>
   sanitizeDesktopConnectionConfig(readDesktopConnectionConfig(), profile)
 )
-ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames) => {
+ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames, connectionId) => {
   const fallbackProfileNames = Array.isArray(rawProfileNames)
     ? rawProfileNames
         .filter(name => typeof name === 'string')
@@ -13784,7 +13771,13 @@ ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames) =
         .slice(0, 256)
     : []
 
-  const registry = readDesktopConnectionsRegistry()
+  const currentRegistry = readDesktopConnectionsRegistry()
+
+  const registry = {
+    ...currentRegistry,
+    connections: profileRouteConnections(currentRegistry.connections, connectionId)
+  }
+
   const enumerations = await enumerateRegistryAgentSources(registry)
   let agents = buildAgentRoster(enumerations, { primaryConnectionId: registry.primary })
 
@@ -14141,22 +14134,6 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
   // the renderer painted stale rows for the entire outage (and the roster IPC
   // hung >30s in live repro). Bound each source's enumeration; a timeout is
   // reported like any other unreachable source and retried on the next poll.
-  const withEnumerationDeadline = async <T>(work: Promise<T>, timeoutMs: number): Promise<T> => {
-    let timer: ReturnType<typeof setTimeout> | null = null
-
-    try {
-      return await Promise.race([
-        work,
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('roster enumeration timed out')), timeoutMs)
-        })
-      ])
-    } finally {
-      if (timer !== null) {
-        clearTimeout(timer)
-      }
-    }
-  }
 
   return withoutInteractiveOauthLogin(() =>
     Promise.all(
@@ -14208,7 +14185,7 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
             // Claim-guarded (#90812): this ~5s roster poll can race a renderer's
             // own reconnect dial for the same connection; coalescing avoids
             // bootstrapping a second SSH tunnel / remote dashboard.
-            const descriptor: any = await withEnumerationDeadline(
+            const descriptor: any = await withRosterEnumerationDeadline(
               Promise.resolve(
                 backendDialClaims.run(backendScopeKey(connection.id, null), () =>
                   launchedProfiles.rosterBackend(connection.kind, () => ensureRegistryBackend(connection.id, null))
@@ -16400,11 +16377,13 @@ async function detectRendererSkew() {
   return checkRendererSkew(resolveUpdateRoot())
 }
 
-// Re-resolve the focused window's live Hermes version just before showing the native About
-// panel, so an in-place `hermes update` shows without a restart. macOS only (no-op elsewhere).
+// Re-resolve this install's version (never the connected backend's) just before showing the native
+// About panel, so an in-place `hermes update` shows without a restart. macOS only (no-op elsewhere).
 function showAboutPanelFresh(): void {
-  const scope = windowConnectionRoutes.versionScopeFor(BrowserWindow.getFocusedWindow() ?? mainWindow)
-  void Promise.all([detectRendererSkew(), resolveHermesVersion(scope)]).then(([skew, version]) => {
+  void Promise.all([
+    detectRendererSkew(),
+    resolveDesktopClientVersion(INSTALL_STAMP, resolveUpdateRoot(), HERMES_HOME, app.getVersion())
+  ]).then(([skew, version]) => {
     const info: AppVersionInfo = appVersionInfo(INSTALL_STAMP, version, app.getVersion())
     // The product name already identifies canary and commit builds. Never pass
     // through empty/placeholder: the panel would render the bundle's 0.0.0 (#124581).
@@ -16419,17 +16398,14 @@ function showAboutPanelFresh(): void {
 }
 
 ipcMain.handle('hermes:version', async (_event, scope?: { connectionId?: string; profile?: string }) => {
-  const [skew, version, clientVersion] = await Promise.all([
+  const [skew, backend, client] = await Promise.all([
     detectRendererSkew(),
     resolveHermesVersion(scope),
     resolveDesktopClientVersion(INSTALL_STAMP, resolveUpdateRoot(), HERMES_HOME, app.getVersion())
   ])
 
   return {
-    ...appVersionInfo(INSTALL_STAMP, version, app.getVersion()),
-    // Both sides, labelled: the backend the active connection runs, and this machine's install.
-    backendVersion: version,
-    clientVersion,
+    ...desktopVersionInfo(INSTALL_STAMP, { backend, client }, app.getVersion()),
     electronVersion: process.versions.electron,
     nodeVersion: process.versions.node,
     platform: process.platform,

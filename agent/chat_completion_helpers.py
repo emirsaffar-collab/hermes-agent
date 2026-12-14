@@ -1474,7 +1474,6 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
     from agent.codex_responses_adapter import classify_responses_route
     from agent.native_compaction import native_compaction_context_management
     is_codex_backend, is_xai_responses, endpoint = classify_responses_route(agent)
-    # Native server-side compaction (gpt-5.6 on direct OpenAI / ChatGPT Codex routes only); None elsewhere.
     context_management = native_compaction_context_management(agent, is_codex_backend=is_codex_backend,
         is_xai_responses=is_xai_responses, endpoint=endpoint)
     # xAI's /responses 400s on ``pattern``/``format`` keywords and ``enum`` values containing ``/`` (#27197).
@@ -2377,12 +2376,12 @@ def cleanup_task_resources(agent, task_id: str) -> None:
     try:
         sid = getattr(agent, "session_id", None) or ""
         if getattr(agent, "_persist_disabled", False):
-            from tools.file_tools import clear_file_ops_cache
+            from tools.builtin.files.tool import clear_file_ops_cache
             from tools.skills_tool_dedup import clear_skill_view_state
             clear_file_ops_cache(task_id)
             clear_skill_view_state(task_id)
         elif sid and sid != task_id and task_id in (getattr(agent, "_rotated_from_session_ids", None) or ()):
-            from tools.file_tools import migrate_file_ops_state
+            from tools.builtin.files.tool import migrate_file_ops_state
             from tools.skills_tool_dedup import migrate_skill_view_state
             migrate_file_ops_state(task_id, sid)
             migrate_skill_view_state(task_id, sid)

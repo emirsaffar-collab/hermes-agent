@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import contextlib
 
-from utils import is_truthy_value
-
 from .method_ctx import bind_module
 
 
@@ -96,21 +94,11 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     the deferred ``get_model_context_length`` resolution).
     """
     cfg = cfg if isinstance(cfg, dict) else {}
-    raw_comp = cfg.get("compression")
-    compression = raw_comp if isinstance(raw_comp, dict) else {}
+    section = cfg.get("compression")
+    compression = section if isinstance(section, dict) else {}
     from agent.agent_init import config_context_length_for_runtime, set_config_context_length
-    enabled_raw = compression.get("enabled", True)
-    agent.compression_enabled = enabled_raw if isinstance(enabled_raw, bool) else str(enabled_raw).lower() in {"true", "1", "yes"}
-    agent.codex_responses_native_compaction = is_truthy_value(compression.get("codex_responses_native", False))
-    agent.compression_checkpoint_required = is_truthy_value(compression.get("checkpoint_required"), default=False)
-    native_threshold_raw = compression.get("codex_responses_compact_threshold", 200_000)
-    try:
-        if isinstance(native_threshold_raw, bool) or (native_threshold := int(native_threshold_raw)) <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        logger.warning("Invalid compression.codex_responses_compact_threshold=%r; using 200000.", native_threshold_raw)
-        native_threshold = 200_000
-    agent.codex_responses_compact_threshold = native_threshold
+    from agent.native_compaction import apply_live_compaction_settings
+    apply_live_compaction_settings(agent, compression)
     _was_in_place = bool(getattr(agent, "compression_in_place", False))
     in_place_raw = compression.get("in_place", False)
     agent.compression_in_place = in_place_raw if isinstance(in_place_raw, bool) else str(in_place_raw).lower() in {"true", "1", "yes"}

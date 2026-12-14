@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from speech.synthesis.delivery import (
     _ffmpeg_run, _origin, _remove_quietly, _section, _wrap_pcm_as_wav, _write_wav_bytes_as,
 )
+from speech.elevenlabs_error import elevenlabs_api_failure
 from hermes_cli.version_info import hermes_user_agent
 
 logger = logging.getLogger("tools.tts_tool")
@@ -396,12 +397,15 @@ def _generate_elevenlabs(text: str, output_path: str, tts_config: dict[str, Any]
     api_key = _require_key("ELEVENLABS_API_KEY", "elevenlabs", "Get one at https://elevenlabs.io/")
     el_config = tts_config.get("elevenlabs") or {}
     client = _origin()._import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(el_config))
-    audio_generator = client.text_to_speech.convert(
-        text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
-        model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
-        output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128")
-    with open(output_path, "wb") as f:
-        f.writelines(audio_generator)
+    try:
+        audio_generator = client.text_to_speech.convert(
+            text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+            model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
+            output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128")
+        with open(output_path, "wb") as f:
+            f.writelines(audio_generator)  # the SDK raises its ApiError on the first chunk
+    except Exception as exc:
+        raise elevenlabs_api_failure("ElevenLabs TTS", exc) from exc
     return output_path
 
 
@@ -718,7 +722,7 @@ def _compose_gemini_tts_prompt(text: str, gemini_config: dict[str, Any], persona
     for pattern in (r"\{\{\s*transcript\s*\}\}", r"\{\s*transcript\s*\}"):
         compiled = re.compile(pattern, flags=re.IGNORECASE)
         if compiled.search(persona_prompt):
-            return f"{preamble}\n\n{compiled.sub(transcript, persona_prompt)}".strip()
+            return f"{preamble}\n\n{compiled.sub(lambda _m: transcript, persona_prompt)}".strip()
     return f"{preamble}\n\n{persona_prompt}\n\n#### TRANSCRIPT\n{transcript}".strip()
 
 

@@ -1221,11 +1221,14 @@ class MCPServerTask:
                 rejection_sink=self._http_rejection,
                 server_name=self.name,
             ) as http_client:
-                async with streamable_http_client(
-                    url,
-                    http_client=http_client,
-                    max_sse_event_size=_MCP_HTTP_MAX_BODY_BYTES,
-                ) as streams:
+                _shc_kwargs: dict[str, Any] = {"http_client": http_client}
+                try:
+                    import inspect as _inspect
+                    if "max_sse_event_size" in _inspect.signature(streamable_http_client).parameters:
+                        _shc_kwargs["max_sse_event_size"] = _MCP_HTTP_MAX_BODY_BYTES
+                except (TypeError, ValueError):
+                    _shc_kwargs["max_sse_event_size"] = _MCP_HTTP_MAX_BODY_BYTES
+                async with streamable_http_client(url, **_shc_kwargs) as streams:
                     yield streams
 
         return _owned_client_streams()

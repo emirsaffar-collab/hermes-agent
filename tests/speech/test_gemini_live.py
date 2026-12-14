@@ -1,586 +1,421 @@
-"""Unit & contract tests for the Vertex AI Gemini Live bidirectional voice bridge."""
+"""Tests for native Gemini Live voice chat mode backend, status, config schema, and routes."""
 
 from __future__ import annotations
 
-import asyncio
-import base64
+import io
 import json
-from typing import Any, Dict, List
+import urllib.error
 
 import pytest
+from starlette.testclient import TestClient
 
-from speech.voice.gemini_live import (
-    DEFAULT_GEMINI_LIVE_LOCATION,
-    DEFAULT_GEMINI_LIVE_MODEL,
-    DEFAULT_GEMINI_LIVE_VOICE,
-    GeminiLiveConfig,
-    GeminiLiveSession,
-    build_setup_message,
-    build_vertex_model_resource,
-    build_vertex_ws_url,
-    extract_ambient_commitments,
-    normalize_voice_name,
-    sanitize_error_message,
-)
+from hermes_cli import web_server
+from speech.voice import gemini_live
+from speech.voice.live_policy import LIVE_PERSONA
+
+# Built at runtime so no key-shaped literal sits in the tree.
+_FAKE_GOOGLE_KEY = "AIzaSy" + "TestKeyValue0123456789abcdefghijk"
+_FAKE_GOOGLE_KEY_2 = "AIzaSy" + "OtherKeyValue9876543210zyxwvutsrq"
+_FAKE_GOOGLE_AQ_KEY = "AQ." + "Ab8RN6TestKeyValue0123456789abcdefghijklmn"
 
 
-class FakeClientWebSocket:
-    def __init__(self, incoming: List[Dict[str, Any]]) -> None:
-        self._in: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
-        for msg in incoming:
-            self._in.put_nowait(msg)
-        self.sent_json: List[Dict[str, Any]] = []
-        self.sent_bytes: List[bytes] = []
-        self.closed_codes: List[int] = []
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict):
+        self._raw = json.dumps(payload).encode("utf-8")
 
-    def push(self, msg: Dict[str, Any]) -> None:
-        self._in.put_nowait(msg)
+    def read(self) -> bytes:
+        return self._raw
 
-    async def receive(self) -> Dict[str, Any]:
-        return await self._in.get()
+    def __enter__(self):
+        return self
 
-    async def send_json(self, data: Dict[str, Any]) -> None:
-        self.sent_json.append(data)
-
-    async def send_bytes(self, data: bytes) -> None:
-        self.sent_bytes.append(data)
-
-    async def close(self, code: int = 1000, reason: str = "") -> None:
-        self.closed_codes.append(code)
+    def __exit__(self, *exc):
+        return False
 
 
-class FakeVertexWebSocket:
-    def __init__(self, script: List[Dict[str, Any]], *, close_after_script: bool = False) -> None:
-        self._script: asyncio.Queue[Any] = asyncio.Queue()
-        for item in script:
-            self._script.put_nowait(item)
-        if close_after_script:
-            self._script.put_nowait(StopAsyncIteration())
-        self.sent: List[Dict[str, Any]] = []
-        self.closed = False
-
-    def push(self, payload: Dict[str, Any]) -> None:
-        self._script.put_nowait(payload)
-
-    async def send(self, text: str) -> None:
-        self.sent.append(json.loads(text))
-
-    async def recv(self) -> str:
-        item = await self._script.get()
-        if isinstance(item, BaseException):
-            raise item
-        return json.dumps(item)
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-def test_vertex_ws_url_routing():
-    assert build_vertex_ws_url("eu", "v1") == (
-        "wss://aiplatform.eu.rep.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
-    )
-    assert build_vertex_ws_url("us", "v1beta1") == (
-        "wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
-    )
-    assert build_vertex_ws_url("europe-west4", "v1") == (
-        "wss://europe-west4-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
-    )
-    assert build_vertex_model_resource("uop-atlas", "eu", "gemini-3.8-live") == (
-        "projects/uop-atlas/locations/eu/publishers/google/models/gemini-3.8-live"
+def _http_error(code: int, body: dict | str) -> urllib.error.HTTPError:
+    raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body.encode("utf-8")
+    return urllib.error.HTTPError(
+        gemini_live.TOKEN_URL,
+        code,
+        "Bad Request",
+        {},
+        io.BytesIO(raw),
     )
 
 
-def test_voice_normalization_and_error_redaction():
-    assert normalize_voice_name("aoede") == "Aoede"
-    assert normalize_voice_name("KORE") == "Kore"
-    assert normalize_voice_name("not-a-real-voice") == DEFAULT_GEMINI_LIVE_VOICE
-    synthetic_bearer = "Bearer " + "sampleTokenValue1234567890"
-    redacted = sanitize_error_message(f"HTTP 401 {synthetic_bearer} failed")
-    assert "sampleTokenValue" not in redacted
-    assert "[REDACTED]" in redacted
+@pytest.fixture
+def _no_gemini_env(monkeypatch):
+    for name in (*gemini_live.KEY_ENV_NAMES, "GEMINI_LIVE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
 
 
-def test_setup_message_contains_cost_and_resumption_guards():
-    cfg = GeminiLiveConfig()
-    msg = build_setup_message(project_id="uop-atlas", cfg=cfg, voice="Kore", language_hint="sv")
-    setup = msg["setup"]
-    assert setup["model"].endswith(f"/models/{DEFAULT_GEMINI_LIVE_MODEL}")
-    assert f"/locations/{DEFAULT_GEMINI_LIVE_LOCATION}/" in setup["model"]
-    assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
-    assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
-    assert setup["contextWindowCompression"]["triggerTokens"] == "32000"
-    assert setup["contextWindowCompression"]["slidingWindow"]["targetTokens"] == "16000"
-    assert setup["sessionResumption"] == {}
-    tool_names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
-    assert tool_names == {"capture_task", "recall_memory", "hermes_ask"}
+class TestKeyResolutionAndScrubbing:
+    def test_inline_api_key_wins_over_env(self, _no_gemini_env):
+        _no_gemini_env.setenv("GEMINI_API_KEY", _FAKE_GOOGLE_KEY_2)
+        key, source = gemini_live.resolve_gemini_live_api_key({"api_key": f" {_FAKE_GOOGLE_KEY} "})
+        assert key == _FAKE_GOOGLE_KEY
+        assert source == "voice.gemini_live.api_key"
 
-    resumed = build_setup_message(project_id="uop-atlas", cfg=cfg, resumption_handle="handle-xyz")
-    assert resumed["setup"]["sessionResumption"] == {"handle": "handle-xyz"}
+    def test_env_precedence(self, _no_gemini_env):
+        _no_gemini_env.setenv("GOOGLE_API_KEY", "google-key")
+        assert gemini_live.resolve_gemini_live_api_key({}) == ("google-key", "GOOGLE_API_KEY")
+        _no_gemini_env.setenv("GEMINI_API_KEY", "gemini-key")
+        assert gemini_live.resolve_gemini_live_api_key({}) == ("gemini-key", "GEMINI_API_KEY")
+
+    def test_every_advertised_key_is_settable_from_desktop_keys(self, _no_gemini_env):
+        """The status reason names only keys the Keys page can set; the old voice-only key is still
+        read, but last, so the Gemini key the user manages there is the one Gemini Live uses."""
+        from hermes_cli.config import OPTIONAL_ENV_VARS
+
+        reason = gemini_live.resolve_gemini_live_status({})["reason"]
+        named = [name for name in ("GEMINI_LIVE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY") if name in reason]
+        assert named and all(name in OPTIONAL_ENV_VARS for name in named)
+        _no_gemini_env.setenv("GEMINI_LIVE_API_KEY", "legacy-key")
+        assert gemini_live.resolve_gemini_live_api_key({}) == ("legacy-key", "GEMINI_LIVE_API_KEY")
+        _no_gemini_env.setenv("GEMINI_API_KEY", "gemini-key")
+        assert gemini_live.resolve_gemini_live_api_key({}) == ("gemini-key", "GEMINI_API_KEY")
+
+    def test_key_in_the_profile_dotenv_resolves(self, _no_gemini_env):
+        from hermes_constants import get_hermes_home
+
+        (get_hermes_home() / ".env").write_text(f"GEMINI_API_KEY={_FAKE_GOOGLE_KEY}\n", encoding="utf-8")
+        assert gemini_live.resolve_gemini_live_api_key({}) == (_FAKE_GOOGLE_KEY, "GEMINI_API_KEY")
+
+    def test_no_key_anywhere(self, _no_gemini_env):
+        assert gemini_live.resolve_gemini_live_api_key({}) == ("", "")
+
+    def test_scrub_redacts_google_keys_from_http_and_url_errors(self, monkeypatch):
+        def fail_http(*_a, **_k):
+            raise _http_error(403, {"error": {"message": f"API key not valid: {_FAKE_GOOGLE_KEY}"}})
+
+        monkeypatch.setattr(gemini_live, "open_credentialed_url", fail_http)
+        with pytest.raises(RuntimeError) as exc_info:
+            gemini_live._google_request(gemini_live.TOKEN_URL, _FAKE_GOOGLE_KEY, {"uses": 1})
+        assert _FAKE_GOOGLE_KEY not in str(exc_info.value)
+        assert "[redacted]" in str(exc_info.value)
+
+        def fail_url(*_a, **_k):
+            raise urllib.error.URLError(f"tunnel failed for key={_FAKE_GOOGLE_KEY}")
+
+        monkeypatch.setattr(gemini_live, "open_credentialed_url", fail_url)
+        with pytest.raises(RuntimeError) as exc_info2:
+            gemini_live._google_request(gemini_live.MODELS_URL, _FAKE_GOOGLE_KEY)
+        assert _FAKE_GOOGLE_KEY not in str(exc_info2.value)
+        assert "[redacted]" in str(exc_info2.value)
+
+    def test_scrub_redacts_the_newer_aq_key_format(self, monkeypatch):
+        """Google's ``AQ.`` keys must be scrubbed like ``AIza`` ones: the rig's key is that shape."""
+        def fail_http(*_a, **_k):
+            raise _http_error(400, {"error": {"message": f"API key not valid: {_FAKE_GOOGLE_AQ_KEY}"}})
+
+        monkeypatch.setattr(gemini_live, "open_credentialed_url", fail_http)
+        with pytest.raises(RuntimeError) as exc_info:
+            gemini_live._google_request(gemini_live.TOKEN_URL, _FAKE_GOOGLE_AQ_KEY, {"uses": 1})
+        assert _FAKE_GOOGLE_AQ_KEY not in str(exc_info.value)
 
 
-def test_extract_ambient_commitments_dedups_and_ignores_chitchat():
-    transcript = [
-        {"role": "user", "text": "Hej Hermes, läget?"},
-        {"role": "assistant", "text": "Hej Emir, allt lugnt!"},
-        {"role": "user", "text": "Påminn mig att ringa Jacob Hansen imorgon klockan tio."},
-        {"role": "user", "text": "Remind me to check the Svea invoice refund on Monday."},
-        {"role": "user", "text": "Påminn mig att ringa Jacob Hansen imorgon klockan tio."},
-    ]
-    extracted = extract_ambient_commitments(
-        transcript,
-        already_captured_titles={"check the svea invoice refund"},
-    )
-    assert len(extracted) == 1
-    assert "Jacob Hansen" in extracted[0]
+class TestSetupLockingAndSessionMint:
+    def test_build_gemini_setup_locks_tools_transcription_compression_vad_and_history(self):
+        history = [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check my deploy"}]},
+            {"role": "assistant", "text": "Deploy #42 is green."},
+        ]
+        setup = gemini_live.build_gemini_setup(
+            {
+                "model": "gemini-3.8-live",
+                "voice": "Puck",
+                "instructions": "Prefer metric units.",
+                "google_search": True,
+                "turn_detection": "patient",
+            },
+            history=history,
+            resume_handle="resumption-handle-12345678",
+        )
 
+        assert setup["model"] == "models/gemini-3.8-live"
+        assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+        assert (
+            setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
+            == "Puck"
+        )
 
-@pytest.mark.asyncio
-async def test_session_streams_audio_barge_in_and_tools():
-    pcm_in = b"\x01\x02" * 160
-    pcm_out = b"\x03\x04" * 240
-    client_ws = FakeClientWebSocket([
-        {"type": "websocket.receive", "bytes": pcm_in},
-        {"type": "websocket.receive", "text": json.dumps({"type": "ping"})},
-    ])
-    fake_vertex = FakeVertexWebSocket([
-        {"setupComplete": {}},
-        {"sessionResumptionUpdate": {"newHandle": "h-001", "resumable": True}},
-        {
-            "serverContent": {
-                "inputTranscription": {"text": "Lägg till att ringa Celina", "finished": True},
-                "modelTurn": {
-                    "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(pcm_out).decode()}}]
-                },
-                "outputTranscription": {"text": "Fixat, lagt i Today.", "finished": True},
+        sys_text = setup["systemInstruction"]["parts"][0]["text"]
+        assert LIVE_PERSONA in sys_text
+        assert "ask_hermes" in sys_text
+        assert "steer_hermes" in sys_text
+        assert "cancel_hermes" in sys_text
+        assert "Prefer metric units." in sys_text
+        assert "User: Check my deploy" in sys_text
+        assert "Assistant: Deploy #42 is green." in sys_text
+
+        fn_decls = setup["tools"][0]["functionDeclarations"]
+        assert [d["name"] for d in fn_decls] == ["ask_hermes", "steer_hermes", "cancel_hermes"]
+        assert fn_decls[0]["parameters"]["required"] == ["request"]
+        assert fn_decls[1]["parameters"]["required"] == ["message"]
+        assert "parameters" not in fn_decls[2]
+        assert {"googleSearch": {}} in setup["tools"]
+
+        assert setup["inputAudioTranscription"] == {}
+        assert setup["outputAudioTranscription"] == {}
+        assert setup["contextWindowCompression"] == {"slidingWindow": {}}
+        assert setup["sessionResumption"] == {"handle": "resumption-handle-12345678"}
+        assert setup["realtimeInputConfig"] == {
+            "automaticActivityDetection": {
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "silenceDurationMs": 900,
             }
-        },
-        {
-            "toolCall": {
-                "functionCalls": [
-                    {
-                        "id": "call-1",
-                        "name": "capture_task",
-                        "args": {"title": "Ringa Celina", "category": "followup"},
-                    }
-                ]
-            }
-        },
-        {"serverContent": {"interrupted": True}},
-        {"serverContent": {"turnComplete": True}},
-    ])
-
-    captured_calls: List[Dict[str, Any]] = []
-
-    def fake_capture(**kwargs: Any) -> Dict[str, Any]:
-        captured_calls.append(kwargs)
-        return {
-            "ok": True,
-            "id": "voice-abc123",
-            "title": kwargs["title"],
-            "detail": kwargs.get("detail", ""),
-            "category": kwargs.get("category", "todo"),
-            "dedup": False,
         }
 
-    async def fake_connect(uri: str, token: str):
-        assert "aiplatform.eu.rep.googleapis.com" in uri
-        assert token == "fake-oauth-token"
-        return fake_vertex
+    def test_build_gemini_setup_no_search_and_turn_detection_variants(self):
+        snappy = gemini_live.build_gemini_setup(
+            {"google_search": True, "turn_detection": "snappy"},
+            no_search=True,
+        )
+        assert {"googleSearch": {}} not in snappy["tools"]
+        assert snappy["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] == 350
+        assert snappy["sessionResumption"] == {}
 
-    session = GeminiLiveSession(
-        client_ws,
-        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
-        principal_key="test:emir",
-        auth_resolver=lambda _cfg: ("fake-oauth-token", "uop-atlas"),
-        vertex_connector=fake_connect,
-        capture_poster=fake_capture,
-    )
+        balanced = gemini_live.build_gemini_setup({"google_search": False, "turn_detection": "balanced"})
+        assert {"googleSearch": {}} not in balanced["tools"]
+        assert "realtimeInputConfig" not in balanced
 
-    run_task = asyncio.create_task(session.run())
-    for _ in range(50):
-        types = [m.get("type") for m in client_ws.sent_json]
-        has_tool_resp = any("toolResponse" in m for m in fake_vertex.sent)
-        if "ready" in types and "ambient_captured" in types and "interrupted" in types and "turn_complete" in types and has_tool_resp:
-            break
-        await asyncio.sleep(0.02)
+    def test_create_gemini_session_mints_single_use_ephemeral_token(self, monkeypatch):
+        captured = {}
 
-    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
-    await asyncio.wait_for(run_task, timeout=3.0)
+        def fake_open(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["key"] = req.get_header("X-goog-api-key")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResponse({"name": "auth_tokens/ephemeral-xyz"})
 
-    types = [m.get("type") for m in client_ws.sent_json]
-    assert "ready" in types
-    assert "pong" in types
-    assert "ambient_captured" in types
-    assert "interrupted" in types
-    assert "turn_complete" in types
-    assert client_ws.sent_bytes == [pcm_out]
-    assert len(captured_calls) == 1
-    assert captured_calls[0]["title"] == "Ringa Celina"
-    assert any("realtimeInput" in m for m in fake_vertex.sent)
+        monkeypatch.setattr(gemini_live, "open_credentialed_url", fake_open)
+        monkeypatch.setattr(
+            gemini_live,
+            "_gemini_section",
+            lambda voice=None: {"model": "gemini-3.8-live", "voice": "Kore", "google_search": True},
+        )
+        monkeypatch.setattr(
+            gemini_live,
+            "resolve_gemini_live_api_key",
+            lambda section=None: (_FAKE_GOOGLE_KEY, "GEMINI_API_KEY"),
+        )
 
+        result = gemini_live.create_gemini_session(
+            [{"role": "user", "text": "hello"}],
+            resume_handle="resume-token-abcdef12",
+        )
 
-@pytest.mark.asyncio
-async def test_session_transparent_resumption_on_go_away():
-    client_ws = FakeClientWebSocket([])
-    conn1 = FakeVertexWebSocket([
-        {"setupComplete": {}},
-        {"sessionResumptionUpdate": {"newHandle": "resume-token-99", "resumable": True}},
-        {"goAway": {"timeLeft": "5s"}},
-    ])
-    conn2 = FakeVertexWebSocket([
-        {"setupComplete": {}},
-        {"serverContent": {"turnComplete": True}},
-    ])
-    conns = [conn1, conn2]
+        assert captured["url"] == gemini_live.TOKEN_URL
+        assert captured["key"] == _FAKE_GOOGLE_KEY
+        assert captured["body"]["uses"] == 1
+        assert "expireTime" in captured["body"]
+        assert "newSessionExpireTime" in captured["body"]
+        assert captured["body"]["bidiGenerateContentSetup"]["model"] == "models/gemini-3.8-live"
 
-    async def fake_connect(_uri: str, _token: str):
-        return conns.pop(0)
+        assert result["token"] == "auth_tokens/ephemeral-xyz"
+        assert result["ws_url"] == gemini_live.WS_URL
+        assert result["model"] == "gemini-3.8-live"
+        assert result["voice"] == "Kore"
+        assert result["resumed"] is True
+        assert result["expires_at"].endswith("Z")
+        assert _FAKE_GOOGLE_KEY not in json.dumps(result)
 
-    session = GeminiLiveSession(
-        client_ws,
-        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
-        principal_key="test:resume",
-        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
-        vertex_connector=fake_connect,
-    )
-    run_task = asyncio.create_task(session.run())
-    for _ in range(50):
-        types = [m.get("type") for m in client_ws.sent_json]
-        if "resuming" in types and "resumed" in types and "turn_complete" in types:
-            break
-        await asyncio.sleep(0.02)
+    def test_create_gemini_session_missing_key_and_invalid_model_refuse_before_network(self, monkeypatch):
+        monkeypatch.setattr(
+            gemini_live, "open_credentialed_url", lambda *a, **k: pytest.fail("must not call Google")
+        )
+        monkeypatch.setattr(gemini_live, "_gemini_section", lambda voice=None: {})
+        monkeypatch.setattr(gemini_live, "resolve_gemini_live_api_key", lambda section=None: ("", ""))
 
-    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
-    await asyncio.wait_for(run_task, timeout=3.0)
+        with pytest.raises(gemini_live.MissingGeminiApiKeyError):
+            gemini_live.create_gemini_session()
 
-    types = [m.get("type") for m in client_ws.sent_json]
-    assert "resuming" in types
-    assert "resumed" in types
-    assert conn2.sent[0]["setup"]["sessionResumption"] == {"handle": "resume-token-99"}
+        monkeypatch.setattr(
+            gemini_live,
+            "resolve_gemini_live_api_key",
+            lambda section=None: (_FAKE_GOOGLE_KEY, "GEMINI_API_KEY"),
+        )
+        with pytest.raises(ValueError):
+            gemini_live.create_gemini_session(model="../../bad model!")
 
 
-@pytest.mark.asyncio
-async def test_session_fails_closed_when_vertex_credentials_missing():
-    client_ws = FakeClientWebSocket([])
-    session = GeminiLiveSession(
-        client_ws,
-        cfg=GeminiLiveConfig(ambient_extraction=False),
-        principal_key="test:noauth",
-        auth_resolver=lambda _cfg: (None, None),
-    )
-    await asyncio.wait_for(session.run(), timeout=3.0)
-    assert client_ws.sent_json
-    assert client_ws.sent_json[0]["type"] == "error"
-    assert client_ws.sent_json[0]["code"] == "vertex_auth_unavailable"
+class TestModelListingAndCache:
+    def test_filters_conversational_bidi_models_and_caches_by_key_fingerprint(self, monkeypatch):
+        gemini_live._MODELS_CACHE.clear()
+        calls = []
+
+        def fake_open(req, timeout=0):
+            calls.append((req.full_url, req.get_header("X-goog-api-key")))
+            if "pageToken=p2" in req.full_url:
+                return _FakeHTTPResponse({
+                    "models": [
+                        {
+                            "name": "models/gemini-3.8-live",
+                            "displayName": "Gemini 3.8 Live",
+                            "supportedGenerationMethods": ["bidiGenerateContent"],
+                        },
+                        {
+                            "name": "models/gemini-live-transcribe-1",
+                            "displayName": "Transcribe",
+                            "supportedGenerationMethods": ["bidiGenerateContent"],
+                        },
+                    ]
+                })
+            return _FakeHTTPResponse({
+                "models": [
+                    {
+                        "name": "models/gemini-2.5-flash",
+                        "displayName": "Text Only",
+                        "supportedGenerationMethods": ["generateContent"],
+                    },
+                    {
+                        "name": "models/gemini-2.5-flash-live",
+                        "displayName": "Gemini 2.5 Flash Live",
+                        "supportedGenerationMethods": ["bidiGenerateContent", "generateContent"],
+                    },
+                ],
+                "nextPageToken": "p2",
+            })
+
+        monkeypatch.setattr(gemini_live, "open_credentialed_url", fake_open)
+
+        conversational = gemini_live.list_gemini_live_models(_FAKE_GOOGLE_KEY)
+        assert [m["id"] for m in conversational] == ["gemini-3.8-live", "gemini-2.5-flash-live"]
+        assert len(calls) == 2
+
+        # Second call with same key hits cache (including include_all=True).
+        all_models = gemini_live.list_gemini_live_models(_FAKE_GOOGLE_KEY, include_all=True)
+        assert [m["id"] for m in all_models] == [
+            "gemini-3.8-live",
+            "gemini-2.5-flash-live",
+            "gemini-live-transcribe-1",
+        ]
+        assert len(calls) == 2
+
+        # Different key fingerprint triggers a fresh fetch.
+        gemini_live.list_gemini_live_models(_FAKE_GOOGLE_KEY_2)
+        assert len(calls) == 4
 
 
-@pytest.mark.asyncio
-async def test_session_supersedes_previous_session_for_same_principal():
-    client1 = FakeClientWebSocket([])
-    client2 = FakeClientWebSocket([])
-    v1 = FakeVertexWebSocket([{"setupComplete": {}}])
-    v2 = FakeVertexWebSocket([{"setupComplete": {}}])
-    conns = [v1, v2]
+class TestFastAPIRoutes:
+    @pytest.fixture
+    def client(self, _isolate_hermes_home):
+        c = TestClient(web_server.app)
+        c.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
+        return c
 
-    async def fake_connect(_uri: str, _token: str):
-        return conns.pop(0)
+    def test_gemini_session_route_success_and_error_mapping(self, client, monkeypatch):
+        monkeypatch.setattr(
+            gemini_live,
+            "create_gemini_session",
+            lambda history=None, **kw: {
+                "token": "auth_tokens/t1",
+                "ws_url": gemini_live.WS_URL,
+                "model": kw.get("model") or "gemini-3.8-live",
+                "voice": kw.get("voice") or "Laomedeia",
+                "expires_at": "2026-12-08T00:30:00Z",
+                "resumed": bool(kw.get("resume_handle")),
+            },
+        )
+        ok_resp = client.post(
+            "/api/audio/voice-live/session",
+            json={"engine": "gemini-live", "model": "gemini-3.8-live", "voice": "Puck", "no_search": True},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["ok"] is True
+        assert ok_resp.json()["token"] == "auth_tokens/t1"
+        assert ok_resp.json()["voice"] == "Puck"
 
-    s1 = GeminiLiveSession(
-        client1,
-        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
-        principal_key="test:single",
-        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
-        vertex_connector=fake_connect,
-    )
-    t1 = asyncio.create_task(s1.run())
-    for _ in range(40):
-        if any(m.get("type") == "ready" for m in client1.sent_json):
-            break
-        await asyncio.sleep(0.02)
+        def raise_missing(*_a, **_k):
+            raise gemini_live.MissingGeminiApiKeyError("Gemini Live needs a Gemini API key")
 
-    s2 = GeminiLiveSession(
-        client2,
-        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
-        principal_key="test:single",
-        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
-        vertex_connector=fake_connect,
-    )
-    t2 = asyncio.create_task(s2.run())
-    await asyncio.wait_for(t1, timeout=3.0)
-    assert any(m.get("type") == "session_ended" and m.get("reason") == "superseded" for m in client1.sent_json)
+        monkeypatch.setattr(gemini_live, "create_gemini_session", raise_missing)
+        assert client.post("/api/audio/voice-live/session", json={"engine": "gemini-live"}).status_code == 503
 
-    for _ in range(40):
-        if any(m.get("type") == "ready" for m in client2.sent_json):
-            break
-        await asyncio.sleep(0.02)
-    client2.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
-    await asyncio.wait_for(t2, timeout=3.0)
+        def raise_bad_model(*_a, **_k):
+            raise ValueError("Invalid Gemini Live model id")
 
+        monkeypatch.setattr(gemini_live, "create_gemini_session", raise_bad_model)
+        assert client.post("/api/audio/voice-live/session", json={"engine": "gemini-live", "model": "bad!"}).status_code == 400
 
-def test_socket_registry_includes_gemini_live():
-    from hermes_cli.dashboard_auth.native_http import AUDIO_STREAM_PATHS
-    from hermes_cli.web_routers.webapp import SOCKET_TICKETS
-    from hermes_cli.web_session_sockets import AUDIO_SOCKETS, GEMINI_LIVE_SOCKET
+        def raise_upstream(*_a, **_k):
+            raise RuntimeError(f"upstream rejected {_FAKE_GOOGLE_KEY}")
 
-    assert GEMINI_LIVE_SOCKET == "gemini-live"
-    assert GEMINI_LIVE_SOCKET in AUDIO_SOCKETS
-    assert SOCKET_TICKETS.get(GEMINI_LIVE_SOCKET) == ("gateway_ticket", False)
-    assert "/api/audio/gemini-live/ws" in AUDIO_STREAM_PATHS
+        monkeypatch.setattr(gemini_live, "create_gemini_session", raise_upstream)
+        err_resp = client.post("/api/audio/voice-live/session", json={"engine": "gemini-live"})
+        assert err_resp.status_code == 502
+        assert _FAKE_GOOGLE_KEY not in err_resp.json()["detail"]
 
+    def test_gemini_models_route(self, client, monkeypatch):
+        monkeypatch.setattr(gemini_live, "resolve_gemini_live_api_key", lambda section=None: ("", ""))
+        unavail = client.get("/api/audio/voice-live/gemini/models")
+        assert unavail.status_code == 200
+        assert unavail.json() == {
+            "ok": True,
+            "available": False,
+            "models": [],
+            "default": "gemini-3.8-live",
+        }
 
-def test_extract_ambient_commitments_coalesces_progressive_partials():
-    transcript = [
-        {"role": "user", "text": "Påminn mig att ringa Jacob"},
-        {"role": "user", "text": "Påminn mig att ringa Jacob om betalplanen imorgon"},
-    ]
-    out = extract_ambient_commitments(transcript)
-    assert len(out) == 1
-    assert "betalplanen imorgon" in out[0]
-
-
-@pytest.mark.asyncio
-async def test_session_caps_live_captures_and_coalesces_partial_transcripts():
-    from speech.voice.gemini_live import MAX_LIVE_CAPTURES_PER_SESSION
-
-    fn_calls = [
-        {"id": f"cap-{i}", "name": "capture_task", "args": {"title": f"Unique task number {i} alpha"}}
-        for i in range(MAX_LIVE_CAPTURES_PER_SESSION + 3)
-    ]
-    vertex_ws = FakeVertexWebSocket([
-        {"setupComplete": {}},
-        {"serverContent": {"inputTranscription": {"text": "Påminn mig att skicka", "finished": False}}},
-        {"serverContent": {"inputTranscription": {"text": "Påminn mig att skicka fakturan idag", "finished": True}}},
-        {"toolCall": {"functionCalls": fn_calls}},
-    ])
-    client_ws = FakeClientWebSocket([])
-    posted = []
-
-    def fake_capture(**kwargs):
-        posted.append(kwargs["title"])
-        return {"ok": True, "id": f"id-{len(posted)}", "title": kwargs["title"], "detail": "", "category": "todo"}
-
-    async def fake_connect(_uri: str, _token: str):
-        return vertex_ws
-
-    session = GeminiLiveSession(
-        client_ws,
-        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
-        principal_key="test:caps",
-        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
-        vertex_connector=fake_connect,
-        capture_poster=fake_capture,
-    )
-    run_task = asyncio.create_task(session.run())
-    for _ in range(50):
-        done_count = sum(1 for m in client_ws.sent_json if m.get("type") == "tool_done")
-        if done_count >= len(fn_calls):
-            break
-        await asyncio.sleep(0.02)
-
-    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
-    await asyncio.wait_for(run_task, timeout=3.0)
-
-    assert len(posted) == MAX_LIVE_CAPTURES_PER_SESSION
-    user_entries = [e for e in session._transcript if e.get("role") == "user"]
-    assert len(user_entries) == 1
-    assert user_entries[0]["text"] == "Påminn mig att skicka fakturan idag"
+        monkeypatch.setattr(
+            gemini_live,
+            "resolve_gemini_live_api_key",
+            lambda section=None: (_FAKE_GOOGLE_KEY, "GEMINI_API_KEY"),
+        )
+        monkeypatch.setattr(
+            gemini_live,
+            "list_gemini_live_models",
+            lambda key, include_all=False: [
+                {"id": "gemini-3.8-live", "label": "Gemini 3.8 Live", "description": "", "conversational": True}
+            ],
+        )
+        avail = client.get("/api/audio/voice-live/gemini/models")
+        assert avail.status_code == 200
+        body = avail.json()
+        assert body["ok"] is True
+        assert body["available"] is True
+        assert body["default"] == "gemini-3.8-live"
+        assert body["models"][0]["id"] == "gemini-3.8-live"
+        assert _FAKE_GOOGLE_KEY not in json.dumps(body)
 
 
-@pytest.mark.asyncio
-async def test_session_bounds_vertex_go_away_resumption_storm():
-    from speech.voice.gemini_live import MAX_VERTEX_RESUMPTIONS
+def test_a_cross_origin_redirect_never_carries_the_google_key():
+    """Real sockets: a Gemini endpoint redirecting to another origin must not receive the key there,
+    the same guard the Grok and GPT-Live mints use."""
+    import http.server
+    import threading
 
-    calls = 0
+    seen: dict[str, str] = {}
 
-    async def fake_connect(_uri: str, _token: str):
-        nonlocal calls
-        calls += 1
-        return FakeVertexWebSocket([
-            {"setupComplete": {}},
-            {"sessionResumptionUpdate": {"newHandle": f"h-{calls}", "resumable": True}},
-            {"goAway": {"timeLeft": "0s"}},
-        ])
+    class Target(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.update({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
 
-    client_ws = FakeClientWebSocket([])
-    session = GeminiLiveSession(
-        client_ws,
-        cfg=GeminiLiveConfig(ambient_extraction=False, idle_pause_seconds=60),
-        principal_key="test:storm",
-        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
-        vertex_connector=fake_connect,
-    )
-    await asyncio.wait_for(session.run(), timeout=3.0)
-    assert calls == MAX_VERTEX_RESUMPTIONS + 1
-    assert any(m.get("type") == "error" and m.get("code") == "vertex_resume_exhausted" for m in client_ws.sent_json)
-
-
-def test_http_and_ws_route_auth_gates_fail_closed(monkeypatch):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from starlette.websockets import WebSocketDisconnect
-
-    from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
-    from hermes_cli.web_routers import audio as audio_router
-
-    assert "/api/audio/gemini-live/status" not in PUBLIC_API_PATHS
-
-    app = FastAPI()
-    app.include_router(audio_router.router)
-    client = TestClient(app)
-
-    # Unauthenticated WS must fail closed with 4401 before accept.
-    with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect("/api/audio/gemini-live/ws"):
+        def log_message(self, *_args):
             pass
-    assert exc_info.value.code == 4401
 
-    # Bad Origin with mocked auth pass must fail closed with 4403 before accept.
-    monkeypatch.setattr(audio_router, "_ws_auth_ok", lambda _ws, allow_internal=False, socket=None: True)
-    monkeypatch.setattr(audio_router, "_ws_request_is_allowed", lambda _ws: False)
-    with pytest.raises(WebSocketDisconnect) as exc_origin:
-        with client.websocket_connect("/api/audio/gemini-live/ws"):
-            pass
-    assert exc_origin.value.code == 4403
+    target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
 
+    class Redirect(Target):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_address[1]}/elsewhere")
+            self.end_headers()
 
-def test_post_ambient_capture_attaches_companion_kiosk_token(tmp_path, monkeypatch):
-    from speech.voice import gemini_live as gl
+    origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    for server in (target, origin):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert gemini_live._google_request(f"http://127.0.0.1:{origin.server_address[1]}/v1", _FAKE_GOOGLE_KEY) == {}
+    finally:
+        for server in (target, origin):
+            server.shutdown()
+            server.server_close()
 
-    env_file = tmp_path / ".env"
-    env_file.write_text('COMPANION_KIOSK_TOKEN="test-kiosk-tok-123"\n', encoding="utf-8")
-    monkeypatch.delenv("COMPANION_KIOSK_TOKEN", raising=False)
-    monkeypatch.setattr(gl, "_hermes_home", lambda: tmp_path)
-
-    captured = {}
-
-    class _FakeResp:
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def read(self):
-            return b'{"ok": true, "synced_id": "voice-abc", "dedup": false}'
-
-    def _fake_urlopen(req, timeout=5):
-        captured["url"] = req.full_url
-        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
-        captured["body"] = json.loads(req.data.decode("utf-8"))
-        return _FakeResp()
-
-    monkeypatch.setattr(gl.urllib.request, "urlopen", _fake_urlopen)
-    res = gl.post_ambient_capture(
-        title="Ring revisorn",
-        detail="Stäm av moms",
-        due="imorgon",
-        session_id="sess-9",
-        companion_url="http://127.0.0.1:8477",
-    )
-    assert res["ok"] is True
-    assert captured["url"] == "http://127.0.0.1:8477/api/incoming/capture"
-    assert captured["headers"].get("x-companion-token") == "test-kiosk-tok-123"
-    assert captured["body"]["channel"] == "lugn_capture"
-    assert "Ring revisorn" in captured["body"]["text"]
-
-
-def test_merge_transcript_chunk_preserves_raw_whitespace_and_subwords():
-    from speech.voice.gemini_live import merge_transcript_chunk
-
-    # Real Vertex EU chunk sequence captured in live probe: leading/trailing spaces carry word boundaries.
-    acc = ""
-    for chunk in ["Hej! Ja, ", "jag", " hör dig", " jättebra. Hur kan", " jag hjälpa dig idag?"]:
-        acc = merge_transcript_chunk(acc, chunk)
-    assert acc == "Hej! Ja, jag hör dig jättebra. Hur kan jag hjälpa dig idag?"
-
-    # Sub-word split must NOT inject a space in the middle of a word.
-    assert merge_transcript_chunk("betal", "planen") == "betalplanen"
-    # Cumulative prefix supersedes cleanly.
-    assert merge_transcript_chunk("Påminn mig", "Påminn mig att ringa Jacob") == "Påminn mig att ringa Jacob"
-    # Sentence punctuation followed by a letter inserts a single space.
-    assert merge_transcript_chunk("Hej.", "Hur mår du?") == "Hej. Hur mår du?"
-
-
-def test_build_system_instruction_uses_techzola_brand():
-    from speech.voice.gemini_live import build_system_instruction
-
-    prompt = build_system_instruction("sv")
-    assert "You are Techzola," in prompt
-    assert "You are Hermes," not in prompt
-    assert "checking with Hermes" not in prompt
-
-
-@pytest.mark.asyncio
-async def test_vertex_final_false_two_turns_and_jsonl_persistence(tmp_path):
-    """Real Vertex gemini-3.8-live never sets finished=true; turns must seal on speaker switch/turnComplete/interrupted and persist on close."""
-    log_path = tmp_path / "talk-sessions.jsonl"
-    client_ws = FakeClientWebSocket([])
-    # Exact wire shape returned by Vertex EU gemini-3.8-live (no `finished` field anywhere).
-    vertex_ws = FakeVertexWebSocket([
-        {"setupComplete": {}},
-        {"serverContent": {"inputTranscription": {"text": "Hej, hör "}}},
-        {"serverContent": {"inputTranscription": {"text": "du mig?"}}},
-        {"serverContent": {"outputTranscription": {"text": "Hej! Ja, "}}},
-        {"serverContent": {"outputTranscription": {"text": "jag"}}},
-        {"serverContent": {"outputTranscription": {"text": " hör dig jättebra."}}},
-        {"serverContent": {"turnComplete": True}},
-        {"serverContent": {"inputTranscription": {"text": "Påminn mig att granska betal"}}},
-        {"serverContent": {"inputTranscription": {"text": "planen imorgon."}}},
-        {"serverContent": {"outputTranscription": {"text": "Självklart, "}}},
-        {"serverContent": {"interrupted": True}},
-        {"serverContent": {"inputTranscription": {"text": "Tack!"}}},
-        {"serverContent": {"outputTranscription": {"text": "Varsågod!"}}},
-        {"serverContent": {"turnComplete": True}},
-    ])
-
-    async def fake_connect(_uri: str, _tok: str):
-        return vertex_ws
-
-    session = GeminiLiveSession(
-        client_ws,
-        cfg=GeminiLiveConfig(
-            ambient_extraction=False,
-            persist_transcripts=True,
-            transcript_log_path=str(log_path),
-        ),
-        principal_key="emir",
-        auth_resolver=lambda _cfg: ("fake-token", "uop-atlas"),
-        vertex_connector=fake_connect,
-        system_instruction_builder=lambda _lang: "test",
-    )
-
-    run_task = asyncio.create_task(session.run())
-    for _ in range(100):
-        turn_completes = [m for m in client_ws.sent_json if m.get("type") == "turn_complete"]
-        if len(turn_completes) >= 2:
-            break
-        await asyncio.sleep(0.02)
-    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
-    await asyncio.wait_for(run_task, timeout=3.0)
-
-    # Every forwarded transcript keeps raw text (no .strip() loss).
-    forwarded_out = [
-        m["text"] for m in client_ws.sent_json if m.get("type") == "transcript" and m.get("role") == "assistant"
-    ]
-    assert forwarded_out[:3] == ["Hej! Ja, ", "jag", " hör dig jättebra."]
-
-    # Durable JSONL log written with 0o600 permissions and 6 cleanly separated turns.
-    assert log_path.is_file()
-    mode = log_path.stat().st_mode & 0o777
-    assert mode == 0o600
-    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["principal"] == "emir"
-    assert row["model"] == "gemini-3.8-live"
-    assert [(t["role"], t["text"]) for t in row["turns"]] == [
-        ("user", "Hej, hör du mig?"),
-        ("assistant", "Hej! Ja, jag hör dig jättebra."),
-        ("user", "Påminn mig att granska betalplanen imorgon."),
-        ("assistant", "Självklart,"),
-        ("user", "Tack!"),
-        ("assistant", "Varsågod!"),
-    ]
-    assert all(t["final"] is True for t in row["turns"])
-    # Assistant label in recent transcript text uses Techzola, not Hermes.
-    summary = session._recent_transcript_text()
-    assert "Techzola: Varsågod!" in summary
-    assert "Hermes:" not in summary
+    assert "x-goog-api-key" not in seen
