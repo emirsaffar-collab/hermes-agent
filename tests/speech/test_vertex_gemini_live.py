@@ -584,3 +584,173 @@ async def test_vertex_final_false_two_turns_and_jsonl_persistence(tmp_path):
     summary = session._recent_transcript_text()
     assert "Techzola: Varsågod!" in summary
     assert "Hermes:" not in summary
+
+
+def test_build_setup_message_desktop_mode_and_native_cu_gate():
+    cfg_v1 = GeminiLiveConfig(api_version="v1", experimental_native_computer_use=True)
+    msg_mobile = build_setup_message(project_id="uop-atlas", cfg=cfg_v1, desktop_mode=False)
+    mobile_names = [d["name"] for d in msg_mobile["setup"]["tools"][0]["functionDeclarations"]]
+    assert "desktop_action" not in mobile_names
+    assert "desktop_annotate" not in mobile_names
+    assert len(msg_mobile["setup"]["tools"]) == 1
+
+    # Desktop mode on GA v1 declares desktop_action + desktop_annotate, never computerUse
+    msg_v1_desktop = build_setup_message(project_id="uop-atlas", cfg=cfg_v1, desktop_mode=True)
+    v1_names = [d["name"] for d in msg_v1_desktop["setup"]["tools"][0]["functionDeclarations"]]
+    assert "desktop_action" in v1_names
+    assert "desktop_annotate" in v1_names
+    assert len(msg_v1_desktop["setup"]["tools"]) == 1
+
+    # Desktop mode on v1beta1 with flag ON adds computerUse
+    cfg_beta = GeminiLiveConfig(api_version="v1beta1", experimental_native_computer_use=True)
+    msg_beta = build_setup_message(project_id="uop-atlas", cfg=cfg_beta, desktop_mode=True)
+    assert len(msg_beta["setup"]["tools"]) == 2
+    assert msg_beta["setup"]["tools"][1] == {"computerUse": {"environment": "ENVIRONMENT_BROWSER"}}
+
+
+@pytest.mark.asyncio
+async def test_video_frame_validation_change_gating_and_budget():
+    fake_jpg_1 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"A" * 64).decode("ascii")
+    fake_jpg_2 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"B" * 64).decode("ascii")
+    fake_jpg_3 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"C" * 64).decode("ascii")
+    fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"P" * 32).decode("ascii")
+    oversized = base64.b64encode(b"\xff\xd8\xff\xe0" + b"X" * 2048).decode("ascii")
+
+    client_ws = FakeClientWebSocket([])
+    vertex_ws = FakeVertexWebSocket([{"setupComplete": {}}])
+
+    async def fake_connect(_uri: str, _tok: str):
+        return vertex_ws
+
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(
+            ambient_extraction=False,
+            persist_transcripts=False,
+            desktop_vision_enabled=True,
+            video_max_fps=1.0,
+            video_max_bytes=512,
+            video_session_max_frames=2,
+        ),
+        principal_key="emir-air",
+        auth_resolver=lambda _cfg: ("fake-token", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+
+    run_task = asyncio.create_task(session.run())
+    for _ in range(50):
+        if any(m.get("type") == "ready" for m in client_ws.sent_json):
+            break
+        await asyncio.sleep(0.01)
+
+    # 1. Invalid PNG rejected
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "video_frame", "mode": "ambient", "data": fake_png})})
+    # 2. Oversized JPEG rejected
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "video_frame", "mode": "ambient", "data": oversized})})
+    # 3. Valid ambient frame #1 forwarded via realtimeInput.video
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "video_frame", "mode": "ambient", "data": fake_jpg_1})})
+    # 4. Duplicate ambient frame skipped (change-gated!)
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "video_frame", "mode": "ambient", "data": fake_jpg_1})})
+    # 5. Distinct ambient frame within <1s rate-limited
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "video_frame", "mode": "ambient", "data": fake_jpg_2})})
+    # 6. Grounding frame #2 forwarded via clientContent inlineData (hits 2/2 budget)
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "video_frame", "mode": "grounding", "data": fake_jpg_2, "prompt": "Click Approve"
+    })})
+    # 7. Frame #3 blocked by exhausted session budget
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "video_frame", "mode": "grounding", "data": fake_jpg_3, "prompt": "Over budget"
+    })})
+    await asyncio.sleep(0.1)
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
+    await asyncio.wait_for(run_task, timeout=3.0)
+
+    rejected = [m["reason"] for m in client_ws.sent_json if m.get("type") == "video_frame_rejected"]
+    skipped = [m["reason"] for m in client_ws.sent_json if m.get("type") == "video_frame_skipped"]
+    paused = [m for m in client_ws.sent_json if m.get("type") == "video_paused"]
+    assert rejected == ["invalid_jpeg", "frame_too_large"]
+    assert skipped == ["unchanged", "rate_limited"]
+    assert len(paused) >= 1
+
+    # Verify wire payloads sent to Vertex: setup + 1 realtimeInput.video + 1 clientContent inlineData
+    vertex_video = [m for m in vertex_ws.sent if "realtimeInput" in m and "video" in m["realtimeInput"]]
+    vertex_inline = [m for m in vertex_ws.sent if "clientContent" in m]
+    assert len(vertex_video) == 1
+    assert vertex_video[0]["realtimeInput"]["video"]["mimeType"] == "image/jpeg"
+    assert len(vertex_inline) == 1
+    parts = vertex_inline[0]["clientContent"]["turns"][0]["parts"]
+    assert parts[0]["inlineData"]["mimeType"] == "image/jpeg"
+    assert parts[1]["text"] == "Click Approve"
+
+
+@pytest.mark.asyncio
+async def test_desktop_client_tool_relay_and_human_brake_abort():
+    client_ws = FakeClientWebSocket([])
+    vertex_ws = FakeVertexWebSocket([
+        {"setupComplete": {}},
+        {"toolCall": {"functionCalls": [
+            {"id": "c-ann", "name": "desktop_annotate", "args": {"kind": "box", "x": 500, "y": 400, "label": "Look here"}},
+            {"id": "c-act", "name": "desktop_action", "args": {"action": "click", "target_description": "Delete", "destructive": True}},
+        ]}},
+    ])
+
+    async def fake_connect(_uri: str, _tok: str):
+        return vertex_ws
+
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(
+            ambient_extraction=False,
+            persist_transcripts=False,
+            desktop_vision_enabled=True,
+            client_tool_timeout_seconds=10.0,
+        ),
+        principal_key="emir-air",
+        auth_resolver=lambda _cfg: ("fake-token", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+
+    run_task = asyncio.create_task(session.run())
+    for _ in range(100):
+        reqs = [m for m in client_ws.sent_json if m.get("type") == "client_tool_request"]
+        if len(reqs) == 2:
+            break
+        await asyncio.sleep(0.01)
+
+    reqs = [m for m in client_ws.sent_json if m.get("type") == "client_tool_request"]
+    assert {r["call_id"] for r in reqs} == {"c-ann", "c-act"}
+
+    # Air client completes desktop_annotate normally
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "client_tool_result", "call_id": "c-ann", "ok": True, "result": {"drawn": True}
+    })})
+    # Human hits physical Esc while desktop_action is still in-flight!
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "human_brake", "reason": "physical_esc"
+    })})
+    for _ in range(100):
+        tool_resps = [m for m in vertex_ws.sent if "toolResponse" in m]
+        if len(tool_resps) >= 2:
+            break
+        await asyncio.sleep(0.01)
+
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
+    await asyncio.wait_for(run_task, timeout=3.0)
+
+    by_id = {}
+    for m in vertex_ws.sent:
+        if "toolResponse" in m:
+            for fr in m["toolResponse"]["functionResponses"]:
+                by_id[fr["id"]] = fr["response"]
+    assert by_id["c-ann"]["ok"] is True
+    assert by_id["c-ann"]["drawn"] is True
+    assert by_id["c-act"]["ok"] is False
+    assert by_id["c-act"]["aborted_by_human"] is True
+    assert by_id["c-act"]["reason"] == "physical_esc"
+
+    acks = [m for m in client_ws.sent_json if m.get("type") == "brake_acknowledged"]
+    assert len(acks) == 1
+    assert acks[0]["aborted_calls"] == ["c-act"]
+

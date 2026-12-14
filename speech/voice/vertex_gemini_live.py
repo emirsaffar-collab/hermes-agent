@@ -56,6 +56,11 @@ DEFAULT_IDLE_PAUSE_SECONDS = 90
 DEFAULT_MAX_SESSION_SECONDS = 3600
 DEFAULT_COMPANION_URL = "http://127.0.0.1:8477"
 DEFAULT_HERMES_ASK_TIMEOUT_SECONDS = 90.0
+DEFAULT_VIDEO_MAX_FPS = 1.0
+DEFAULT_VIDEO_MAX_BYTES = 262_144
+DEFAULT_VIDEO_SESSION_MAX_FRAMES = 300
+DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS = 30.0
+_JPEG_MAGIC = b"\xff\xd8\xff"
 
 GEMINI_LIVE_VOICES: Tuple[str, ...] = (
     "Aoede",
@@ -136,6 +141,12 @@ class GeminiLiveConfig:
     project_id: Optional[str] = None
     persist_transcripts: bool = True
     transcript_log_path: Optional[str] = None
+    desktop_vision_enabled: bool = False
+    video_max_fps: float = DEFAULT_VIDEO_MAX_FPS
+    video_max_bytes: int = DEFAULT_VIDEO_MAX_BYTES
+    video_session_max_frames: int = DEFAULT_VIDEO_SESSION_MAX_FRAMES
+    client_tool_timeout_seconds: float = DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS
+    experimental_native_computer_use: bool = False
 
 
 def merge_transcript_chunk(previous: str, incoming: str) -> str:
@@ -235,6 +246,20 @@ def load_gemini_live_config() -> GeminiLiveConfig:
     tx_log_path = str(sec.get("transcript_log_path") or os.environ.get("HERMES_GEMINI_LIVE_TRANSCRIPT_LOG") or "").strip() or None
     creds_path = str(sec.get("credentials_path") or "").strip() or None
     project_id = str(sec.get("project_id") or "").strip() or None
+    desktop_vision = bool(sec.get("desktop_vision_enabled", False))
+    try:
+        video_fps = float(sec.get("video_max_fps", DEFAULT_VIDEO_MAX_FPS))
+    except (TypeError, ValueError):
+        video_fps = DEFAULT_VIDEO_MAX_FPS
+    video_fps = max(0.2, min(2.0, video_fps))
+    video_max_bytes = _int_opt("video_max_bytes", DEFAULT_VIDEO_MAX_BYTES, 16_384, 1_048_576)
+    video_max_frames = _int_opt("video_session_max_frames", DEFAULT_VIDEO_SESSION_MAX_FRAMES, 10, 3600)
+    try:
+        client_tool_timeout = float(sec.get("client_tool_timeout_seconds", DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS))
+    except (TypeError, ValueError):
+        client_tool_timeout = DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS
+    client_tool_timeout = max(5.0, min(120.0, client_tool_timeout))
+    exp_native_cu = bool(sec.get("experimental_native_computer_use", False))
 
     return GeminiLiveConfig(
         model=model or DEFAULT_GEMINI_LIVE_MODEL,
@@ -250,6 +275,12 @@ def load_gemini_live_config() -> GeminiLiveConfig:
         project_id=project_id,
         persist_transcripts=persist_tx,
         transcript_log_path=tx_log_path,
+        desktop_vision_enabled=desktop_vision,
+        video_max_fps=video_fps,
+        video_max_bytes=video_max_bytes,
+        video_session_max_frames=video_max_frames,
+        client_tool_timeout_seconds=client_tool_timeout,
+        experimental_native_computer_use=exp_native_cu,
     )
 
 
@@ -411,6 +442,75 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
 ]
 
+DESKTOP_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
+    {
+        "name": "desktop_action",
+        "description": (
+            "Execute a UI action on Emir's connected MacBook Air desktop client (never on the remote server). "
+            "Provide a clear target_description so the Air client can ground via Accessibility or local MLX VLM; "
+            "set destructive=true for irreversible or high-impact clicks (send, delete, approve, purchase) so the "
+            "Air HUD enforces a 2-second abortable countdown."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "One of: click, double_click, right_click, type_text, press_key, scroll, screenshot.",
+                },
+                "target_description": {
+                    "type": "STRING",
+                    "description": "Visual/semantic description of the target UI element (e.g. 'the green Approve button').",
+                },
+                "x": {
+                    "type": "NUMBER",
+                    "description": "Optional normalized x coordinate (0-1000) as a grounding hint.",
+                },
+                "y": {
+                    "type": "NUMBER",
+                    "description": "Optional normalized y coordinate (0-1000) as a grounding hint.",
+                },
+                "text": {
+                    "type": "STRING",
+                    "description": "Text to type or key name for type_text / press_key.",
+                },
+                "destructive": {
+                    "type": "BOOLEAN",
+                    "description": "True if action sends, deletes, approves, or mutates production state (triggers 2s HUD countdown).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "desktop_annotate",
+        "description": (
+            "Draw a click-through visual overlay mark (circle, box, arrow, callout, or clear) on Emir's MacBook Air "
+            "desktop HUD to guide his eye without stealing focus or moving his mouse."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "kind": {
+                    "type": "STRING",
+                    "description": "One of: circle, box, arrow, callout, clear.",
+                },
+                "target_description": {
+                    "type": "STRING",
+                    "description": "Optional UI element to highlight.",
+                },
+                "x": {"type": "NUMBER", "description": "Optional normalized x coordinate (0-1000)."},
+                "y": {"type": "NUMBER", "description": "Optional normalized y coordinate (0-1000)."},
+                "label": {"type": "STRING", "description": "Short human label shown next to the mark."},
+                "color": {"type": "STRING", "description": "One of: accent, ok, warn, danger."},
+            },
+            "required": ["kind"],
+        },
+    },
+]
+
+_CLIENT_RELAY_TOOLS = frozenset(d["name"] for d in DESKTOP_TOOL_DECLARATIONS)
+
 
 def build_setup_message(
     *,
@@ -420,6 +520,7 @@ def build_setup_message(
     language_hint: Optional[str] = None,
     resumption_handle: Optional[str] = None,
     enable_tools: bool = True,
+    desktop_mode: bool = False,
     system_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Construct the initial Vertex AI BidiGenerateContent `setup` message."""
@@ -453,7 +554,13 @@ def build_setup_message(
         "sessionResumption": {"handle": resumption_handle} if resumption_handle else {},
     }
     if enable_tools:
-        setup["tools"] = [{"functionDeclarations": TOOL_DECLARATIONS}]
+        decls = list(TOOL_DECLARATIONS)
+        if desktop_mode:
+            decls.extend(DESKTOP_TOOL_DECLARATIONS)
+        tools_list: List[Dict[str, Any]] = [{"functionDeclarations": decls}]
+        if desktop_mode and cfg.experimental_native_computer_use and cfg.api_version == "v1beta1":
+            tools_list.append({"computerUse": {"environment": "ENVIRONMENT_BROWSER"}})
+        setup["tools"] = tools_list
     return {"setup": setup}
 
 
@@ -746,6 +853,7 @@ class GeminiLiveSession:
         principal_key: str = "default",
         voice: Optional[str] = None,
         language_hint: Optional[str] = None,
+        desktop_mode: Optional[bool] = None,
         auth_resolver: Callable[[GeminiLiveConfig], Tuple[Optional[str], Optional[str]]] = resolve_vertex_auth,
         vertex_connector: Callable[[str, str], Awaitable[Any]] = _open_vertex_websocket,
         delegation_runner: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
@@ -758,6 +866,7 @@ class GeminiLiveSession:
         self.principal_key = principal_key or "default"
         self.voice = normalize_voice_name(voice or self.cfg.voice)
         self.language_hint = (language_hint or "").strip() or None
+        self.desktop_mode = bool(self.cfg.desktop_vision_enabled if desktop_mode is None else desktop_mode)
         self.session_id = uuid.uuid4().hex[:12]
 
         self._auth_resolver = auth_resolver
@@ -775,11 +884,19 @@ class GeminiLiveSession:
         self._resumption_failures: int = 0
         self._vertex_connected_at: float = 0.0
         self._tool_tasks: Dict[str, asyncio.Task[Any]] = {}
+        self._pending_client_tools: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         self._hermes_ask_sem = asyncio.Semaphore(MAX_CONCURRENT_HERMES_ASK)
         self._transcript: List[Dict[str, Any]] = []
         self._captured_titles: set[str] = set()
         self._live_capture_count: int = 0
         self._muted: bool = False
+        self._human_brake_active: bool = False
+        self._video_frames_sent: int = 0
+        self._video_frames_skipped: int = 0
+        self._video_budget_warned: bool = False
+        self._video_budget_paused: bool = False
+        self._last_video_hash: Optional[str] = None
+        self._last_ambient_video_at: float = 0.0
         self._started_at: float = time.monotonic()
         self._started_wall: str = datetime.now(_STOCKHOLM_TZ).isoformat(timespec="seconds")
         self._last_activity_at: float = self._started_at
@@ -952,6 +1069,7 @@ class GeminiLiveSession:
             voice=self.voice,
             language_hint=self.language_hint,
             resumption_handle=self._resumption_handle if resuming else None,
+            desktop_mode=self.desktop_mode,
             system_instruction=instruction_text,
         )
         try:
@@ -989,6 +1107,7 @@ class GeminiLiveSession:
                 "model": self.cfg.model,
                 "location": self.cfg.location,
                 "voice": self.voice,
+                "desktop_mode": self.desktop_mode,
                 "input_sample_rate": 16000,
                 "output_sample_rate": 24000,
             })
@@ -1074,6 +1193,42 @@ class GeminiLiveSession:
                         )
                     ok = bool(res.get("ok"))
                     response_payload = {"ok": ok, "result": res.get("answer", "")}
+                elif name in _CLIENT_RELAY_TOOLS:
+                    if not self.desktop_mode:
+                        ok = False
+                        response_payload = {"ok": False, "error": "Desktop mode is not enabled for this session."}
+                    elif self._human_brake_active and name == "desktop_action":
+                        ok = False
+                        response_payload = {
+                            "ok": False,
+                            "aborted_by_human": True,
+                            "error": "Human brake is engaged; wait for Emir to resume control.",
+                        }
+                    else:
+                        loop = asyncio.get_running_loop()
+                        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+                        self._pending_client_tools[call_id] = fut
+                        try:
+                            await self._send_client_json({
+                                "type": "client_tool_request",
+                                "call_id": call_id,
+                                "name": name,
+                                "args": args,
+                            })
+                            res = await asyncio.wait_for(
+                                fut,
+                                timeout=self.cfg.client_tool_timeout_seconds,
+                            )
+                            ok = bool(res.get("ok", True))
+                            response_payload = res if isinstance(res, dict) else {"ok": ok, "result": res}
+                        except asyncio.TimeoutError:
+                            ok = False
+                            response_payload = {
+                                "ok": False,
+                                "error": "Desktop client timed out before returning action result.",
+                            }
+                        finally:
+                            self._pending_client_tools.pop(call_id, None)
                 else:
                     ok = False
                     response_payload = {"ok": False, "error": f"Unknown tool: {name}"}
@@ -1258,6 +1413,149 @@ class GeminiLiveSession:
                     self._closed.set()
                     break
 
+    async def _handle_video_frame(self, frame: Dict[str, Any]) -> None:
+        """Validate, change-gate, rate-limit, and forward a client desktop JPEG frame to Vertex."""
+        if not self.desktop_mode:
+            await self._send_client_json({
+                "type": "video_frame_rejected",
+                "reason": "desktop_mode_disabled",
+            })
+            return
+
+        if self._video_budget_paused or self._video_frames_sent >= self.cfg.video_session_max_frames:
+            self._video_budget_paused = True
+            self._video_frames_skipped += 1
+            await self._send_client_json({
+                "type": "video_paused",
+                "reason": "budget_exhausted",
+                "frames_sent": self._video_frames_sent,
+                "max_frames": self.cfg.video_session_max_frames,
+            })
+            return
+
+        mode = str(frame.get("mode") or "ambient").strip().lower()
+        if mode not in ("ambient", "grounding"):
+            await self._send_client_json({
+                "type": "video_frame_rejected",
+                "reason": "invalid_mode",
+            })
+            return
+
+        b64_data = str(frame.get("data") or "").strip()
+        if not b64_data:
+            await self._send_client_json({
+                "type": "video_frame_rejected",
+                "reason": "empty_frame",
+            })
+            return
+
+        try:
+            raw = base64.b64decode(b64_data, validate=True)
+        except Exception:
+            await self._send_client_json({
+                "type": "video_frame_rejected",
+                "reason": "invalid_base64",
+            })
+            return
+
+        if len(raw) > self.cfg.video_max_bytes:
+            await self._send_client_json({
+                "type": "video_frame_rejected",
+                "reason": "frame_too_large",
+                "bytes": len(raw),
+                "max_bytes": self.cfg.video_max_bytes,
+            })
+            return
+
+        if not raw.startswith(_JPEG_MAGIC):
+            await self._send_client_json({
+                "type": "video_frame_rejected",
+                "reason": "invalid_jpeg",
+            })
+            return
+
+        frame_hash = str(frame.get("frame_hash") or "").strip() or hashlib.sha256(raw).hexdigest()[:16]
+        now = time.monotonic()
+
+        if mode == "ambient":
+            if self._last_video_hash == frame_hash:
+                self._video_frames_skipped += 1
+                await self._send_client_json({
+                    "type": "video_frame_skipped",
+                    "reason": "unchanged",
+                    "frame_hash": frame_hash,
+                })
+                return
+            min_interval = 1.0 / max(0.2, self.cfg.video_max_fps)
+            if self._last_ambient_video_at and (now - self._last_ambient_video_at) < min_interval:
+                self._video_frames_skipped += 1
+                await self._send_client_json({
+                    "type": "video_frame_skipped",
+                    "reason": "rate_limited",
+                    "frame_hash": frame_hash,
+                })
+                return
+            self._last_ambient_video_at = now
+            self._last_video_hash = frame_hash
+            await self._send_vertex_json({
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": "image/jpeg",
+                        "data": b64_data,
+                    }
+                }
+            })
+        else:
+            self._last_video_hash = frame_hash
+            parts: List[Dict[str, Any]] = [
+                {"inlineData": {"mimeType": "image/jpeg", "data": b64_data}}
+            ]
+            prompt = str(frame.get("prompt") or "").strip()
+            if prompt:
+                parts.append({"text": prompt})
+            await self._send_vertex_json({
+                "clientContent": {
+                    "turns": [{"role": "user", "parts": parts}],
+                    "turnComplete": bool(frame.get("turn_complete", True)),
+                }
+            })
+
+        self._video_frames_sent += 1
+        max_frames = self.cfg.video_session_max_frames
+        if not self._video_budget_warned and self._video_frames_sent >= int(max_frames * 0.8):
+            self._video_budget_warned = True
+            await self._send_client_json({
+                "type": "video_budget_warning",
+                "frames_sent": self._video_frames_sent,
+                "max_frames": max_frames,
+            })
+        if self._video_frames_sent >= max_frames:
+            self._video_budget_paused = True
+            await self._send_client_json({
+                "type": "video_paused",
+                "reason": "budget_exhausted",
+                "frames_sent": self._video_frames_sent,
+                "max_frames": max_frames,
+            })
+
+    async def _handle_human_brake(self, reason: str) -> None:
+        """Immediately halt all pending client-relayed desktop actions and notify Vertex."""
+        self._human_brake_active = True
+        aborted_ids: List[str] = []
+        for cid, fut in list(self._pending_client_tools.items()):
+            if not fut.done():
+                fut.set_result({
+                    "ok": False,
+                    "aborted_by_human": True,
+                    "reason": reason or "physical_esc",
+                })
+                aborted_ids.append(cid)
+        await self._send_client_json({
+            "type": "brake_acknowledged",
+            "reason": reason or "physical_esc",
+            "aborted_calls": aborted_ids,
+        })
+
     async def _pump_client_to_vertex(self) -> None:
         while not self._closed.is_set():
             try:
@@ -1323,6 +1621,23 @@ class GeminiLiveSession:
                 await self._send_vertex_json({"realtimeInput": {"activityStart": {}}})
             elif ftype == "activity_end":
                 await self._send_vertex_json({"realtimeInput": {"activityEnd": {}}})
+            elif ftype == "video_frame":
+                await self._handle_video_frame(frame)
+            elif ftype == "client_tool_result":
+                cid = str(frame.get("call_id") or "").strip()
+                fut = self._pending_client_tools.get(cid)
+                if fut is not None and not fut.done():
+                    raw_res = frame.get("result")
+                    payload: Dict[str, Any] = (
+                        dict(raw_res) if isinstance(raw_res, dict) else {"result": raw_res}
+                    )
+                    payload.setdefault("ok", bool(frame.get("ok", True)))
+                    fut.set_result(payload)
+            elif ftype == "human_brake":
+                await self._handle_human_brake(str(frame.get("reason") or "physical_esc"))
+            elif ftype == "brake_clear":
+                self._human_brake_active = False
+                await self._send_client_json({"type": "brake_cleared"})
             elif ftype == "end":
                 self._closed.set()
                 break
@@ -1399,6 +1714,10 @@ class GeminiLiveSession:
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             self._closed.set()
+            for fut in list(self._pending_client_tools.values()):
+                if not fut.done():
+                    fut.cancel()
+            self._pending_client_tools.clear()
             for task in list(self._tool_tasks.values()):
                 if not task.done():
                     task.cancel()
