@@ -228,6 +228,8 @@ async def gemini_live_ws(ws: WebSocket) -> None:
     desktop_mode: Optional[bool] = (
         True if desktop_qp in ("1", "true", "yes") else (False if desktop_qp in ("0", "false", "no") else None)
     )
+    replace_qp = (ws.query_params.get("replace") or "").strip().lower()
+    replace_other_surface = replace_qp in ("1", "true", "yes")
     grant = getattr(ws, "_hermes_native_grant", None)
     identity = getattr(ws, "_hermes_auth_identity", None) or {}
     principal_key = f"{profile or 'default'}:{identity.get('user_id') or 'local'}"
@@ -275,6 +277,7 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         voice=voice,
         language_hint=lang,
         desktop_mode=desktop_mode,
+        replace_other_surface=replace_other_surface,
         auth_resolver=_scoped_auth,
         delegation_runner=_scoped_delegation,
         memory_recaller=_scoped_memory,

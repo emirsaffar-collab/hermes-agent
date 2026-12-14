@@ -754,3 +754,283 @@ async def test_desktop_client_tool_relay_and_human_brake_abort():
     assert len(acks) == 1
     assert acks[0]["aborted_calls"] == ["c-act"]
 
+
+@pytest.mark.asyncio
+async def test_hardening_r1_video_spoof_grounding_rate_brake_and_result_caps():
+    """Verify F-06 (server-side hash + grounding rate limit), F-07 (brake blocks video + annotate),
+    F-08 (fail-closed ok + 32KB cap), F-15 (desktop_vision_allowed kill-switch), and F4 (destructive policy)."""
+    # F-15: desktop_vision_allowed=False hard-denies even when desktop_mode=True is requested
+    denied_ws = FakeClientWebSocket([])
+    denied_session = GeminiLiveSession(
+        denied_ws,
+        cfg=GeminiLiveConfig(
+            ambient_extraction=False,
+            persist_transcripts=False,
+            desktop_vision_enabled=False,
+            desktop_vision_allowed=False,
+        ),
+        desktop_mode=True,
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        system_instruction_builder=lambda _lang: "test",
+    )
+    assert denied_session.desktop_mode is False
+
+    # F4 + F-06 + F-07 + F-08 + F-05 (client_tool_cancel)
+    client_ws = FakeClientWebSocket([])
+    vertex_ws = FakeVertexWebSocket([
+        {"setupComplete": {}},
+        {"toolCall": {"functionCalls": [
+            # LLM falsely claims destructive=False on "Delete invoice" -> server must force True (F4)
+            {"id": "c-del", "name": "desktop_action", "args": {"action": "click", "target_description": "Delete invoice", "destructive": False}},
+            # Oversized payload test (F-08)
+            {"id": "c-big", "name": "desktop_annotate", "args": {"kind": "box", "x": 100, "y": 100}},
+            # Barge-in cancellation test (F-05)
+            {"id": "c-barge", "name": "desktop_action", "args": {"action": "click", "target_description": "Open Help"}},
+        ]}},
+    ])
+
+    async def fake_connect(_uri: str, _tok: str):
+        return vertex_ws
+
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(
+            ambient_extraction=False,
+            persist_transcripts=False,
+            desktop_vision_enabled=True,
+            video_max_fps=1.0,
+            grounding_max_fps=2.0,
+            video_session_max_frames=10,
+        ),
+        principal_key="emir-r1-hardening",
+        auth_resolver=lambda _cfg: ("fake-token", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+
+    run_task = asyncio.create_task(session.run())
+    for _ in range(100):
+        reqs = [m for m in client_ws.sent_json if m.get("type") == "client_tool_request"]
+        if len(reqs) == 3:
+            break
+        await asyncio.sleep(0.01)
+
+    reqs_by_id = {m["call_id"]: m for m in client_ws.sent_json if m.get("type") == "client_tool_request"}
+    # F4: server forced destructive=True even though LLM claimed False
+    assert reqs_by_id["c-del"]["args"]["destructive"] is True
+    assert reqs_by_id["c-del"]["args"]["destructive_forced_by_policy"] is True
+
+    # F-08: top-level ok=False must override inner {"ok": True}
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "client_tool_result", "call_id": "c-del", "ok": False, "result": {"ok": True, "clicked": False}
+    })})
+    # F-08: >32KB result must be capped fail-closed
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "client_tool_result", "call_id": "c-big", "ok": True, "result": {"blob": "x" * 40000}
+    })})
+    # F-05: Vertex cancels c-barge while it is pending -> client must receive client_tool_cancel
+    vertex_ws.push({"toolCallCancellation": {"ids": ["c-barge"]}})
+    for _ in range(100):
+        if any(m.get("type") == "client_tool_cancel" and m.get("call_id") == "c-barge" for m in client_ws.sent_json):
+            break
+        await asyncio.sleep(0.01)
+
+    # F-06: spoofed distinct frame_hash on identical JPEG bytes MUST still be deduped!
+    jpg_a = base64.b64encode(b"\xff\xd8\xff\xe0" + b"A" * 64).decode()
+    jpg_b = base64.b64encode(b"\xff\xd8\xff\xe0" + b"B" * 64).decode()
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "video_frame", "mode": "ambient", "data": jpg_a, "frame_hash": "spoof-1"
+    })})
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "video_frame", "mode": "ambient", "data": jpg_a, "frame_hash": "spoof-2"
+    })})
+    # F-06: rapid grounding burst rate-limited
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "video_frame", "mode": "grounding", "data": jpg_a, "prompt": "p1"
+    })})
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "video_frame", "mode": "grounding", "data": jpg_b, "prompt": "p2"
+    })})
+
+    # F-07: human brake blocks BOTH video_frame AND desktop_annotate
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "human_brake", "reason": "physical_esc"})})
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "video_frame", "mode": "grounding", "data": jpg_b, "prompt": "blocked"
+    })})
+    vertex_ws.push({"toolCall": {"functionCalls": [
+        {"id": "c-ann-blocked", "name": "desktop_annotate", "args": {"kind": "circle", "x": 10, "y": 10}}
+    ]}})
+
+    for _ in range(120):
+        resps = {}
+        for m in vertex_ws.sent:
+            if "toolResponse" in m:
+                for fr in m["toolResponse"]["functionResponses"]:
+                    resps[fr["id"]] = fr["response"]
+        if {"c-del", "c-big", "c-ann-blocked"} <= set(resps):
+            break
+        await asyncio.sleep(0.01)
+
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
+    await asyncio.wait_for(run_task, timeout=3.0)
+
+    resps = {}
+    for m in vertex_ws.sent:
+        if "toolResponse" in m:
+            for fr in m["toolResponse"]["functionResponses"]:
+                resps[fr["id"]] = fr["response"]
+    assert resps["c-del"]["ok"] is False
+    assert resps["c-big"]["ok"] is False
+    assert resps["c-big"]["error"] == "client_tool_result_too_large"
+    assert resps["c-ann-blocked"]["ok"] is False
+    assert resps["c-ann-blocked"]["aborted_by_human"] is True
+
+    cancels = [m for m in client_ws.sent_json if m.get("type") == "client_tool_cancel"]
+    assert any(c["call_id"] == "c-barge" for c in cancels)
+
+    skipped = [m["reason"] for m in client_ws.sent_json if m.get("type") == "video_frame_skipped"]
+    assert skipped == ["unchanged", "rate_limited"]
+    rejected = [m["reason"] for m in client_ws.sent_json if m.get("type") == "video_frame_rejected"]
+    assert "human_brake_active" in rejected
+
+
+@pytest.mark.asyncio
+async def test_hardening_r1_cross_surface_conflict_and_retirement_fence(monkeypatch):
+    """Verify F2 (4409 cross-surface conflict between voice and desktop) and F3 (RetirementFence hold)."""
+    from hermes_cli.backend_retirement import RetirementFence
+
+    test_fence = RetirementFence()
+    monkeypatch.setattr("speech.voice.vertex_gemini_live._try_acquire_retirement_fence", lambda: (
+        test_fence if test_fence.acquire(bind_thread=False) else False
+    ))
+
+    ws_voice = FakeClientWebSocket([])
+    vws_voice = FakeVertexWebSocket([{"setupComplete": {}}])
+
+    async def fake_connect(_uri: str, _tok: str):
+        return vws_voice
+
+    s_voice = GeminiLiveSession(
+        ws_voice,
+        cfg=GeminiLiveConfig(ambient_extraction=False, persist_transcripts=False, desktop_vision_enabled=False),
+        principal_key="emir-conflict-test",
+        desktop_mode=False,
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+    t_voice = asyncio.create_task(s_voice.run())
+    for _ in range(100):
+        if any(m.get("type") == "ready" for m in ws_voice.sent_json):
+            break
+        await asyncio.sleep(0.01)
+
+    # F3: while live session is active, RetirementFence active_count must be 1 (blocks skew-exit!)
+    assert test_fence.active_count() == 1
+
+    # F2: concurrent desktop session on same principal without replace=True gets 4409 conflict
+    ws_desk = FakeClientWebSocket([])
+    s_desk = GeminiLiveSession(
+        ws_desk,
+        cfg=GeminiLiveConfig(ambient_extraction=False, persist_transcripts=False, desktop_vision_enabled=True),
+        principal_key="emir-conflict-test",
+        desktop_mode=True,
+        replace_other_surface=False,
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+    await asyncio.wait_for(s_desk.run(), timeout=2.0)
+    assert any(m.get("code") == "session_conflict" for m in ws_desk.sent_json)
+    assert 4409 in ws_desk.closed_codes
+    assert test_fence.active_count() == 1  # voice still holds its lease!
+
+    # Close voice session -> fence drops back to 0!
+    ws_voice.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
+    await asyncio.wait_for(t_voice, timeout=2.0)
+    assert test_fence.active_count() == 0
+
+    # F3: when fence denies admission (retiring), new session gets server_retiring and closes 1001
+    monkeypatch.setattr("speech.voice.vertex_gemini_live._try_acquire_retirement_fence", lambda: False)
+    ws_ret = FakeClientWebSocket([])
+    s_ret = GeminiLiveSession(
+        ws_ret,
+        cfg=GeminiLiveConfig(ambient_extraction=False, persist_transcripts=False),
+        principal_key="emir-retiring-test",
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+    await asyncio.wait_for(s_ret.run(), timeout=2.0)
+    assert any(m.get("type") == "server_retiring" for m in ws_ret.sent_json)
+    assert 1001 in ws_ret.closed_codes
+
+
+@pytest.mark.asyncio
+async def test_hardening_r1_client_tool_survives_vertex_goaway_resume():
+    """Verify F-05: an in-flight client_tool_request whose result arrives during Vertex goAway
+    reconnect waits for _vertex_ready and delivers toolResponse to the resumed Vertex socket."""
+    client_ws = FakeClientWebSocket([])
+    vws_1 = FakeVertexWebSocket([
+        {"setupComplete": {}},
+        {"sessionResumptionUpdate": {"newHandle": "handle-r1", "resumable": True}},
+        {"toolCall": {"functionCalls": [
+            {"id": "c-resume", "name": "desktop_action", "args": {"action": "click", "target_description": "Open Info"}},
+        ]}},
+        {"goAway": {"timeLeft": "5s"}},
+    ])
+    vws_2 = FakeVertexWebSocket([
+        {"setupComplete": {}},
+    ])
+    connect_calls = 0
+
+    async def fake_connect(_uri: str, _tok: str):
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            return vws_1
+        await asyncio.sleep(0.08)  # Simulate reconnect gap while client result lands
+        return vws_2
+
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(
+            ambient_extraction=False,
+            persist_transcripts=False,
+            desktop_vision_enabled=True,
+        ),
+        principal_key="emir-goaway-resume",
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        vertex_connector=fake_connect,
+        system_instruction_builder=lambda _lang: "test",
+    )
+    run_task = asyncio.create_task(session.run())
+    for _ in range(100):
+        if any(m.get("type") == "resuming" for m in client_ws.sent_json):
+            break
+        await asyncio.sleep(0.01)
+
+    # Client returns tool result right while Vertex is mid-reconnect!
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({
+        "type": "client_tool_result", "call_id": "c-resume", "ok": True, "result": {"clicked": True}
+    })})
+    for _ in range(150):
+        if any("toolResponse" in m for m in vws_2.sent):
+            break
+        await asyncio.sleep(0.01)
+
+    client_ws.push({"type": "websocket.receive", "text": json.dumps({"type": "end"})})
+    await asyncio.wait_for(run_task, timeout=3.0)
+
+    resps_v2 = [
+        fr
+        for m in vws_2.sent if "toolResponse" in m
+        for fr in m["toolResponse"]["functionResponses"]
+    ]
+    assert len(resps_v2) == 1
+    assert resps_v2[0]["id"] == "c-resume"
+    assert resps_v2[0]["response"]["ok"] is True
+    assert resps_v2[0]["response"]["clicked"] is True
+
+
+

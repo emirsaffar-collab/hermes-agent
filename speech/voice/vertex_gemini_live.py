@@ -57,10 +57,56 @@ DEFAULT_MAX_SESSION_SECONDS = 3600
 DEFAULT_COMPANION_URL = "http://127.0.0.1:8477"
 DEFAULT_HERMES_ASK_TIMEOUT_SECONDS = 90.0
 DEFAULT_VIDEO_MAX_FPS = 1.0
+DEFAULT_GROUNDING_MAX_FPS = 2.0
 DEFAULT_VIDEO_MAX_BYTES = 262_144
 DEFAULT_VIDEO_SESSION_MAX_FRAMES = 300
 DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS = 30.0
+DEFAULT_CLIENT_TOOL_RESULT_MAX_BYTES = 32_768
 _JPEG_MAGIC = b"\xff\xd8\xff"
+
+# Deterministic server-side backstop for desktop_action destructive classification (F4).
+# Even if the LLM claims destructive=False, any matching target/text/hotkey forces
+# destructive=True so the Air HUD 2s countdown & Esc-abort gate ALWAYS arms.
+_DESTRUCTIVE_DESKTOP_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:delete|remove|erase|trash|purge|wipe|destroy|revoke|terminate|kill|"
+    r"send|submit|approve|confirm|pay|purchase|buy|transfer|wire|sign|publish|"
+    r"merge|deploy|push|release|drop|truncate|sudo|rm)\b"
+    r"|cmd\+(?:q|backspace|delete|return|enter)"
+    r"|command\+(?:q|backspace|delete|return|enter)"
+    r"|ctrl\+alt\+del"
+    r")"
+)
+
+
+def _enforce_destructive_policy(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of client-relay tool args with deterministic destructive backstop."""
+    out = dict(args)
+    if name != "desktop_action":
+        return out
+    if out.get("destructive") is True:
+        return out
+    action = str(out.get("action") or "").strip().lower()
+    inspect_fields = " ".join(
+        str(out.get(k) or "")
+        for k in ("target_description", "text", "keys", "action")
+    )
+    if action in ("hotkey", "key", "type", "click", "double_click", "right_click") and _DESTRUCTIVE_DESKTOP_RE.search(inspect_fields):
+        out["destructive"] = True
+        out["destructive_forced_by_policy"] = True
+    return out
+
+
+def _try_acquire_retirement_fence() -> Optional[Any]:
+    """Reserve an active lease on Hermes's Desktop backend RetirementFence if loaded."""
+    try:
+        from hermes_cli.backend_retirement import retirement
+
+        if not retirement.acquire(bind_thread=False):
+            return False
+        return retirement
+    except Exception:
+        return None
 
 GEMINI_LIVE_VOICES: Tuple[str, ...] = (
     "Aoede",
@@ -142,7 +188,9 @@ class GeminiLiveConfig:
     persist_transcripts: bool = True
     transcript_log_path: Optional[str] = None
     desktop_vision_enabled: bool = False
+    desktop_vision_allowed: bool = True
     video_max_fps: float = DEFAULT_VIDEO_MAX_FPS
+    grounding_max_fps: float = DEFAULT_GROUNDING_MAX_FPS
     video_max_bytes: int = DEFAULT_VIDEO_MAX_BYTES
     video_session_max_frames: int = DEFAULT_VIDEO_SESSION_MAX_FRAMES
     client_tool_timeout_seconds: float = DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS
@@ -247,11 +295,17 @@ def load_gemini_live_config() -> GeminiLiveConfig:
     creds_path = str(sec.get("credentials_path") or "").strip() or None
     project_id = str(sec.get("project_id") or "").strip() or None
     desktop_vision = bool(sec.get("desktop_vision_enabled", False))
+    desktop_vision_allowed = bool(sec.get("desktop_vision_allowed", True))
     try:
         video_fps = float(sec.get("video_max_fps", DEFAULT_VIDEO_MAX_FPS))
     except (TypeError, ValueError):
         video_fps = DEFAULT_VIDEO_MAX_FPS
     video_fps = max(0.2, min(2.0, video_fps))
+    try:
+        grounding_fps = float(sec.get("grounding_max_fps", DEFAULT_GROUNDING_MAX_FPS))
+    except (TypeError, ValueError):
+        grounding_fps = DEFAULT_GROUNDING_MAX_FPS
+    grounding_fps = max(0.2, min(4.0, grounding_fps))
     video_max_bytes = _int_opt("video_max_bytes", DEFAULT_VIDEO_MAX_BYTES, 16_384, 1_048_576)
     video_max_frames = _int_opt("video_session_max_frames", DEFAULT_VIDEO_SESSION_MAX_FRAMES, 10, 3600)
     try:
@@ -276,7 +330,9 @@ def load_gemini_live_config() -> GeminiLiveConfig:
         persist_transcripts=persist_tx,
         transcript_log_path=tx_log_path,
         desktop_vision_enabled=desktop_vision,
+        desktop_vision_allowed=desktop_vision_allowed,
         video_max_fps=video_fps,
+        grounding_max_fps=grounding_fps,
         video_max_bytes=video_max_bytes,
         video_session_max_frames=video_max_frames,
         client_tool_timeout_seconds=client_tool_timeout,
@@ -854,6 +910,7 @@ class GeminiLiveSession:
         voice: Optional[str] = None,
         language_hint: Optional[str] = None,
         desktop_mode: Optional[bool] = None,
+        replace_other_surface: bool = False,
         auth_resolver: Callable[[GeminiLiveConfig], Tuple[Optional[str], Optional[str]]] = resolve_vertex_auth,
         vertex_connector: Callable[[str, str], Awaitable[Any]] = _open_vertex_websocket,
         delegation_runner: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
@@ -866,7 +923,9 @@ class GeminiLiveSession:
         self.principal_key = principal_key or "default"
         self.voice = normalize_voice_name(voice or self.cfg.voice)
         self.language_hint = (language_hint or "").strip() or None
-        self.desktop_mode = bool(self.cfg.desktop_vision_enabled if desktop_mode is None else desktop_mode)
+        requested_desktop = bool(self.cfg.desktop_vision_enabled if desktop_mode is None else desktop_mode)
+        self.desktop_mode = bool(requested_desktop and self.cfg.desktop_vision_allowed)
+        self.replace_other_surface = bool(replace_other_surface)
         self.session_id = uuid.uuid4().hex[:12]
 
         self._auth_resolver = auth_resolver
@@ -877,6 +936,7 @@ class GeminiLiveSession:
         self._system_instruction_builder = system_instruction_builder
 
         self._vertex_ws: Any = None
+        self._vertex_ready = asyncio.Event()
         self._vertex_send_lock = asyncio.Lock()
         self._client_send_lock = asyncio.Lock()
         self._closed = asyncio.Event()
@@ -897,6 +957,7 @@ class GeminiLiveSession:
         self._video_budget_paused: bool = False
         self._last_video_hash: Optional[str] = None
         self._last_ambient_video_at: float = 0.0
+        self._last_grounding_video_at: float = 0.0
         self._started_at: float = time.monotonic()
         self._started_wall: str = datetime.now(_STOCKHOLM_TZ).isoformat(timespec="seconds")
         self._last_activity_at: float = self._started_at
@@ -1098,6 +1159,7 @@ class GeminiLiveSession:
             return False
 
         self._vertex_ws = vws
+        self._vertex_ready.set()
         self._vertex_connected_at = time.monotonic()
         self._last_activity_at = self._vertex_connected_at
         if not resuming:
@@ -1120,6 +1182,14 @@ class GeminiLiveSession:
         name = str(fn_call.get("name") or "").strip()
         raw_args = fn_call.get("args")
         args: Dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+
+        # Guard against duplicate call_id overwriting an in-flight task/future (F-05).
+        existing_task = self._tool_tasks.pop(call_id, None)
+        if existing_task is not None and not existing_task.done():
+            existing_task.cancel()
+        existing_fut = self._pending_client_tools.pop(call_id, None)
+        if existing_fut is not None and not existing_fut.done():
+            existing_fut.cancel()
 
         summary = str(
             args.get("title") or args.get("request") or args.get("query") or name
@@ -1197,7 +1267,7 @@ class GeminiLiveSession:
                     if not self.desktop_mode:
                         ok = False
                         response_payload = {"ok": False, "error": "Desktop mode is not enabled for this session."}
-                    elif self._human_brake_active and name == "desktop_action":
+                    elif self._human_brake_active:
                         ok = False
                         response_payload = {
                             "ok": False,
@@ -1205,6 +1275,7 @@ class GeminiLiveSession:
                             "error": "Human brake is engaged; wait for Emir to resume control.",
                         }
                     else:
+                        enforced_args = _enforce_destructive_policy(name, args)
                         loop = asyncio.get_running_loop()
                         fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
                         self._pending_client_tools[call_id] = fut
@@ -1213,7 +1284,7 @@ class GeminiLiveSession:
                                 "type": "client_tool_request",
                                 "call_id": call_id,
                                 "name": name,
-                                "args": args,
+                                "args": enforced_args,
                             })
                             res = await asyncio.wait_for(
                                 fut,
@@ -1245,7 +1316,8 @@ class GeminiLiveSession:
                 ok = False
                 response_payload = {"ok": False, "error": sanitize_error_message(exc)}
             finally:
-                self._tool_tasks.pop(call_id, None)
+                if self._tool_tasks.get(call_id) is asyncio.current_task():
+                    self._tool_tasks.pop(call_id, None)
 
             await self._send_client_json({
                 "type": "tool_done",
@@ -1254,18 +1326,24 @@ class GeminiLiveSession:
                 "ok": ok,
             })
             if not self._closed.is_set():
-                with contextlib.suppress(Exception):
-                    await self._send_vertex_json({
-                        "toolResponse": {
-                            "functionResponses": [
-                                {
-                                    "id": call_id,
-                                    "name": name,
-                                    "response": response_payload,
-                                }
-                            ]
-                        }
-                    })
+                # Wait briefly if Vertex is mid-sessionResumption (goAway) so the
+                # completed toolResponse is not silently dropped (F-05).
+                if not self._vertex_ready.is_set():
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._vertex_ready.wait(), timeout=15.0)
+                if not self._closed.is_set() and self._vertex_ws is not None:
+                    with contextlib.suppress(Exception):
+                        await self._send_vertex_json({
+                            "toolResponse": {
+                                "functionResponses": [
+                                    {
+                                        "id": call_id,
+                                        "name": name,
+                                        "response": response_payload,
+                                    }
+                                ]
+                            }
+                        })
 
         task = asyncio.create_task(_execute())
         self._tool_tasks[call_id] = task
@@ -1344,7 +1422,15 @@ class GeminiLiveSession:
         tool_cancel = data.get("toolCallCancellation")
         if isinstance(tool_cancel, dict):
             for cid in tool_cancel.get("ids") or []:
-                task = self._tool_tasks.pop(str(cid), None)
+                cid_str = str(cid)
+                fut = self._pending_client_tools.pop(cid_str, None)
+                if fut is not None and not fut.done():
+                    fut.cancel()
+                    await self._send_client_json({
+                        "type": "client_tool_cancel",
+                        "call_id": cid_str,
+                    })
+                task = self._tool_tasks.pop(cid_str, None)
                 if task and not task.done():
                     task.cancel()
 
@@ -1356,6 +1442,7 @@ class GeminiLiveSession:
         if self._vertex_connected_at and (time.monotonic() - self._vertex_connected_at) >= 30.0:
             self._resumption_failures = 0
         self._resumption_failures += 1
+        self._vertex_ready.clear()
         with contextlib.suppress(Exception):
             await vws.close()
         self._vertex_ws = None
@@ -1422,6 +1509,14 @@ class GeminiLiveSession:
             })
             return
 
+        if self._human_brake_active:
+            self._video_frames_skipped += 1
+            await self._send_client_json({
+                "type": "video_frame_rejected",
+                "reason": "human_brake_active",
+            })
+            return
+
         if self._video_budget_paused or self._video_frames_sent >= self.cfg.video_session_max_frames:
             self._video_budget_paused = True
             self._video_frames_skipped += 1
@@ -1474,7 +1569,9 @@ class GeminiLiveSession:
             })
             return
 
-        frame_hash = str(frame.get("frame_hash") or "").strip() or hashlib.sha256(raw).hexdigest()[:16]
+        # Always derive frame_hash server-side from decoded JPEG bytes so a client
+        # cannot spoof hashes to bypass change-gating or poison the dedup cache (F-06).
+        frame_hash = hashlib.sha256(raw).hexdigest()[:16]
         now = time.monotonic()
 
         if mode == "ambient":
@@ -1506,6 +1603,16 @@ class GeminiLiveSession:
                 }
             })
         else:
+            min_grounding_interval = 1.0 / max(0.2, self.cfg.grounding_max_fps)
+            if self._last_grounding_video_at and (now - self._last_grounding_video_at) < min_grounding_interval:
+                self._video_frames_skipped += 1
+                await self._send_client_json({
+                    "type": "video_frame_skipped",
+                    "reason": "rate_limited",
+                    "frame_hash": frame_hash,
+                })
+                return
+            self._last_grounding_video_at = now
             self._last_video_hash = frame_hash
             parts: List[Dict[str, Any]] = [
                 {"inlineData": {"mimeType": "image/jpeg", "data": b64_data}}
@@ -1631,7 +1738,25 @@ class GeminiLiveSession:
                     payload: Dict[str, Any] = (
                         dict(raw_res) if isinstance(raw_res, dict) else {"result": raw_res}
                     )
-                    payload.setdefault("ok", bool(frame.get("ok", True)))
+                    # Fail-closed ok resolution: explicit False at either envelope or
+                    # inner payload wins so a failed client action can never report ok=True (F-08).
+                    top_ok = frame.get("ok")
+                    inner_ok = payload.get("ok")
+                    resolved_ok = (top_ok is not False) and (inner_ok is not False) and bool(
+                        top_ok if top_ok is not None else (inner_ok if inner_ok is not None else True)
+                    )
+                    payload["ok"] = resolved_ok
+                    try:
+                        encoded_len = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                    except Exception:
+                        encoded_len = DEFAULT_CLIENT_TOOL_RESULT_MAX_BYTES + 1
+                    if encoded_len > DEFAULT_CLIENT_TOOL_RESULT_MAX_BYTES:
+                        payload = {
+                            "ok": False,
+                            "error": "client_tool_result_too_large",
+                            "bytes": encoded_len,
+                            "max_bytes": DEFAULT_CLIENT_TOOL_RESULT_MAX_BYTES,
+                        }
                     fut.set_result(payload)
             elif ftype == "human_brake":
                 await self._handle_human_brake(str(frame.get("reason") or "physical_esc"))
@@ -1689,10 +1814,45 @@ class GeminiLiveSession:
 
     async def run(self) -> None:
         """Run the full lifecycle of a Gemini Live session until close."""
+        fence = _try_acquire_retirement_fence()
+        if fence is False:
+            await self._send_client_json({
+                "type": "server_retiring",
+                "message": "Backend is retiring for update; reconnect to fresh backend.",
+            })
+            with contextlib.suppress(Exception):
+                await self.client_ws.close(code=1001, reason="server_retiring")
+            return
+
         sessions_lock = _get_active_sessions_lock()
+        previous: Optional[GeminiLiveSession] = None
+        conflict_other_surface = False
         async with sessions_lock:
-            previous = _ACTIVE_SESSIONS.get(self.principal_key)
-            _ACTIVE_SESSIONS[self.principal_key] = self
+            existing = _ACTIVE_SESSIONS.get(self.principal_key)
+            if (
+                existing is not None
+                and existing is not self
+                and existing.desktop_mode != self.desktop_mode
+                and not self.replace_other_surface
+            ):
+                conflict_other_surface = True
+            else:
+                previous = existing
+                _ACTIVE_SESSIONS[self.principal_key] = self
+
+        if conflict_other_surface:
+            if fence is not None:
+                with contextlib.suppress(Exception):
+                    fence.release(bind_thread=False)
+            await self._send_client_json({
+                "type": "error",
+                "code": "session_conflict",
+                "message": "Another live session surface is active for this profile; pass replace=1 to take over.",
+            })
+            with contextlib.suppress(Exception):
+                await self.client_ws.close(code=4409, reason="session_conflict")
+            return
+
         if previous is not None and previous is not self:
             with contextlib.suppress(Exception):
                 await previous.force_close("superseded")
@@ -1714,6 +1874,7 @@ class GeminiLiveSession:
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             self._closed.set()
+            self._vertex_ready.set()
             for fut in list(self._pending_client_tools.values()):
                 if not fut.done():
                     fut.cancel()
@@ -1731,6 +1892,9 @@ class GeminiLiveSession:
             async with sessions_lock:
                 if _ACTIVE_SESSIONS.get(self.principal_key) is self:
                     _ACTIVE_SESSIONS.pop(self.principal_key, None)
+            if fence is not None:
+                with contextlib.suppress(Exception):
+                    fence.release(bind_thread=False)
             with contextlib.suppress(Exception):
                 await self._finalize_ambient_extraction()
             with contextlib.suppress(Exception):
