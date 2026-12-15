@@ -1729,7 +1729,7 @@ _CAPTION_OBSERVER_JS = r"""
       if (scales.length >= 2) {
         const minS = Math.min(...scales);
         const maxS = Math.max(...scales);
-        if ((maxS - minS) >= 0.15 && maxS > 1.05) return true;
+        if ((maxS - minS) >= 0.12 && (maxS > 1.02 || (minS < 0.85 && maxS > 0.25))) return true;
       }
       // Telemetry counter for Meet DOM drift diagnostics.
       try {
