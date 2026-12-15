@@ -117,6 +117,9 @@ _us_central1_cooldown_until: float = float(
 _eu_multi_region_cooldown_until: float = float(
     getattr(_prev_vertex_mod, "_eu_multi_region_cooldown_until", 0.0) or 0.0
 )
+_eu_multi_region_outage_until: float = float(
+    getattr(_prev_vertex_mod, "_eu_multi_region_outage_until", 0.0) or 0.0
+)
 _us_multi_region_cooldown_until: float = float(
     getattr(_prev_vertex_mod, "_us_multi_region_cooldown_until", 0.0) or 0.0
 )
@@ -145,7 +148,7 @@ _eu_multi_region_429_sessions: dict[str, float] = (
     _prev_eu_outage if isinstance(_prev_eu_outage, dict) else {}
 )
 EU_MULTI_REGION_429_STRIKE_WINDOW_SECONDS = 60.0
-EU_MULTI_REGION_429_MAX_STRIKES = 4
+EU_MULTI_REGION_429_MAX_STRIKES = 3
 EU_MULTI_REGION_OUTAGE_WINDOW_SECONDS = 45.0
 EU_MULTI_REGION_OUTAGE_DISTINCT_SESSIONS = 2
 _prev_non_interactive = getattr(_prev_vertex_mod, "_non_interactive_session_ids", None)
@@ -186,7 +189,8 @@ def is_vertex_multi_region_supported_model(model: Optional[str]) -> bool:
     if "@" in cleaned:
         cleaned = cleaned.split("@", 1)[0]
     return (
-        cleaned.startswith("gemini-4-neon")
+        cleaned.startswith("gemini-3.8-flash")
+        or cleaned.startswith("gemini-4-neon")
         or cleaned.startswith("gemini-4-hydrogen")
         or cleaned.startswith("gemini-4-carbon")
     )
@@ -296,7 +300,7 @@ def record_vertex_regional_429(
 ) -> float:
     """Trip the regional 429 cooldown so subsequent calls route to locations/global."""
     global _europe_west2_cooldown_until, _asia_southeast1_cooldown_until, _us_central1_cooldown_until
-    global _eu_multi_region_cooldown_until, _us_multi_region_cooldown_until
+    global _eu_multi_region_cooldown_until, _eu_multi_region_outage_until, _us_multi_region_cooldown_until
     now = time.monotonic()
     raw_sid = str(session_id or "").strip()
     canon_sid = _canonical_affinity_session_id(raw_sid) if raw_sid else None
@@ -383,8 +387,13 @@ def record_vertex_regional_429(
                 _eu_multi_region_429_sessions[canon_sid] = now
                 if len(_eu_multi_region_429_sessions) >= EU_MULTI_REGION_OUTAGE_DISTINCT_SESSIONS:
                     demote_repeat_striker = True
+        eu_outage_armed = bool(
+            is_eu_rep_session and (force_demote_to_global or demote_repeat_striker)
+        )
+        if eu_outage_armed:
+            _eu_multi_region_outage_until = max(_eu_multi_region_outage_until, target)
         until = _europe_west2_cooldown_until
-    if tripped_region:
+    if tripped_region and (tripped_region != EU_MULTI_REGION_VERTEX_REGION or eu_outage_armed):
         _write_shared_cooldown(tripped_region, effective_cooldown)
     if (
         raw_sid
@@ -392,8 +401,12 @@ def record_vertex_regional_429(
         and ":bg_review" not in raw_sid
         and not (is_eu_rep_session and not _allow_eu_global_spill())
         and (
-            int(last_prompt_tokens or 0) < GLOBAL_STICKY_EPOCH_MIN_TOKENS
-            or demote_repeat_striker
+            demote_repeat_striker
+            if is_eu_rep_session
+            else (
+                int(last_prompt_tokens or 0) < GLOBAL_STICKY_EPOCH_MIN_TOKENS
+                or demote_repeat_striker
+            )
         )
     ):
         if is_eu_rep_session:
@@ -437,6 +450,19 @@ def vertex_eu_multi_region_cooldown_remaining() -> float:
     return max(local_rem, _peer_cooldown_remaining(EU_MULTI_REGION_VERTEX_REGION))
 
 
+def vertex_eu_multi_region_outage_remaining() -> float:
+    """Seconds remaining on a confirmed eu multi-region outage spill window.
+
+    Single transient 429s do NOT arm this outage window or write the shared
+    peer cooldown file; only confirmed outages (multi-session 429s, >=
+    EU_MULTI_REGION_429_MAX_STRIKES repeat strikes, or force_demote_to_global)
+    arm it so unrelated sibling sessions are not spilled on transient 429s.
+    """
+    with _EUROPE_WEST2_STATE_LOCK:
+        local_rem = max(0.0, _eu_multi_region_outage_until - time.monotonic())
+    return max(local_rem, _peer_cooldown_remaining(EU_MULTI_REGION_VERTEX_REGION))
+
+
 def vertex_us_multi_region_cooldown_remaining() -> float:
     """Seconds remaining on the us multi-region 429/404 cooldown (0.0 when ready)."""
     with _EUROPE_WEST2_STATE_LOCK:
@@ -447,13 +473,14 @@ def vertex_us_multi_region_cooldown_remaining() -> float:
 def reset_vertex_hybrid_router_state() -> None:
     """Reset cooldown, session affinity, and semaphore state (used by unit tests)."""
     global _europe_west2_cooldown_until, _asia_southeast1_cooldown_until, _us_central1_cooldown_until
-    global _eu_multi_region_cooldown_until, _us_multi_region_cooldown_until
+    global _eu_multi_region_cooldown_until, _eu_multi_region_outage_until, _us_multi_region_cooldown_until
     global _EUROPE_WEST2_ARGON_SEMAPHORE, _ASIA_SOUTHEAST1_ARGON_SEMAPHORE, _US_CENTRAL1_ARGON_SEMAPHORE
     with _EUROPE_WEST2_STATE_LOCK:
         _europe_west2_cooldown_until = 0.0
         _asia_southeast1_cooldown_until = 0.0
         _us_central1_cooldown_until = 0.0
         _eu_multi_region_cooldown_until = 0.0
+        _eu_multi_region_outage_until = 0.0
         _us_multi_region_cooldown_until = 0.0
         _EUROPE_WEST2_ARGON_SEMAPHORE = threading.BoundedSemaphore(EUROPE_WEST2_ARGON_MAX_CONCURRENCY)
         _ASIA_SOUTHEAST1_ARGON_SEMAPHORE = threading.BoundedSemaphore(EUROPE_WEST2_ARGON_MAX_CONCURRENCY)
@@ -684,7 +711,12 @@ def acquire_vertex_hybrid_region(
                 # Session was explicitly demoted to global after repeated/outage EU 429s;
                 # stay sticky on global to avoid thrashing warm global cache back to EU.
                 return (GLOBAL_VERTEX_REGION, False)
-            if _region_cooldown_remaining(target_mr) > 0.0:
+            _mr_cd_rem = (
+                vertex_eu_multi_region_outage_remaining()
+                if target_mr == EU_MULTI_REGION_VERTEX_REGION
+                else _region_cooldown_remaining(target_mr)
+            )
+            if _mr_cd_rem > 0.0:
                 # Protect warm large EU sessions (>=55k tokens) on a single transient 429:
                 # only spill once record_vertex_regional_429 has demoted their affinity to global.
                 if (
@@ -693,6 +725,14 @@ def acquire_vertex_hybrid_region(
                     and int(last_prompt_tokens or 0) >= GLOBAL_STICKY_EPOCH_MIN_TOKENS
                 ):
                     return (target_mr, False)
+                if target_mr == EU_MULTI_REGION_VERTEX_REGION:
+                    logger.warning(
+                        "vertex_eu_cooldown_spill: spilling session %s from locations/eu to locations/global "
+                        "(outage_rem=%.1fs, last_prompt_tokens=%d)",
+                        session_id or "<anonymous>",
+                        _mr_cd_rem,
+                        int(last_prompt_tokens or 0),
+                    )
                 if session_id:
                     _record_session_vertex_region_affinity(session_id, GLOBAL_VERTEX_REGION)
                 return (GLOBAL_VERTEX_REGION, False)

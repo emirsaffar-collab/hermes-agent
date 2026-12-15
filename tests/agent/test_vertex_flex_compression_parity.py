@@ -13,6 +13,7 @@ def test_resolve_fallback_entry_preserves_compression_flex_client(monkeypatch):
     """VG-02: Vertex fallback entry for task='compression' must wrap in VertexFlexCompressionAuxiliaryClient,
     while non-compression tasks must stay on the standard client."""
     monkeypatch.setenv("HERMES_VERTEX_COMPRESSION_FLEX", "1")
+    monkeypatch.setenv("HERMES_VERTEX_NEON_REGION", "global")
     monkeypatch.setattr("agent.vertex_adapter.has_vertex_credentials", lambda: True)
     monkeypatch.setattr(
         "agent.vertex_adapter.get_vertex_config",

@@ -45,11 +45,11 @@ def test_neon_and_hydrogen_multi_region_policy_and_cooldown_fallback(monkeypatch
     monkeypatch.setattr(va, "_vertex_config", dict)
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s1") == ("global", False)
 
-    # Explicit eu policy routes Neon & Hydrogen to eu, never Flash 3.8
+    # Explicit eu policy routes Neon, Hydrogen & Flash 3.8 to eu multi-region REP
     monkeypatch.setenv("HERMES_VERTEX_NEON_REGION", "eu")
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_eu") == ("eu", False)
     assert va.acquire_vertex_hybrid_region("google/gemini-4-hydrogen", session_id="s_hy") == ("eu", False)
-    assert va.acquire_vertex_hybrid_region("google/gemini-3.8-flash", session_id="s_fl") == ("global", False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-3.8-flash", session_id="s_fl") == ("eu", False)
 
     # Strict EU data-residency + cache preservation: tripping eu cooldown keeps BOTH
     # the 429-hit session and sibling sessions pinned on eu (zero global spill).
@@ -87,19 +87,33 @@ def test_eu_large_session_outage_circuit_breaker_polarity(monkeypatch, caplog):
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_drz", last_prompt_tokens=80_000) == ("eu", False)
     assert va.get_session_vertex_region_affinity("s_big_drz") == "eu"
 
-    # 2. With opt-in SET: single-session transient 429s (strikes 1..3) protect warm 80k EU cache;
-    #    strike 4 within 60s trips outage-grade demotion to global with audit log.
+    # 2. With opt-in SET: single-session transient 429s (strikes 1..2) protect EU cache on BOTH
+    #    large (>=55k) and small (<55k) sessions AND do not arm outage spill for sibling sessions;
+    #    strike 3 within 60s trips outage-grade demotion to global with audit log.
     va.reset_vertex_hybrid_router_state()
     monkeypatch.setenv("HERMES_VERTEX_ALLOW_EU_GLOBAL_SPILL", "1")
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_small_single", last_prompt_tokens=12_000) == ("eu", False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_small_sib", last_prompt_tokens=10_000) == ("eu", False)
+    va.record_vertex_regional_429(cooldown_seconds=15.0, session_id="s_small_single", last_prompt_tokens=12_000)
+    assert va.vertex_eu_multi_region_cooldown_remaining() > 0.0
+    assert va.vertex_eu_multi_region_outage_remaining() == 0.0
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_small_single", last_prompt_tokens=12_000) == ("eu", False)
+    assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_small_sib", last_prompt_tokens=10_000) == ("eu", False)
+
+    va.reset_vertex_hybrid_router_state()
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_single", last_prompt_tokens=80_000) == ("eu", False)
-    for strike in range(1, 4):
+    for strike in range(1, 3):
         va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_big_single", last_prompt_tokens=80_000)
         assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_single", last_prompt_tokens=80_000) == ("eu", False), f"should protect warm EU cache on strike {strike}"
+        assert va.vertex_eu_multi_region_outage_remaining() == 0.0
     with caplog.at_level("WARNING", logger="agent.vertex_adapter"):
         va.record_vertex_regional_429(cooldown_seconds=60.0, session_id="s_big_single", last_prompt_tokens=80_000)
+        assert va.vertex_eu_multi_region_outage_remaining() > 0.0
+        assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_new_during_outage", last_prompt_tokens=5_000) == ("global", False)
     assert va.get_session_vertex_region_affinity("s_big_single") == "global"
     assert va.acquire_vertex_hybrid_region("google/gemini-4-neon", session_id="s_big_single", last_prompt_tokens=80_000) == ("global", False)
     assert any("vertex_eu_outage_spill" in rec.message for rec in caplog.records)
+    assert any("vertex_eu_cooldown_spill" in rec.message for rec in caplog.records)
 
     # 3. With opt-in SET: >=2 distinct EU sessions hitting 429 within 45s trips multi-session outage demotion
     va.reset_vertex_hybrid_router_state()
@@ -238,6 +252,7 @@ def test_spend_breaker_neon_hydrogen_eu_and_flex_rates_plus_cache_reset_polarity
 
 
 def test_vertex_flex_compression_wrapper_and_fallback(monkeypatch):
+    monkeypatch.setenv("HERMES_VERTEX_NEON_REGION", "global")
     monkeypatch.setattr(va, "has_vertex_credentials", lambda: True)
     monkeypatch.setattr(
         va,
@@ -594,10 +609,18 @@ def test_aux_vertex_client_honors_eu_multi_region_policy(monkeypatch):
     assert "aiplatform.eu.rep.googleapis.com" in str(c_neon.base_url)
     assert "/locations/eu/" in str(c_neon.base_url)
 
-    # Global-only model (gemini-3.8-flash) must still route to locations/global
+    # Gemini 3.8 Flash compression now honors EU multi-region REP AND refuses Sync Flex on EU DRZ
+    monkeypatch.setenv("HERMES_VERTEX_COMPRESSION_FLEX", "1")
     c_flash, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
     assert c_flash is not None
-    assert "/locations/global/" in str(c_flash.base_url)
+    assert not isinstance(c_flash, VertexFlexCompressionAuxiliaryClient)
+    assert "aiplatform.eu.rep.googleapis.com" in str(c_flash.base_url)
+    assert "/locations/eu/" in str(c_flash.base_url)
+
+    # Polarity: on global policy with Flex enabled, Sync Flex wrapper is still used
+    monkeypatch.setattr(va, "_vertex_config", lambda: {"project_id": "uop-atlas", "region": "global", "neon_region": "global"})
+    c_flash_gl, _ = _build_vertex_client("vertex", "google/gemini-3.8-flash", task="compression")
+    assert isinstance(c_flash_gl, VertexFlexCompressionAuxiliaryClient)
 
 
 def test_vertex_flex_thinking_config_and_background_scoping(monkeypatch):

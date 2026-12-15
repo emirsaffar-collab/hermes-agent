@@ -4838,6 +4838,7 @@ def _build_vertex_client(
             has_vertex_credentials,
             is_vertex_global_only_model,
             is_vertex_multi_region_supported_model,
+            parse_vertex_base_url,
             vertex_access_token,
         )
     except ImportError:
@@ -4865,12 +4866,26 @@ def _build_vertex_client(
     except Exception as exc:
         logger.warning("resolve_provider_client: cannot create Vertex client: %s", exc)
         return None, None
+    _parsed_vertex_loc = (parse_vertex_base_url(base_url) or (None, None))[1]
+    _is_regional_drz = (
+        region_override in ("eu", "us")
+        or _parsed_vertex_loc in ("eu", "us")
+    )
     if (
         task == "compression"
         and isinstance(final_model, str)
         and "gemini-3.8-flash" in final_model.lower()
         and _vertex_compression_flex_enabled()
     ):
+        if _is_regional_drz:
+            logger.debug(
+                "resolve_provider_client: refusing Sync Flex wrapper on multi-region DRZ endpoint "
+                "(region_override=%s, base_url_loc=%s, model=%s)",
+                region_override,
+                _parsed_vertex_loc,
+                final_model,
+            )
+            return client, final_model
         client = VertexFlexCompressionAuxiliaryClient(client, final_model)
         logger.debug("resolve_provider_client: vertex Sync Flex compression wrapper (%s)", final_model)
         return client, final_model
