@@ -580,3 +580,50 @@ def test_rate_limited_retry_is_not_a_replay_but_stays_bounded(result, throttled,
             break
     else:
         raise AssertionError("a permanently failing endpoint must still halt or block")
+
+
+def test_parallel_batch_without_retry_warns_then_second_failed_round_halts():
+    """A single parallel batch of 12 distinct failing calls has 0 retries — warn, do not halt;
+    a subsequent failing round with no intervening progress must still halt."""
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, same_tool_failure_halt_after=8)
+    )
+    controller.begin_tool_round(batch_size=12)
+    decisions = [
+        controller.after_call("patch", {"path": f"f{i}.ts", "old_string": f"x{i}"}, '{"error": "no match"}', failed=True)
+        for i in range(12)
+    ]
+    assert all(not d.should_halt for d in decisions), decisions
+    assert decisions[7].code == "same_tool_failure_warning"
+    assert controller.halt_decision is None
+    controller.finish_tool_round()
+
+    # Polarity check: Round 2 retries and fails again -> now halts.
+    controller.begin_tool_round(batch_size=2)
+    d2 = controller.after_call("patch", {"path": "f12.ts", "old_string": "x12"}, '{"error": "no match"}', failed=True)
+    assert d2.should_halt and d2.code == "same_tool_failure_halt"
+    assert controller.halt_decision is not None
+
+
+def test_same_tool_failure_halt_latch_clears_when_later_call_in_batch_succeeds():
+    """If a halt decision is latched on call #N and call #(N+1) succeeds (e.g. a real file mutation),
+    the controller clears _halt_decision so progress is not discarded."""
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, same_tool_failure_halt_after=3)
+    )
+    # Round 1: 2 failures -> prior failed round recorded.
+    controller.begin_tool_round(batch_size=2)
+    controller.after_call("patch", {"path": "a.ts", "old_string": "1"}, '{"error": "no match"}', failed=True)
+    controller.after_call("patch", {"path": "b.ts", "old_string": "2"}, '{"error": "no match"}', failed=True)
+    controller.finish_tool_round()
+
+    # Round 2: call #1 trips halt (3rd distinct failure), call #2 succeeds with a real mutation.
+    controller.begin_tool_round(batch_size=2)
+    halted = controller.after_call("patch", {"path": "c.ts", "old_string": "3"}, '{"error": "no match"}', failed=True)
+    assert halted.should_halt and halted.code == "same_tool_failure_halt"
+    assert controller.halt_decision is not None
+
+    landed = controller.after_call("patch", {"path": "d.ts", "old_string": "4"}, '{"success": true, "files_modified": ["d.ts"]}', failed=False)
+    assert not landed.should_halt
+    assert controller.halt_decision is None
+

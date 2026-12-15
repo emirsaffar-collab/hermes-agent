@@ -1357,6 +1357,13 @@ class AIAgent(
             function_result = append_toolguard_guidance(function_result, decision)
         record_guardrail_warnings(self, decision, stall_kind if stall_notice and stall_steer is None else None)
         self._set_tool_guardrail_halt(decision)
+        if (
+            tg is not None
+            and tg.halt_decision is None
+            and self._tool_guardrail_halt_decision is not None
+            and self._tool_guardrail_halt_decision.code in ("same_tool_failure_halt", "idempotent_no_progress_block")
+        ):
+            self._tool_guardrail_halt_decision = None
         if stall_steer is not None:
             # Identical-call streak / batch-cycle steer: its note IS stall_notice, riding the result
             # of the call that reached it; the turn goes on.

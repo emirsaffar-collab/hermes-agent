@@ -631,3 +631,66 @@ def test_identical_failures_never_count_toward_the_same_tool_failure_halt(exact_
 
     assert out["final_response"] == "MODEL-ANSWERED", out.get("guardrail")
     assert dispatched == len(calls) - (1 if exact_failure == 5 else 2)
+
+
+def test_single_parallel_batch_of_failures_does_not_halt_turn_and_recovers():
+    """Repro of 2026-12-15 incident: 12 parallel failing patch calls in one round (0 retries)
+    must warn rather than hard-halting, letting the model recover on the next round."""
+    agent = _make_agent("patch", platform="telegram", max_iterations=5, config=_hard_stop_config())
+    batch_calls = [
+        _mock_tool_call("patch", json.dumps({"path": f"f{i}.ts", "old_string": f"a{i}"}), f"p{i}")
+        for i in range(12)
+    ]
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(content="", finish_reason="tool_calls", tool_calls=batch_calls),
+        _mock_response(content="RECOVERED-AFTER-WARN", finish_reason="stop"),
+    ]
+    with (
+        patch("tools.calls.handle_function_call", return_value=json.dumps({"success": False, "error": "Could not find a match"})),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        out = agent.run_conversation("apply edits")
+
+    assert out["final_response"].startswith("RECOVERED-AFTER-WARN"), out.get("guardrail")
+    assert out.get("turn_exit_reason") != "guardrail_halt"
+
+
+def test_runtime_clears_same_tool_failure_halt_latch_when_later_call_in_round_succeeds():
+    """Round 1 fails (building streak); Round 2's first call trips same_tool_failure_halt
+    and its second call lands a real patch -> agent must clear _tool_guardrail_halt_decision
+    and continue the turn."""
+    cfg = {"tool_loop_guardrails": {"hard_stop_enabled": True, "hard_stop_after": {"same_tool_failure": 3}}}
+    agent = _make_agent("patch", platform="telegram", max_iterations=5, config=cfg)
+    r1_calls = [
+        _mock_tool_call("patch", json.dumps({"path": "a.ts", "old_string": "1"}), "r1-1"),
+        _mock_tool_call("patch", json.dumps({"path": "b.ts", "old_string": "2"}), "r1-2"),
+    ]
+    r2_calls = [
+        _mock_tool_call("patch", json.dumps({"path": "c.ts", "old_string": "3"}), "r2-1"),
+        _mock_tool_call("patch", json.dumps({"path": "d.ts", "old_string": "4"}), "r2-2"),
+    ]
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(content="", finish_reason="tool_calls", tool_calls=r1_calls),
+        _mock_response(content="", finish_reason="tool_calls", tool_calls=r2_calls),
+        _mock_response(content="CONTINUED-AFTER-MUTATION", finish_reason="stop"),
+    ]
+    results = iter([
+        json.dumps({"success": False, "error": "no match"}),
+        json.dumps({"success": False, "error": "no match"}),
+        json.dumps({"success": False, "error": "no match"}),
+        json.dumps({"success": True, "files_modified": ["d.ts"]}),
+    ])
+    with (
+        patch("tools.calls.handle_function_call", side_effect=lambda *a, **kw: next(results)),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        out = agent.run_conversation("apply edits")
+
+    assert out["final_response"].startswith("CONTINUED-AFTER-MUTATION"), out.get("guardrail")
+    assert out.get("turn_exit_reason") != "guardrail_halt"
+    assert agent._tool_guardrail_halt_decision is None
+

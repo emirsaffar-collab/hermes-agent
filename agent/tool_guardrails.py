@@ -437,10 +437,18 @@ class ToolCallGuardrailController:
         self._round_had_success = False
         self._round_had_new_info_or_mutation = False
         self._round_failed_tools: set[str] = set()
+        self._round_batch_size = 1
         self._cross_compaction_no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
         self._compaction_epoch = 0
         self._last_idempotent_repeat_count = 0
         self._awaiting_first_post_compaction_call = False
+
+    def begin_tool_round(self, batch_size: int = 1) -> None:
+        """Record the size of the upcoming assistant tool-call round (parallel batch vs single call)."""
+        try:
+            self._round_batch_size = max(1, int(batch_size))
+        except (TypeError, ValueError):
+            self._round_batch_size = 1
 
     def finish_tool_round(self) -> None:
         """Roll up per-round failure/progress state after all parallel tool calls in one assistant turn finish."""
@@ -470,6 +478,7 @@ class ToolCallGuardrailController:
         self._round_had_success = False
         self._round_had_new_info_or_mutation = False
         self._round_failed_tools = set()
+        self._round_batch_size = 1
 
     def reset_after_compaction(self) -> None:
         """Clear single-epoch no-progress, identical-streak, and cycle history across a compaction boundary,
@@ -607,6 +616,17 @@ class ToolCallGuardrailController:
             # same_tool_failure counts DISTINCT args on one tool, so identical repeats (and a model
             # following the steer's "different arguments" advice) never end the turn; for
             # failure-tolerant tools a run of distinct red commands is diagnosis — warn, never halt.
+            # A single parallel batch of N distinct calls has 0 retries — the model has not seen
+            # any error output yet. Warn instead of halting until a subsequent round also fails.
+            prior_failed_rounds = (
+                self._cross_turn_tool_failure_streaks.get(tool_name, 0)
+                if isinstance(getattr(self, "_cross_turn_tool_failure_streaks", None), dict)
+                else 0
+            )
+            single_parallel_round_without_retry = (
+                getattr(self, "_round_batch_size", 1) > 1
+                and prior_failed_rounds == 0
+            )
             if (
                 # Hard-stop widening (#89069 / #100849 bundle): the per-turn no-progress BLOCK above only
                 # covers tools in idempotent_tools, so a model replaying the same successful
@@ -616,6 +636,7 @@ class ToolCallGuardrailController:
                 # progress).
                 self.config.hard_stop_enabled
                 and tool_name not in FAILURE_TOLERANT_TOOL_NAMES
+                and not single_parallel_round_without_retry
                 and same_count >= self.config.same_tool_failure_halt_after
             ):
                 return self._decide("halt", "same_tool_failure_halt", tool_name, same_count, signature)
@@ -642,6 +663,12 @@ class ToolCallGuardrailController:
             # The state reads observe may have moved, so a read refused as unchanged runs again.
             self._no_progress.clear()
             self._round_had_new_info_or_mutation = True
+        if (
+            self._halt_decision is not None
+            and self._halt_decision.code == "same_tool_failure_halt"
+            and self._halt_decision.tool_name not in self._same_tool_failure_sigs
+        ):
+            self._halt_decision = None
         if mutation_landed:
             cross_map_mut = getattr(self, "_cross_compaction_no_progress", None)
             if isinstance(cross_map_mut, dict):

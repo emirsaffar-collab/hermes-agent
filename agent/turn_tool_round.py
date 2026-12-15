@@ -224,12 +224,14 @@ def run_tool_round(
     from agent.prepared_compaction import maybe_prepare
     maybe_prepare(agent, messages, origin="tool-batch")
 
+    _tg_round = getattr(agent, "_tool_guardrails", None)
+    if _tg_round is not None and callable(getattr(_tg_round, "begin_tool_round", None)):
+        _tg_round.begin_tool_round(len(assistant_message.tool_calls))
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     _rehydrate_scrubbed_assistant_msg(agent, assistant_msg, messages)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
-    _tg_round = getattr(agent, "_tool_guardrails", None)
     if _tg_round is not None and callable(getattr(_tg_round, "finish_tool_round", None)):
         _tg_round.finish_tool_round()
 
