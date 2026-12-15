@@ -37,3 +37,58 @@ def test_unattended_plugin_escalation_points_at_the_user(monkeypatch, ctx):
     assert "'bulk-email'" in message and clause in message.lower()
     assert "ask the user" in message
     assert "alternative" not in message.lower() and "approvals." not in message and "config.yaml" not in message
+
+
+def test_force_prompt_in_process_notification_surfaces_unattended_reason(monkeypatch):
+    """When force_prompt=True blocks inside an unattended turn_origin (e.g. a background
+    process notification), the block message must name the real cause rather than claiming
+    no interactive user or gateway exists, while staying strictly fail-closed."""
+    for var in ("HERMES_SINGLE_QUERY_SESSION", "HERMES_CRON_SESSION",
+                "HERMES_SESSION_PLATFORM", "HERMES_EXEC_ASK", "HERMES_YOLO_MODE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+    monkeypatch.setenv("HERMES_SESSION_KEY", "plugin-force-prompt-proc-notif")
+    monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
+    monkeypatch.setattr(approval, "_human_decision", lambda *a, **k: pytest.fail("must not prompt unattended"))
+    monkeypatch.setattr(approval_context, "_get_unattended_approval_mode", lambda: "deny")
+    monkeypatch.setattr(approval_context, "bound_turn_origin", lambda: "process_notification")
+
+    res = request_tool_approval(
+        "terminal",
+        "Protected branch merge requires interactive confirmation",
+        rule_key="github_pr_merge:test#1",
+        force_prompt=True,
+        one_shot=True,
+    )
+
+    assert res["approved"] is False
+    assert res["pattern_key"] == "plugin_rule:github_pr_merge:test#1"
+    assert "'github_pr_merge:test#1'" in res["message"]
+    assert "background process notification" in res["message"]
+    assert "no interactive user or gateway" not in res["message"]
+
+
+def test_force_prompt_in_process_notification_still_blocks_even_if_unattended_mode_approve(monkeypatch):
+    """Fail-closed polarity check: force_prompt=True must STILL block even when unattended_mode=approve."""
+    for var in ("HERMES_SINGLE_QUERY_SESSION", "HERMES_INTERACTIVE", "HERMES_CRON_SESSION",
+                "HERMES_GATEWAY_SESSION", "HERMES_SESSION_PLATFORM", "HERMES_EXEC_ASK",
+                "HERMES_YOLO_MODE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "plugin-force-prompt-proc-notif-approve")
+    monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "off")
+    monkeypatch.setattr(approval_context, "_get_unattended_approval_mode", lambda: "approve")
+    monkeypatch.setattr(approval_context, "bound_turn_origin", lambda: "process_notification")
+
+    res = request_tool_approval(
+        "terminal",
+        "Protected branch merge requires interactive confirmation",
+        rule_key="github_pr_merge:test#2",
+        force_prompt=True,
+        one_shot=True,
+    )
+
+    assert res["approved"] is False
+    assert "BLOCKED:" in res["message"]

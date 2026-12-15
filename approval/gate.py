@@ -1312,6 +1312,20 @@ def _run_approval_gate(
     if not is_cli and not is_gateway and not is_ask:
         log_args = (autoapprove_log_prefix, pattern_key, description)
         if force_prompt:
+            # Check unattended turn origin FIRST so the block reason names the real cause
+            # (e.g. a background process notification or cron job) instead of claiming no
+            # interactive gateway exists. Remains strictly fail-closed regardless of mode.
+            _, denial = _unattended_scan()
+            if denial is not None:
+                deny_messages = {
+                    "single_query": single_query_deny_message, "cron": cron_deny_message,
+                    "unattended": unattended_deny_message,
+                }
+                msg = deny_messages[denial.name] or denial.block_message(
+                    subject, noun=noun, advice=advice)
+                logger.warning("%s (pattern: %s): %s — force_prompt set in unattended context (%s); "
+                               "BLOCKED (fail-closed).", *log_args, denial.name)
+                return _blocked(msg, pattern_key=pattern_key, description=description)
             logger.warning("%s (pattern: %s): %s — force_prompt set with no interactive user/gateway; "
                            "BLOCKED (fail-closed).", *log_args)
             return _blocked(no_human_block_message or (
