@@ -1699,16 +1699,45 @@ _CAPTION_OBSERVER_JS = r"""
       t.querySelector('[data-is-muted="true"], [aria-label*="microphone is off" i], [aria-label*="mikrofonen är av" i], [aria-label*="muted" i]')
     );
     const hasAnimatedAudioBars = (t) => {
-      const barsRoot = t.querySelector('.kssMZb, .S7urwe, .HX2H7');
+      const barsRoot = t.querySelector('.kssMZb, .S7urwe, .HX2H7, [jsname="tgaKEf"], [class*="audio-indicator" i]');
       if (!barsRoot || !isVisible(barsRoot)) return false;
       const kids = Array.from(barsRoot.querySelectorAll('div, span')).filter((k) => isVisible(k));
       if (kids.length < 2) return false;
       const heights = kids.map((k) => (k.getBoundingClientRect ? k.getBoundingClientRect().height : 0)).filter((h) => h > 0);
-      if (heights.length < 2) return false;
-      const minH = Math.min(...heights);
-      const maxH = Math.max(...heights);
-      // Silent Meet indicator renders identical static dots (maxH - minH ~= 0); active speech bounces bar heights.
-      return (maxH - minH) >= 1.5 && maxH >= 6;
+      if (heights.length >= 2) {
+        const minH = Math.min(...heights);
+        const maxH = Math.max(...heights);
+        // Silent Meet indicator renders identical static dots (maxH - minH ~= 0); active speech bounces bar heights.
+        if ((maxH - minH) >= 1.5 && maxH >= 6) return true;
+      }
+      // Modern Google Meet animates audio bars via CSS transform: scaleY(...) or matrix(..., d, ...)
+      // without mutating layout height. Check computed scaleY variance across sibling bars.
+      const scales = kids.map((k) => {
+        try {
+          const tf = window.getComputedStyle(k).transform || '';
+          if (!tf || tf === 'none') return 1.0;
+          const m = tf.match(/matrix\(([^)]+)\)/);
+          if (m) {
+            const parts = m[1].split(',').map((x) => parseFloat(x.trim()));
+            if (parts.length >= 4 && Number.isFinite(parts[3])) return Math.abs(parts[3]);
+          }
+          const ms = tf.match(/scaleY\(([^)]+)\)/i);
+          if (ms && Number.isFinite(parseFloat(ms[1]))) return Math.abs(parseFloat(ms[1]));
+        } catch (e) {}
+        return 1.0;
+      });
+      if (scales.length >= 2) {
+        const minS = Math.min(...scales);
+        const maxS = Math.max(...scales);
+        if ((maxS - minS) >= 0.15 && maxS > 1.05) return true;
+      }
+      // Telemetry counter for Meet DOM drift diagnostics.
+      try {
+        window.__hermesAudioBarTelemetry = window.__hermesAudioBarTelemetry || { checks: 0, rootsFound: 0 };
+        window.__hermesAudioBarTelemetry.checks += 1;
+        window.__hermesAudioBarTelemetry.rootsFound += 1;
+      } catch (e) {}
+      return false;
     };
     const isTileActivelySpeaking = (t) => {
       if (!t || !isVisible(t) || isMutedTile(t)) return false;
