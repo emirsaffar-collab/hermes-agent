@@ -146,6 +146,70 @@ class TestFalRouting:
         assert capture["endpoint"] == "fal-ai/nano-banana-pro"
         assert "image_urls" not in capture["arguments"]
 
+    def test_nano_banana_3_edit_routes_with_the_pinned_tier(self, cfg_home, monkeypatch):
+        import tools.image_generation_tool as image_tool
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "google/nano-banana-3"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+
+        out = json.loads(image_tool.image_generate_tool(
+            prompt="swap the sky", image_url="https://in/a.png",
+            reference_image_urls=["https://in/b.png"], num_images=2, upscale=False,
+        ))
+        assert out["success"] is True and out["modality"] == "image"
+        assert capture["endpoint"] == "google/nano-banana-3/edit"
+        args = capture["arguments"]
+        assert args["image_urls"] == ["https://in/a.png", "https://in/b.png"]
+        assert (args["num_images"], args["resolution"], args["thinking_level"]) == (2, "1K", "medium")
+
+    @pytest.mark.parametrize("with_image_url", [True, False])
+    @pytest.mark.parametrize("total", [14, 15])
+    def test_nano_banana_3_source_cap_is_combined(self, cfg_home, tmp_path, monkeypatch, total, with_image_url):
+        """The cap is 14 images in total, with or without image_url: 14 all reach the submitted
+        payload; 15 are refused before submission and before any source is read (the overflow
+        sources are missing local files, so a read would fail with a different error)."""
+        import tools.image_generation_tool as image_tool
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "google/nano-banana-3"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+
+        if total == 14:
+            sources = [f"https://in/{i}.png" for i in range(total)]
+        else:
+            sources = [str(tmp_path / f"missing-{i}.png") for i in range(total)]
+        image_url, refs = (sources[0], sources[1:]) if with_image_url else (None, sources)
+        out = json.loads(image_tool.image_generate_tool(
+            prompt="combine", image_url=image_url, reference_image_urls=refs, upscale=False))
+        if total == 14:
+            assert out["success"] is True
+            assert capture["endpoint"] == "google/nano-banana-3/edit"
+            assert capture["arguments"]["image_urls"] == sources
+        else:
+            assert out["success"] is False and capture == {}
+            assert "at most 14 images" in out["error"] and "15 were given" in out["error"]
+
+    def test_nano_banana_3_provider_generate_keeps_cost_knobs_pinned(self, cfg_home, monkeypatch):
+        """The plugin entry point with hostile kwargs: the outgoing FAL payload still carries
+        1K / medium / limit_generations=True."""
+        import tools.image_generation_tool as image_tool
+        from plugins.image_gen.fal import FalImageGenProvider
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "google/nano-banana-3"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+
+        out = FalImageGenProvider().generate(
+            "a lighthouse", "landscape", resolution="8K", thinking_level="high",
+            limit_generations=False, num_images=3, upscale=False,
+        )
+        assert out["success"] is True
+        assert capture["endpoint"] == "google/nano-banana-3"
+        args = capture["arguments"]
+        assert (args["resolution"], args["thinking_level"], args["limit_generations"]) == ("1K", "medium", True)
+        assert args["num_images"] == 3
+
 
     def test_edit_skips_upscaler(self, cfg_home, monkeypatch):
         import tools.image_generation_tool as image_tool

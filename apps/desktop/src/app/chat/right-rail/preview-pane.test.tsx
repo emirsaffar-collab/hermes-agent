@@ -964,10 +964,11 @@ describe('PreviewPane console state', () => {
     const iframe = rendered.container.querySelector('iframe')
 
     expect(rendered.container.querySelector('webview')).toBeNull()
-    expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts')
+    expect(iframe?.getAttribute('sandbox')).toBe('')
     expect(iframe?.getAttribute('referrerpolicy')).toBe('no-referrer')
     expect(iframe?.getAttribute('srcdoc')).toContain(`default-src 'none'`)
-    expect(iframe?.getAttribute('srcdoc')).toContain(`connect-src 'none'`)
+    expect(iframe?.getAttribute('srcdoc')).toContain(`base-uri 'none'`)
+    expect(iframe?.getAttribute('srcdoc')).toContain(`form-action 'none'`)
     expect(iframe?.getAttribute('srcdoc')).toContain('<h1>remote</h1>')
     expect(rendered.container.textContent).not.toContain(dataUrl)
 
@@ -1578,8 +1579,9 @@ describe('PreviewPane local HTML Render|Source toggle', () => {
 
     const srcdoc = frame!.getAttribute('srcdoc') ?? ''
     expect(srcdoc).toContain('window.__ran = 1')
-    expect(srcdoc).toContain(`connect-src 'none'`)
     expect(srcdoc).toContain(`default-src 'none'`)
+    expect(srcdoc).toContain(`frame-src 'none'`)
+    expect(srcdoc).toContain(`form-action 'none'`)
   })
 })
 

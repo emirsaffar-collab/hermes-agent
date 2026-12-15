@@ -212,7 +212,8 @@ _SIZE_KEY_BY_STYLE = {"image_size_preset": "image_size", "gpt_literal": "image_s
 
 def _build_payload(model_id, prompt, aspect_ratio, seed, overrides, image_urls=None) -> dict[str, Any]:
     """Text-to-image / edit payload (``image_urls`` selects edit mode): defaults + native size
-    spec + overrides, filtered to the model whitelist.
+    spec + overrides + ``pinned`` keys (last, so overrides cannot change them), filtered to the
+    model whitelist.
 
     Edit endpoints mostly auto-infer size, so the size key is sent only when ``edit_supports``
     lists it. ``prompt`` (and the source-image key on edits) survive a whitelist gap: every FAL
@@ -240,6 +241,7 @@ def _build_payload(model_id, prompt, aspect_ratio, seed, overrides, image_urls=N
     if isinstance(seed, int):
         payload["seed"] = seed
     payload.update({k: v for k, v in (overrides or {}).items() if v is not None})
+    payload.update(meta.get("pinned") or {})
     return {k: v for k, v in payload.items() if k in supports or k in required}
 
 
@@ -448,13 +450,18 @@ def _prepare_fal_request(model_id, meta, prompt, aspect_ratio, seed, overrides, 
         logger.warning("Invalid aspect_ratio '%s', defaulting to '%s'", aspect_ratio, DEFAULT_ASPECT_RATIO)
         aspect_lc = DEFAULT_ASPECT_RATIO
     if source_images:
-        # Clamp reference count to the model's declared cap.
+        # The cap counts image_url and the references together; refuse before any inlining/upload
+        # rather than silently dropping the overflow.
         max_refs = int(meta.get("max_reference_images") or 1)
-        clamped_sources = _inline_fal_sources(source_images[:max_refs] if max_refs > 0 else source_images)
+        if max_refs > 0 and len(source_images) > max_refs:
+            raise ValueError(
+                f"Model '{display}' accepts at most {max_refs} images per edit (image_url plus "
+                f"reference_image_urls), but {len(source_images)} were given. Send at most {max_refs} in total.")
+        inlined_sources = _inline_fal_sources(source_images)
         arguments = _build_fal_edit_payload(
-            model_id, prompt, clamped_sources, aspect_lc, seed=seed, overrides=overrides)
+            model_id, prompt, inlined_sources, aspect_lc, seed=seed, overrides=overrides)
         logger.info("Editing image with %s (%s) — %d source image(s), prompt: %s",
-                    display, edit_endpoint, len(clamped_sources), prompt[:80])
+                    display, edit_endpoint, len(inlined_sources), prompt[:80])
         return edit_endpoint, arguments
     arguments = _build_fal_payload(model_id, prompt, aspect_lc, seed=seed, overrides=overrides)
     logger.info("Generating image with %s (%s) — prompt: %s", display, model_id, prompt[:80])
@@ -910,6 +917,8 @@ def _active_image_capabilities() -> dict[str, Any]:
                     info["modalities"] = list(caps["modalities"])
                 if caps.get("max_reference_images"):
                     info["max_reference_images"] = int(caps["max_reference_images"])
+                if caps.get("max_source_images"):
+                    info["max_source_images"] = int(caps["max_source_images"])
                 # Plugins opt in explicitly; absent = no upscale param.
                 info["supports_upscale"] = bool(caps.get("supports_upscale"))
                 if caps.get("creative_controls"):
@@ -926,6 +935,8 @@ def _active_image_capabilities() -> dict[str, Any]:
     info["model"] = meta.get("display", model_id)
     info["modalities"] = ["text", "image"] if can_edit else ["text"]
     info["max_reference_images"] = int(meta.get("max_reference_images") or 1) if can_edit else 0
+    # The FAL catalog cap counts image_url too (same meaning as a plugin's ``max_source_images``).
+    info["max_source_images"] = info["max_reference_images"]
     # Clarity is available on request for ANY catalog model (``upscale`` is only the default).
     info["supports_upscale"] = True
     return info
@@ -1009,6 +1020,9 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
     )
     info = _active_image_capabilities()
     max_refs = int(info.get("max_reference_images") or 0)
+    # ``max_source_images`` is a combined cap (image_url + references). The array keeps the full
+    # reference cap because references alone may fill it; the handler enforces the combined total.
+    max_total = int(info.get("max_source_images") or 0)
     can_edit = "image" in set(info.get("modalities") or ["text"])
     static_props = IMAGE_GENERATE_SCHEMA["parameters"]["properties"]
     properties: dict[str, Any] = {
@@ -1032,6 +1046,9 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
                 "absolute local paths."
             )
         if max_refs > 1:
+            if max_total:
+                refs_desc += (f" At most {max_total} images in total, counting image_url "
+                              f"(without image_url, up to {min(max_refs, max_total)} references).")
             properties["reference_image_urls"] = {
                 "type": "array",
                 "items": {"type": "string"},

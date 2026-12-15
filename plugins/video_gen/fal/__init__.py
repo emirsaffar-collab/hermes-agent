@@ -1,9 +1,11 @@
 """FAL.ai video generation backend.
 
 The user picks a **model family** (e.g. "Pixverse v6"); the plugin routes to its text-to-video endpoint without
-``image_url`` and to its image-to-video endpoint otherwise. Active-family precedence:
-tool ``model=`` → ``FAL_VIDEO_MODEL`` env → ``video_gen.fal.model`` → ``video_gen.model`` (family id or an endpoint
-path containing one) → ``DEFAULT_MODEL``. Auth via ``FAL_KEY`` or the managed Nous gateway; output is an HTTPS URL.
+``image_url`` and to its image-to-video endpoint otherwise. Active-family precedence (the first non-blank wins, the same
+order ``video_generate`` dispatch and its schema use): ``model=`` → ``video_gen.model`` → ``FAL_VIDEO_MODEL`` env →
+``video_gen.fal.model`` → ``DEFAULT_MODEL``. A selection resolves, in this order, as a family id, a declared endpoint,
+``<vendor>/<family id>``, or an endpoint stem without its modality leaf that one family alone owns; anything else is refused, never mapped to another family. Auth via ``FAL_KEY`` or
+the managed Nous gateway; output is an HTTPS URL.
 """
 
 from __future__ import annotations
@@ -148,39 +150,59 @@ def _modalities(meta: dict[str, Any]) -> list[str]:
     return [m for m in ("text", "image") if meta[f"{m}_endpoint"]]
 
 
+_MODALITY_LEAVES = ("text-to-video", "image-to-video")
+
+
 def _normalize_family_key(c: str) -> Optional[str]:
-    """Known family ID from a bare id, full endpoint path, truncated stem (``minimax/h3``) or provider-prefixed name."""
-    c = c.strip()
+    """Family id for a selection, or None. Accepted forms, tried in this order: a family id, a declared endpoint,
+    ``<vendor>/<family id>`` (``lightricks/ltx-2.5``), then an endpoint stem whose next segment is the modality leaf
+    (``bytedance/seedance-2.0/mini``) when exactly one family owns it. Surrounding whitespace and trailing slashes are
+    ignored. No segment scan: ``.../seedance-2.0/mni/...`` must not bill full-price Seedance 2.0."""
+    c = c.strip().rstrip("/")
     if not c or c in FAL_FAMILIES:
         return c or None
     endpoints = [(fid, ep) for fid, meta in FAL_FAMILIES.items()
                  for ep in (meta["text_endpoint"], meta["image_endpoint"]) if isinstance(ep, str)]
-    # Exact declared endpoint beats any segment scan (which would see "seedance-2.0" inside ".../seedance-2.0/mini/...").
-    # Truncated stem: the segment after ``c`` must be a modality leaf so "bytedance/seedance-2.0" skips Mini's deeper path.
-    # Last resort: longest family-id path-segment match (prefers seedance-2.0-mini over seedance-2.0 when both appear).
-    hit = ([fid for fid, ep in endpoints if c == ep]
-           or [fid for fid, ep in endpoints if ep.startswith(c + "/") and ep[len(c) + 1:].split("/", 1)[0] in ("text-to-video", "image-to-video")]
-           or sorted((fid for fid in FAL_FAMILIES if fid in c.split("/")), key=len, reverse=True))
-    return hit[0] if hit else None
+    vendor, _, bare = c.partition("/")
+    for hits in ({fid for fid, ep in endpoints if c == ep},
+                 {fid for fid, ep in endpoints if fid == bare and ep.split("/", 1)[0] == vendor},
+                 {fid for fid, ep in endpoints if ep.startswith(c + "/") and ep[len(c) + 1:].split("/", 1)[0] in _MODALITY_LEAVES}):
+        if hits:
+            return hits.pop() if len(hits) == 1 else None  # an ambiguous stem is refused, not guessed
+    return None
 
 
-def _resolve_family(explicit: Optional[str]) -> tuple[str, dict[str, Any]]:
-    """Decide which FAL family to use. Returns ``(family_id, meta)``."""
+def _selected_family(explicit: Optional[str]) -> tuple[str, str]:
+    """Return the first nonblank choice and its source, without substituting an unknown model."""
     import os
     try:
         from hermes_cli.config import load_config
         cfg = load_config()
     except Exception as exc:
-        logger.debug("Could not load video_gen config: %s", exc)
+        logger.debug("Could not load video_gen config: %s", exc, exc_info=True)
         cfg = None
     cfg = cfg.get("video_gen") if isinstance(cfg, dict) else None
     cfg = cfg if isinstance(cfg, dict) else {}
     fal_cfg = cfg.get("fal") if isinstance(cfg.get("fal"), dict) else {}
-    for c in (explicit, os.environ.get("FAL_VIDEO_MODEL"), fal_cfg.get("model"), cfg.get("model")):
-        fid = _normalize_family_key(c) if isinstance(c, str) else None
-        if fid:
-            return fid, FAL_FAMILIES[fid]
-    return DEFAULT_MODEL, FAL_FAMILIES[DEFAULT_MODEL]
+    for source, choice in (
+        # video_gen.model before the env var: video_generate passes it as the explicit model, so dispatch, its schema and
+        # capabilities() must all rank it the same way.
+        ("model argument", explicit), ("video_gen.model", cfg.get("model")), ("FAL_VIDEO_MODEL", os.environ.get("FAL_VIDEO_MODEL")),
+        ("video_gen.fal.model", fal_cfg.get("model")),
+    ):
+        if isinstance(choice, str) and choice.strip():
+            return choice.strip(), source
+    return DEFAULT_MODEL, "default"
+
+
+def _resolve_family(explicit: Optional[str]) -> tuple[str, dict[str, Any]]:
+    """Resolve the selected family; only an absent selection uses the default."""
+    selected, source = _selected_family(explicit)
+    fid = _normalize_family_key(selected)
+    if not fid:
+        raise ValueError(f"Unknown FAL video family {selected!r} selected by {source}. "
+                         f"Known families: {', '.join(FAL_FAMILIES)}. Choose one in `hermes tools` → Video Generation.")
+    return fid, FAL_FAMILIES[fid]
 
 
 def _build_payload(family: dict[str, Any], *, prompt: str, image_url: Optional[str], duration: Optional[int], aspect_ratio: str,
@@ -361,7 +383,10 @@ class FALVideoGenProvider(VideoGenProvider):
                 for fid, meta in FAL_FAMILIES.items()]
 
     def default_model(self) -> Optional[str]:
-        return DEFAULT_MODEL
+        # Tool dispatch supplies this as an explicit model: retain even an invalid configured
+        # choice so generate() can report it, instead of overwriting it with Pixverse.
+        selected, _source = _selected_family(None)
+        return _normalize_family_key(selected) or selected
 
     def get_setup_schema(self) -> dict[str, Any]:
         return {"name": "FAL", "badge": "paid", "env_vars": [{"key": "FAL_KEY", "prompt": "FAL.ai API key", "url": "https://fal.ai/dashboard/keys"}],
@@ -399,12 +424,15 @@ class FALVideoGenProvider(VideoGenProvider):
                 return _fal_error(_NO_BACKEND_MSG, "auth_required", prompt)
         except ValueError as exc:
             return _fal_error(str(exc), "auth_required", prompt)
+        prompt = (prompt or "").strip()
+        try:
+            family_id, family = _resolve_family(model)
+        except ValueError as exc:
+            return _fal_error(str(exc), "invalid_model", prompt, model=model or "")
         try:
             _load_fal_client()
         except ImportError:
             return _fal_error("fal_client Python package not installed (pip install fal-client)", "missing_dependency", prompt)
-        prompt = (prompt or "").strip()
-        family_id, family = _resolve_family(model)
         image_url_norm = (image_url or "").strip() or None
         modality_used = "image" if image_url_norm else "text"  # routes to the i2v vs t2v endpoint
         endpoint = family[f"{modality_used}_endpoint"]

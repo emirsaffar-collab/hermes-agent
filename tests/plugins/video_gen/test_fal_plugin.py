@@ -272,16 +272,48 @@ class TestFamilyRouting:
         assert with_fake_fal["endpoint"] == expected_endpoint
 
 
-    def test_unknown_family_falls_back_to_default(self, with_fake_fal):
+    # Precedence shared with video_generate dispatch: explicit model, video_gen.model, FAL_VIDEO_MODEL, video_gen.fal.model.
+    @pytest.mark.parametrize("source", ["explicit", "video_gen", "env", "fal"])
+    @pytest.mark.parametrize("selected,expected", [
+        ("not-a-real-family", None),
+        ("alibaba/not-a-real-model/text-to-video", None),
+        ("happywan", None),
+        ("bytedance/seedance-2.0/mni/text-to-video", None),  # a family name inside a typo'd path is not a match
+        ("bytedance/seedance-2.0/mini/text-to-video", "seedance-2.0-mini"),
+        ("bytedance/seedance-2.0/mini/text-to-video/", "seedance-2.0-mini"),
+        ("bytedance/seedance-2.0/mini/", "seedance-2.0-mini"),
+        ("  ", "fallback"),
+    ])
+    def test_selected_family_never_silently_substitutes(
+        self, with_fake_fal, monkeypatch, tmp_path, source, selected, expected,
+    ):
+        import hermes_yaml as yaml
         from plugins.video_gen.fal import FALVideoGenProvider, FAL_FAMILIES, DEFAULT_MODEL
 
-        result = FALVideoGenProvider().generate(
-            "x",
-            model="not-a-real-family",
-        )
-        assert result["success"] is True
-        expected_endpoint = FAL_FAMILIES[DEFAULT_MODEL]["text_endpoint"]
-        assert with_fake_fal["endpoint"] == expected_endpoint
+        order = ["explicit", "video_gen", "env", "fal"]
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("FAL_VIDEO_MODEL", raising=False)
+        # Every lower-priority source holds a valid, different family: an unknown pick must not fall through to it.
+        lower = {src: "wan-3.0" for src in order[order.index(source) + 1:]}
+        picks = {**lower, source: selected}
+        cfg = {k: v for k, v in (("model", picks.get("video_gen")), ("fal", {"model": picks["fal"]} if "fal" in picks else None)) if v}
+        if "env" in picks:
+            monkeypatch.setenv("FAL_VIDEO_MODEL", picks["env"])
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"video_gen": cfg}), encoding="utf-8")
+
+        result = FALVideoGenProvider().generate("a dog", model=picks.get("explicit"))
+        if expected is None:
+            assert result["success"] is False
+            assert result["error_type"] == "invalid_model"
+            assert selected in result["error"]
+            assert "Known families:" in result["error"]
+            assert with_fake_fal["endpoint"] is None
+        else:
+            if expected == "fallback":
+                expected = "wan-3.0" if lower else DEFAULT_MODEL
+            assert result["success"] is True
+            assert result["model"] == expected
+            assert with_fake_fal["endpoint"] == FAL_FAMILIES[expected]["text_endpoint"]
 
 
 class TestFamilyKeyNormalization:
@@ -296,6 +328,31 @@ class TestFamilyKeyNormalization:
                 endpoint = meta.get(key)
                 if endpoint:
                     assert _normalize_family_key(endpoint) == fid, endpoint
+
+    def test_every_accepted_form_resolves_to_its_own_family(self):
+        """Property over the whole catalog: a family's id, endpoints and ``<vendor>/<id>`` alias resolve to that family even
+        when a sibling tier shares the stem (``lightricks/ltx-2.5`` is both LTX 2.5 Fast's and Pro's stem); a stem resolves
+        only when one family owns it; a trailing slash changes nothing; a mangled leaf never resolves."""
+        from collections import defaultdict
+
+        from plugins.video_gen.fal import FAL_FAMILIES, _normalize_family_key
+
+        stems = defaultdict(set)
+        for fid, meta in FAL_FAMILIES.items():
+            for ep in (meta["text_endpoint"], meta["image_endpoint"]):
+                if not ep:
+                    continue
+                assert _normalize_family_key(ep) == fid and _normalize_family_key(ep + "/") == fid, ep
+                assert _normalize_family_key(f"{ep.split('/', 1)[0]}/{fid}") == fid, (ep, fid)
+                for leaf in ("text-to-video", "image-to-video"):
+                    if f"/{leaf}" in ep:
+                        stems[ep[:ep.index(f"/{leaf}")]].add(fid)
+                        assert _normalize_family_key(ep.replace(leaf, leaf[:-1])) is None, ep
+        aliases = {f"{ep.split('/', 1)[0]}/{fid}" for fid, meta in FAL_FAMILIES.items()
+                   for ep in (meta["text_endpoint"], meta["image_endpoint"]) if ep}
+        for stem, owners in stems.items():
+            if stem not in aliases and stem not in FAL_FAMILIES:
+                assert _normalize_family_key(stem) == (next(iter(owners)) if len(owners) == 1 else None), (stem, owners)
 
     def test_bare_and_prefixed_ids_still_resolve(self):
         from plugins.video_gen.fal import _normalize_family_key

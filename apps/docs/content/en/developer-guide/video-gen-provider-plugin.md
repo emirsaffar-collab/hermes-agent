@@ -209,14 +209,22 @@ The user picks `veo3.1` once in `hermes tools`. The agent never thinks about end
 
 ## Selection precedence
 
-For per-instance model knobs (see `plugins/video_gen/fal/__init__.py`):
+The tool uses a nonblank `video_gen.model` from `config.yaml`, or asks the active provider for its `default_model()`. A `model` in the agent's tool call is ignored, so the LLM cannot switch backends or billing tiers on its own.
 
-1. `<PROVIDER>_VIDEO_MODEL` env var
-2. `video_gen.<provider>.model` in `config.yaml`
-3. `video_gen.model` in `config.yaml` (when it's one of your IDs)
-4. Provider's `default_model()`
+For FAL, when the tool has no `video_gen.model`, `default_model()` preserves the first nonblank selection from:
 
-The `model=` keyword your `generate()` receives is the outcome of this resolution — a `model` in the agent's tool call is ignored, so the LLM cannot switch backends or billing tiers on its own.
+1. `FAL_VIDEO_MODEL` env var
+2. `video_gen.fal.model` in `config.yaml`
+3. The built-in default family
+
+The FAL provider ranks the same sources the same way everywhere: an explicit `generate(model=...)`, then `video_gen.model`, then `FAL_VIDEO_MODEL`, then `video_gen.fal.model`. Dispatch, the tool schema and `capabilities()` therefore always describe the same family. A selection resolves only when it is one of these, tried in this order:
+
+1. a family ID (`seedance-2.0-mini`)
+2. a declared endpoint (`bytedance/seedance-2.0/mini/text-to-video`)
+3. `<vendor>/<family ID>` (`lightricks/ltx-2.5`, even though LTX 2.5 Pro shares that path)
+4. an endpoint stem without its modality leaf (`bytedance/seedance-2.0/mini`), only when exactly one family owns it; a stem shared by two tiers (`fal-ai/wan/v2.2-a14b`) is refused
+
+Trailing slashes are ignored. A misspelled path such as `bytedance/seedance-2.0/mni/text-to-video` is unknown: it is never matched by a family name inside it. An unknown nonblank selection returns `invalid_model`, naming the requested value and known families, without submitting a job. It never falls through to another family; only blank or absent selections use the next source or default.
 
 ## Response shape
 

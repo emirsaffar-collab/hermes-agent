@@ -4,7 +4,7 @@ import './preview-mind'
 
 import { useStore } from '@nanostores/react'
 import type { ComponentProps, PointerEvent as ReactPointerEvent } from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { requestComposerAttachImages, requestComposerFocus, requestComposerInsert } from '@/app/chat/composer/focus'
 import { openGuestContextMenu } from '@/app/context-menu/store'
@@ -16,7 +16,7 @@ import { browserUiScale } from '@/lib/browser-zoom'
 import { handleExternalAnchorAuxClick, handleExternalAnchorClick } from '@/lib/external-open'
 import { guardGuestPointers } from '@/lib/guest-pointer-guard'
 import { hostHas } from '@/lib/host-capabilities'
-import { isLoopbackPreviewUrl, openPreviewTargetInBrowser, remoteInteractiveHtmlPreviewDocument } from '@/lib/local-preview'
+import { isLoopbackPreviewUrl, openPreviewTargetInBrowser } from '@/lib/local-preview'
 import { isRemoteGateway } from '@/lib/media'
 import {
   addAnnotatePin,
@@ -326,6 +326,25 @@ export function PreviewLoadError({
   )
 }
 
+function RemoteHtmlBody({ html, title }: { html: ReturnType<typeof useRemoteHtmlPreviewData>; title: string }) {
+  const { t } = useI18n()
+
+  if (!html.document) {
+    return <PreviewEmptyState body={title} title={html.fullRead ? t.preview.unavailable : t.preview.loading} />
+  }
+
+  return (
+    <PreviewDocumentFrame
+      className="absolute inset-0 size-full border-0 bg-white"
+      key={html.scripts ? 'interactive' : 'static'}
+      referrerPolicy="no-referrer"
+      sandbox={html.scripts ? 'allow-scripts' : ''}
+      srcDoc={html.document}
+      title={title}
+    />
+  )
+}
+
 /** The body of a tab that is not a web page: a generated artifact or a file. */
 function PreviewDocumentBody(props: ComponentProps<typeof LocalFilePreview>) {
   return props.target.kind === 'artifact' ? (
@@ -461,14 +480,9 @@ export function PreviewPane({
   const isRemoteHtmlTarget =
     target.kind === 'file' && target.previewKind === 'html' && Boolean(target.dataUrl || target.transient)
 
-  // The mode lives on the store tab, so only a tab-backed pane can flip it. A
-  // remote HTML file whose data URL failed validation arrives as a source-only
-  // transient target; it has no rendered path to offer.
-  const canRenderHtmlFile =
-    Boolean(tabId) &&
-    target.kind === 'file' &&
-    target.previewKind === 'html' &&
-    (!target.transient || Boolean(target.dataUrl))
+  // Transient remote files have no inline data URL. The warning offers
+  // Preview explicitly; selecting it must never navigate a native webview.
+  const canRenderHtmlFile = Boolean(tabId) && target.kind === 'file' && target.previewKind === 'html'
 
   const selectRenderMode = (next: PreviewRenderMode) => {
     if (tabId) {
@@ -497,17 +511,13 @@ export function PreviewPane({
     }
   }, [tabId, target.kind])
 
-  const isRemoteHtml = isRemoteHtmlTarget && renderMode !== 'source' && Boolean(target.dataUrl)
+  const isRemoteHtml = isRemoteHtmlTarget && renderMode !== 'source'
 
   const webSurface = webPreviewSurface(isWebPreview, isRemoteHtml)
   const usesBrowserIframe = webSurface === 'iframe'
   const usesWebview = webSurface === 'webview'
 
   const remoteHtml = useRemoteHtmlPreviewData(target, isRemoteHtml, sessionId)
-  const remoteHtmlDocument = useMemo(
-    () => (isRemoteHtml && remoteHtml.dataUrl ? remoteInteractiveHtmlPreviewDocument(remoteHtml.dataUrl) : null),
-    [isRemoteHtml, remoteHtml.dataUrl]
-  )
   const reloads = usePreviewReloads(setLoadError, isRemoteHtml, isRemoteHtmlTarget, isWebPreview, navigationRef, remoteHtml.reload, target.url, webviewRef)
   const reloadPreview = reloads.reloadPreview
 
@@ -1521,18 +1531,11 @@ export function PreviewPane({
             )}
             ref={hostRef}
           />
-          {isRemoteHtml && (
-            <PreviewDocumentFrame
-              className="absolute inset-0 size-full border-0 bg-white"
-              referrerPolicy="no-referrer"
-              sandbox="allow-scripts"
-              srcDoc={remoteHtmlDocument || ''}
-              title={target.label || copy.fallbackTitle}
-            />
-          )}
+          {isRemoteHtml && <RemoteHtmlBody html={remoteHtml} title={target.label || copy.fallbackTitle} />}
           {!isWebPreview && (
             <PreviewDocumentBody
               autoReloadKey={reloads.localAutoReloadKey}
+              initialSource={remoteHtml.fullRead}
               onClose={onClose}
               onSelectRendered={canRenderHtmlFile ? () => selectRenderMode('preview') : undefined}
               reloadKey={reloads.localReloadKey}
