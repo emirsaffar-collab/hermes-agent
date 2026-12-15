@@ -118,6 +118,23 @@ class GatewayPluginRewireMixin:
         return count
 
 
+def _runner_active_turn_count(runner: Any) -> int:
+    """Count live turns inside the gateway process (runs on the gateway event loop)."""
+    count = len(getattr(runner, "_running_agents", None) or ())
+    api_runs = getattr(runner, "_active_api_run_count", None)
+    if callable(api_runs):
+        try:
+            count += int(api_runs() or 0)
+        except Exception:
+            count += 1  # fail closed if counter errors
+    try:
+        from gateway.run_shutdown import managed_turn_count
+        count += int(managed_turn_count(runner) or 0)
+    except Exception:
+        pass
+    return count
+
+
 def reload_plugins_verb(runner: Any, loop: asyncio.AbstractEventLoop) -> Callable[..., dict]:
     """Control-socket ``reload-plugins``: force re-discovery under the requested home's scope so a plugin
     installed/enabled by another process (CLI, Desktop, ``plugins.manage``) loads now; the loaded event
@@ -145,6 +162,18 @@ def reload_plugins_verb(runner: Any, loop: asyncio.AbstractEventLoop) -> Callabl
                 return {"reloaded": False, "error": "home is not served by this gateway", "home": str(requested)}
             if profile_name == (getattr(runner, "_primary_profile_name", None) or "default"):
                 profile_name = None
+        if params.get("if_idle"):
+            async def _check_active() -> int:
+                return _runner_active_turn_count(runner)
+
+            active_turns = _on_loop(loop, _check_active(), 5.0)
+            if active_turns is None or active_turns > 0:
+                return {
+                    "reloaded": False,
+                    "busy": True,
+                    "active_turns": active_turns if active_turns is not None else -1,
+                    "home": str(requested),
+                }
         scope = (_profile_runtime_scope(requested, hydrate_secrets=False) if profile_name
                  else contextlib.nullcontext())
         before = _on_loop(loop, _live_adapters(runner, profile_name), 5.0) or {}

@@ -165,7 +165,8 @@ def _run_execution_chain(kind: str, terminal_call: Callable[[Any], Any], **kwarg
 
     payload_key = "request" if "request" in kwargs else "args"
     manager = _delivery_manager()
-    callbacks = list(manager._middleware.get(kind, []))
+    live_mw = getattr(manager, "_live_middleware_for", None)
+    callbacks = list(live_mw(kind)) if callable(live_mw) else list(manager._middleware.get(kind, []))
     if not callbacks:
         return terminal_call(kwargs[payload_key])
 

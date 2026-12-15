@@ -24,7 +24,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, NamedTuple, Optional, Set, Tuple, Union
 
 from hermes_constants import (
     PROFILE_ID_RE, get_hermes_home, get_process_hermes_home, hermes_home_key, named_profile_is_deleted,
@@ -276,6 +276,16 @@ def _resolve_hook_callback_timeout() -> float:
     return timeout
 
 
+class _PluginReloadSnapshot(NamedTuple):
+    """Immutable view served to lock-free readers while ``discover_and_load(force=True)``
+    tears down and rebuilds hooks, middleware, and system prompt sections."""
+
+    hooks: dict[str, tuple[Callable, ...]]
+    hook_owners: dict[tuple[str, int], str]
+    middleware: dict[str, tuple[Callable, ...]]
+    system_prompt_sections: tuple[tuple[str, PluginSystemPromptSection], ...]
+
+
 class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     """Central manager that discovers, loads, and invokes plugins."""
 
@@ -314,6 +324,12 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._plugins: dict[str, LoadedPlugin] = {}
         self._hooks: dict[str, list[Callable]] = {}
         self._hook_owners: dict[tuple[str, int], str] = {}
+        # Single atomic reload snapshot served to concurrent lock-free readers while
+        # discover_and_load(force=True) tears down and rebuilds hooks, middleware, and prompt sections.
+        self._reload_snapshot: Optional[_PluginReloadSnapshot] = None
+        # Retained previous reload's hook owners so an in-flight v1 callback that raises/times out
+        # after reload finishes still resolves its owning plugin id in _tracked_hook_owner.
+        self._prev_hook_owners: dict[tuple[str, int], str] = {}
         # Fallback hooks registered by a memory provider before general discovery.
         self._memory_hook_registrations: dict[tuple[str, str], list[PluginRegistration]] = {}
         self._middleware: dict[str, list[Callable]] = {}
@@ -498,40 +514,65 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             loaded_before = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
             # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
             self.tree_signature = plugin_tree_signature()
-            if force:
-                self.unload()  # the ledger owns teardown of process-global registries
-            if env_var_enabled("HERMES_SAFE_MODE"):
-                logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
-                self._discovered = True
-                return
-            # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
-            # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
-            # — callers swallow the exception and would be stranded on the early return above.
-            self._discovered = True
+            prev_snapshot = self._reload_snapshot
+            snapshot_installed = False
+            if force and prev_snapshot is None and (
+                self._hooks or self._middleware or self._system_prompt_sections
+            ):
+                self._reload_snapshot = _PluginReloadSnapshot(
+                    hooks={k: tuple(v) for k, v in self._hooks.items() if v},
+                    hook_owners=dict(self._hook_owners),
+                    middleware={k: tuple(v) for k, v in self._middleware.items() if v},
+                    system_prompt_sections=tuple(sorted(self._system_prompt_sections.items())),
+                )
+                snapshot_installed = True
             try:
-                self._discover_and_load_inner()
-                # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
-                # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
-                # auth plugin's provider does not stay live process-wide until restart. See #91701.
-                self._evict_stale_persistent_registrations()
-                # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
-                # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
-                # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
-                self._refresh_secret_sources_after_discovery()
                 if force:
-                    # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
-                    # config-owned; unload() wiped them and cannot restore them.
-                    # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
-                    # #64188; outbound webhooks added per #92682 review).
-                    self._re_register_config_hooks_after_force()
-                    # Model providers load through providers/ discovery, which this sweep skips: re-scan
-                    # this home's provider plugins too, so an updated one reloads now (#153300). A
-                    # process that never imported providers has nothing stale to reload.
-                    if (providers := sys.modules.get("providers")) is not None:
-                        providers.refresh_bound_home()
-            except BaseException:
-                self._discovered = False
-                raise
+                    self.unload()  # the ledger owns teardown of process-global registries
+                if env_var_enabled("HERMES_SAFE_MODE"):
+                    logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
+                    self._discovered = True
+                    return
+                # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
+                # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
+                # — callers swallow the exception and would be stranded on the early return above.
+                self._discovered = True
+                try:
+                    self._discover_and_load_inner()
+                    # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
+                    # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
+                    # auth plugin's provider does not stay live process-wide until restart. See #91701.
+                    self._evict_stale_persistent_registrations()
+                    # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
+                    # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
+                    # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
+                    self._refresh_secret_sources_after_discovery()
+                    if force:
+                        # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
+                        # config-owned; unload() wiped them and cannot restore them.
+                        # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
+                        # #64188; outbound webhooks added per #92682 review).
+                        self._re_register_config_hooks_after_force()
+                        # Model providers load through providers/ discovery, which this sweep skips: re-scan
+                        # this home's provider plugins too, so an updated one reloads now (#153300). A
+                        # process that never imported providers has nothing stale to reload.
+                        if (providers := sys.modules.get("providers")) is not None:
+                            providers.refresh_bound_home()
+                except BaseException:
+                    self._discovered = False
+                    if force:
+                        # Best-effort restore of config-owned pre_tool_call / shell hooks so a broken
+                        # plugin edit during reload does not leave config guards fail-open.
+                        try:
+                            self._re_register_config_hooks_after_force()
+                        except Exception as restore_exc:
+                            logger.debug("force-reload failure config-hook restore failed: %s", restore_exc)
+                    raise
+            finally:
+                if snapshot_installed:
+                    if self._reload_snapshot is not None:
+                        self._prev_hook_owners = self._reload_snapshot.hook_owners
+                    self._reload_snapshot = prev_snapshot
             loaded_after = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
             reloaded_keys = [
                 k for k, old_mod in loaded_before.items()
@@ -1579,7 +1620,9 @@ def get_plugin_toolset_default_platforms() -> dict[str, frozenset[str]]:
     from tools.registry import registry
     scoped: dict[str, set[str]] = {}
     everywhere: set[str] = set()
-    for tool_name in list(manager._plugin_tool_names):
+    with manager._discovery_lock:
+        tool_names = list(manager._plugin_tool_names)
+    for tool_name in tool_names:
         if (entry := registry.get_entry(tool_name)) is None:
             continue
         if platforms := entry.default_platforms:
@@ -1592,8 +1635,11 @@ def get_plugin_toolset_default_platforms() -> dict[str, frozenset[str]]:
 def get_plugin_toolsets() -> list[tuple]:
     """Plugin toolsets as ``(key, label, description)`` tuples for the ``hermes tools`` TUI."""
     manager = get_plugin_manager()
-    if not manager._plugin_tool_names:
-        return []
+    with manager._discovery_lock:
+        if not manager._plugin_tool_names:
+            return []
+        tool_names = list(manager._plugin_tool_names)
+        loaded_plugins = list(manager._plugins.values())
     try:
         from tools.registry import registry
     except Exception:
@@ -1602,7 +1648,7 @@ def get_plugin_toolsets() -> list[tuple]:
     # Group plugin tool names by their toolset, then map each toolset back to the plugin that
     # registered it (first owner wins) for the description.
     toolset_tools: dict[str, list[str]] = {}
-    for tool_name in list(manager._plugin_tool_names):
+    for tool_name in tool_names:
         entry = registry.get_entry(tool_name)
         # A toolset that tools/toolsets.py declares stays a core toolset when a plugin adds a tool to it,
         # the rule tools.toolsets._get_plugin_toolset_names applies. Counted as a plugin toolset it would
@@ -1610,7 +1656,7 @@ def get_plugin_toolsets() -> list[tuple]:
         if entry and entry.toolset not in TOOLSETS:
             toolset_tools.setdefault(entry.toolset, []).append(entry.name)
     toolset_plugin: dict[str, LoadedPlugin] = {}
-    for loaded in list(manager._plugins.values()):
+    for loaded in loaded_plugins:
         for tool_name in loaded.tools_registered:
             entry = registry.get_entry(tool_name)
             if entry and entry.toolset in toolset_tools:

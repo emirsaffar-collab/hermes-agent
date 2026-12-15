@@ -327,6 +327,30 @@ class PluginDispatchMixin:
         """
         return resolve_plugin_command_result(callback(**cls._hook_callback_kwargs(callback, payload)))
 
+    def _live_hooks_for(self, hook_name: str) -> tuple[Callable, ...]:
+        """Return callbacks for *hook_name*, serving the frozen pre-reload snapshot while
+        ``discover_and_load(force=True)`` is rebuilding ``_hooks`` + config shell hooks."""
+        snap = getattr(self, "_reload_snapshot", None)
+        if snap is not None:
+            return snap.hooks.get(hook_name, ())
+        return tuple(self._hooks.get(hook_name, ()))
+
+    def _live_middleware_for(self, kind: str) -> tuple[Callable, ...]:
+        """Return middleware callbacks for *kind*, serving the frozen pre-reload snapshot while
+        ``discover_and_load(force=True)`` is rebuilding ``_middleware``."""
+        snap = getattr(self, "_reload_snapshot", None)
+        if snap is not None:
+            return snap.middleware.get(kind, ())
+        return tuple(self._middleware.get(kind, ()))
+
+    def _live_system_prompt_sections(self) -> tuple[tuple[str, PluginSystemPromptSection], ...]:
+        """Return sorted ``(section_id, section)`` pairs, serving the frozen pre-reload snapshot
+        while ``discover_and_load(force=True)`` is rebuilding ``_system_prompt_sections``."""
+        snap = getattr(self, "_reload_snapshot", None)
+        if snap is not None:
+            return snap.system_prompt_sections
+        return tuple(sorted(self._system_prompt_sections.items()))
+
     def invoke_hook(self, hook_name: str, **kwargs: Any) -> list[Any]:
         """Call all callbacks for *hook_name*; return their non-``None`` results.
 
@@ -345,7 +369,7 @@ class PluginDispatchMixin:
         # unrelated adapter payloads into one monolithic compatibility contract.
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
-        return self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []), kwargs)
+        return self._run_hook_callbacks(hook_name, self._live_hooks_for(hook_name), kwargs)
 
     @staticmethod
     def _pre_tool_result_precedence(item: Any) -> int:
@@ -360,11 +384,23 @@ class PluginDispatchMixin:
 
     def _tracked_hook_owner(self, hook_name: str, cb: Callable) -> Optional[str]:
         """Return the owning plugin id recorded by :meth:`track_hook`, or ``None`` if untracked."""
+        key = (hook_name, id(cb))
+        snap = getattr(self, "_reload_snapshot", None)
+        if snap is not None:
+            owner = snap.hook_owners.get(key)
+            if isinstance(owner, str) and owner:
+                return owner
         owners = getattr(self, "_hook_owners", None)
-        if not isinstance(owners, dict):
-            return None
-        owner = owners.get((hook_name, id(cb)))
-        return owner if isinstance(owner, str) and owner else None
+        if isinstance(owners, dict):
+            owner = owners.get(key)
+            if isinstance(owner, str) and owner:
+                return owner
+        prev_owners = getattr(self, "_prev_hook_owners", None)
+        if isinstance(prev_owners, dict):
+            owner = prev_owners.get(key)
+            if isinstance(owner, str) and owner:
+                return owner
+        return None
 
     def _hook_owner_label(self, hook_name: str, cb: Callable) -> str:
         """Real owning plugin id for logs; falls back to unwrapped callback module for untracked callbacks."""
@@ -726,7 +762,7 @@ class PluginDispatchMixin:
 
         if safe_worker_enabled():
             return False
-        return bool(self._hooks.get(hook_name))
+        return bool(self._live_hooks_for(hook_name))
 
     def track_hook(self, context: Any, hook_name: str, callback: Callable, *, hold_stream: bool = False):
         """Register ``callback`` for ``hook_name`` on behalf of ``context`` (unknown names warn but are
@@ -764,7 +800,7 @@ class PluginDispatchMixin:
         with self._discovery_lock:
             if not any(r.hold_stream for owned in self._ownership_ledger.values() for r in owned):
                 return ()
-            return tuple(self._hooks.get(STREAM_HOLDING_HOOK, []))
+            return self._live_hooks_for(STREAM_HOLDING_HOOK)
 
     def run_held_transforms(self, callbacks: tuple[Callable, ...], **kwargs: Any) -> tuple[Optional[str], bool]:
         """Run a held turn's snapshotted transforms: ``(rewrite, failed)``. ``rewrite`` is the first
@@ -798,7 +834,7 @@ class PluginDispatchMixin:
         results: list[Any] = []
         timeout = _resolve_hook_callback_timeout()
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
-        for cb in self._hooks.get(hook_name, []):
+        for cb in self._live_hooks_for(hook_name):
             fail_closed = _hook_fail_closed(hook_name, cb)
             callback_name = _hook_callback_name(cb)
             try:
@@ -831,7 +867,7 @@ class PluginDispatchMixin:
 
         if safe_worker_enabled():
             return ()
-        return tuple(self._hooks.get(hook_name, ()))
+        return self._live_hooks_for(hook_name)
 
     def render_system_prompt_sections(
         self, session_info: Mapping[str, Any]
@@ -844,7 +880,7 @@ class PluginDispatchMixin:
         frozen_info = types.MappingProxyType(dict(session_info))
         rendered: list[RenderedPluginSystemPromptSection] = []
         total_chars = len(PLUGIN_SECTIONS_START) + len(PLUGIN_SECTIONS_END) + 2
-        for _section_id, section in sorted(self._system_prompt_sections.items()):
+        for _section_id, section in self._live_system_prompt_sections():
             if len(rendered) >= MAX_SYSTEM_PROMPT_SECTIONS:
                 logger.warning(
                     "Plugin system prompt section %s exceeded the section-count "
@@ -905,7 +941,7 @@ class PluginDispatchMixin:
 
         if safe_worker_enabled():
             return False
-        return bool(self._middleware.get(kind))
+        return bool(self._live_middleware_for(kind))
 
     def invoke_middleware(
         self, kind: str, *, _payload_key: Optional[str] = None, **kwargs: Any
@@ -922,7 +958,7 @@ class PluginDispatchMixin:
         if safe_worker_enabled():
             return []
         results: list[Any] = []
-        for cb in self._middleware.get(kind, []):
+        for cb in self._live_middleware_for(kind):
             call_kwargs = kwargs
             if _payload_key:
                 original_key = "original_" + _payload_key
