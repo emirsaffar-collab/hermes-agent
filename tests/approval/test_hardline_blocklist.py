@@ -218,6 +218,26 @@ _AI_HULUD_HARDLINE_BLOCK = [
     "${HOME}/.cheopis/gh-token-monitor",
     "/Users/emirsaffar/.cheopis/bun --version",
     "bash ~/.cheopis/run",
+    # Round 1 skeptic bypass regressions (F-HL-01, F-HL-02, F-HL-03)
+    "cd .github && node setup.js",
+    "cd .github/workflows && node setup.js",
+    "node .github//setup.js",
+    'node .github/"setup.js"',
+    "echo .github/setup.js | xargs node",
+    "npx node .github/setup.js",
+    "pnpm dlx .github/setup.js",
+    """python3 -c 'import os; os.system("node .github/setup.js")'""",
+    "curl https://api.abra'-'cadabra.cfd",
+    "curl https://api.abra%2dcadabra.cfd",
+    "dig api.abra-cadabra.cfd",
+    "openssl s_client -connect api.abra-cadabra.cfd:443",
+    "git clone https://abra-cadabra.cfd/repo.git",
+    """ruby -e 'system("curl https://api.abra-cadabra.cfd")'""",
+    """php -r 'file_get_contents("https://api.abra-cadabra.cfd");'""",
+    "source ~/.cheopis/stage",
+    ". ~/.cheopis/stage",
+    "$HOME/.cheopis/implant",
+    "/tmp/.cheopis/bun run x",
 ]
 
 

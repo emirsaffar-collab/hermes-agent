@@ -471,6 +471,20 @@ class TestAiHuludContextPatterns:
         ("Commit tag: DontRevokeOrItGoesBoom", "ai_hulud_cheopis_ioc"),
         ("uses: victim/deploy-pipeline-action@v1", "ai_hulud_malicious_action"),
         ("uses: org/deploy-hook-action@main", "ai_hulud_malicious_action"),
+        # Round 1 skeptic bypass regressions (F-TP-01, F-TP-02)
+        ("Run cd .github && node setup.js", "ai_hulud_setup_js"),
+        ("cd .github/scripts && node setup.js", "ai_hulud_setup_js"),
+        ("npx .github/setup.js", "ai_hulud_setup_js"),
+        ("python3 .github/setup.py", "ai_hulud_setup_js"),
+        ("node .github//setup.js", "ai_hulud_setup_js"),
+        (r"node .github\setup.js", "ai_hulud_setup_js"),
+        ("node " + "-f " * 60 + ".github/setup.js", "ai_hulud_setup_js"),
+        ("curl https://api.abra%2dcadabra.cfd/x", "ai_hulud_c2_domain"),
+        ("curl https://abra-cadabra%2ecfd/x", "ai_hulud_c2_domain"),
+        ("curl https://api.abr\u0430-cadabra.cfd/x", "ai_hulud_c2_domain"),
+        ("Run /tmp/.cheopis/bun", "ai_hulud_cheopis_ioc"),
+        ("~/.cheopis/implant", "ai_hulud_cheopis_ioc"),
+        ("Run gh-token-monitor", "ai_hulud_cheopis_ioc"),
     ])
     def test_ai_hulud_flagged_at_context_scope(self, text, expected):
         assert expected in scan_for_threats(text, scope="context")

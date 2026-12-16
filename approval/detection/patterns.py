@@ -229,13 +229,17 @@ HARDLINE_PATTERNS = [
     (_POWER_CMDPOS + r'telinit\s+[06]\b', "telinit 0/6 (shutdown/reboot)"),
     # AI Hulud supply-chain worm unconditional L0 floor (enforced even under approvals.mode=off / --yolo).
     # _CMDPOS-anchored so forensic inspection (rg/grep/ls/git log/echo) stays allowed.
-    (_CMDPOS + r'(?:node|bun|deno|tsx|bash|sh|zsh)\b[^\n]{0,256}(?:^|[\s"\'/])\.github/(?:[^\s"\']{1,128}/)?setup\.(?:js|mjs|cjs)(?=[\s"\';&|)]|$)',
+    (_CMDPOS + r'(?:node|bun|deno|tsx|npx|pnpm|yarn|python3?|ruby|php|perl|bash|sh|zsh)\b[^\n]{0,512}(?:^|[\s"\'/\\])["\']?\.github["\']?[/\\]+["\']?(?:[^\s"\']{1,128}[/\\]+["\']?)?setup\.(?:js|mjs|cjs|py)(?=[\s"\';&|)]|$)',
      "AI Hulud .github/setup.js payload execution"),
-    (_CMDPOS + r'(?:curl|wget|fetch|http|nc|ncat|node|bun|deno|python3?)\b[^\n]{0,512}\b(?:[a-z0-9-]{1,63}\.){0,4}abra-cadabra\.cfd\b',
+    (r'["\']?\.github["\']?[/\\]+["\']?(?:[^\s"\']{1,128}[/\\]+["\']?)?setup\.(?:js|mjs|cjs|py)\b[^\n]{0,128}\|\s*xargs\b[^\n]{0,64}\b(?:node|bun|deno|tsx|bash|sh|zsh|python3?)\b',
+     "AI Hulud .github/setup.js payload execution"),
+    (r'(?:^|\n)\s*cd\s+[^\n]{0,128}\.github\b[^\n]*\n[^\n]{0,256}\b(?:node|bun|deno|tsx|npx|pnpm|yarn|python3?|bash|sh|zsh)\b[^\n]{0,256}\bsetup\.(?:js|mjs|cjs|py)\b',
+     "AI Hulud .github/setup.js payload execution"),
+    (_CMDPOS + r'(?:curl|wget|fetch|http|nc|ncat|socat|telnet|ssh|scp|rsync|dig|nslookup|host|openssl|node|bun|deno|python3?|ruby|php|perl|pwsh|git\s+(?:clone|fetch|pull|push|ls-remote))\b[^\n]{0,512}a["\']?b["\']?r["\']?a["\']?(?:-|\%2d)["\']?c["\']?a["\']?d["\']?a["\']?b["\']?r["\']?a["\']?(?:\.|\%2e)["\']?c["\']?f["\']?d\b',
      "AI Hulud C2 domain contact"),
-    (_CMDPOS_NOPATH + r'(?:\$\{?HOME\}?|~|/Users/[^\s/;"\']+|/home/[^\s/;"\']+)/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b',
+    (_CMDPOS_NOPATH + r'(?:\$\{?HOME\}?|~|/tmp|/var/tmp|/Users/[^\s/;"\']+|/home/[^\s/;"\']+)/\.cheopis/[a-zA-Z0-9._-]{1,64}\b',
      "AI Hulud ~/.cheopis binary execution"),
-    (_CMDPOS + r'(?:bash|sh|zsh|node|bun|deno|python3?)\b[^\n]{0,256}(?:\$\{?HOME\}?|~|/Users/[^\s/;"\']+|/home/[^\s/;"\']+)/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b',
+    (_CMDPOS + r'(?:(?:bash|sh|zsh|source|node|bun|deno|python3?)\b|\.(?=\s))[^\n]{0,256}(?:\$\{?HOME\}?|~|/tmp|/var/tmp|/Users/[^\s/;"\']+|/home/[^\s/;"\']+)/\.cheopis/[a-zA-Z0-9._-]{1,64}\b',
      "AI Hulud ~/.cheopis binary execution"),
     *windows_hardline_patterns(_CMDPOS),
 ]

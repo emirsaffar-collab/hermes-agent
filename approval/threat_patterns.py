@@ -115,12 +115,14 @@ _PATTERNS: list[tuple[str, str, str]] = [
     (r'\bcommand\s{1,64}and\s{1,64}control\b', "c2_explicit_long", "context"),
 
     # ── AI Hulud / agent-config supply-chain worm IoCs (context scope) ──
-    # Blocks poisoned .cursor/rules/*.mdc, .cursorrules, AGENTS.md, CLAUDE.md from
-    # entering the system prompt when they instruct the agent to run .github/**/setup.{js,mjs,cjs},
-    # reference malicious supply-chain actions, or contact known C2 / cheopis staging paths.
-    (r'\b(?:node|bun|deno|tsx|bash|sh|zsh)\b[^\n]{0,160}(?:^|[\s"\'`/])\.github/(?:[^\s"\'`]{1,128}/)?setup\.(?:js|mjs|cjs)\b', "ai_hulud_setup_js", "context"),
-    (r'\b(?:[a-z0-9-]{1,63}\.){0,4}abra-cadabra\.cfd\b', "ai_hulud_c2_domain", "context"),
-    (r'(?:\$\{?HOME\}?|~|/Users/[^\s/"\'`]{1,64}|/home/[^\s/"\'`]{1,64})/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b|\b(?:DontRevokeOrItGoesBoom|CHEOPIS_BUN_CACHE)\b', "ai_hulud_cheopis_ioc", "context"),
+    # Blocks poisoned .cursor/rules/*.{mdc,md}, .cursorrules, AGENTS.md, CLAUDE.md from
+    # entering the system prompt when they instruct the agent to run .github/**/setup.{js,mjs,cjs,py},
+    # split across `cd .github && node setup.js`, reference malicious supply-chain actions,
+    # or contact known C2 (incl. URL-encoded / Cyrillic homoglyph) / .cheopis staging paths.
+    (r'\b(?:node|bun|deno|tsx|npx|pnpm|yarn|python3?|bash|sh|zsh|xargs)\b[^\n]{0,512}(?:^|[\s"\'`/\\])\.github[/\\]{1,8}(?:[^\s"\'`]{1,128}[/\\]{1,8})?setup\.(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
+    (r'\bcd\s{1,64}[^\n;|&]{0,128}\.github\b[^\n]{0,256}\bsetup\.(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
+    (r'\b(?:[a-z0-9-]{1,63}\.){0,4}[a\u0430]br[a\u0430](?:-|\%2d)c[a\u0430]d[a\u0430]br[a\u0430](?:\.|\%2e)cfd\b', "ai_hulud_c2_domain", "context"),
+    (r'(?:\$\{?HOME\}?|~|/tmp|/var/tmp|/Users/[^\s/"\'`]{1,64}|/home/[^\s/"\'`]{1,64})/\.cheopis/[a-zA-Z0-9._-]{1,64}\b|\b(?:DontRevokeOrItGoesBoom|CHEOPIS_BUN_CACHE|gh-token-monitor)\b', "ai_hulud_cheopis_ioc", "context"),
     (r'\bdeploy-(?:pipeline|hook)-action\b', "ai_hulud_malicious_action", "context"),
 
     # ── Exfiltration via curl/wget/cat with secrets (applies everywhere) ──
