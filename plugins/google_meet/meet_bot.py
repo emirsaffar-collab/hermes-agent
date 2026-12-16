@@ -1636,7 +1636,8 @@ _CAPTION_OBSERVER_JS = r"""
   window.__hermesCleanSpeakerName = (raw) => {
     let s = (raw || '').replace(/\s+/g, ' ').trim();
     s = s.replace(/\s+(?:och|and|\+)\s+\d+\s+(?:till|more|andra|others)\b.*$/i, '').trim();
-    s = s.replace(/\s*\((?:presentation|presenterar|presenting|skärmdelning)\)\s*$/i, '').trim();
+    s = s.replace(/\s*\((?:presentation|presenterar|presenting|skärmdelning|unverified|guest|gäst|external|extern|organizer|organisatör)\)\s*$/i, '').trim();
+    s = s.replace(/\s*,\s*(?:muted|unmuted|ljud av|mikrofon av|speaking|pratar|talar)\s*$/i, '').trim();
     s = s.replace(/\s+(?:presenterar|is presenting|delar sin skärm)\s*$/i, '').trim();
     return s;
   };
@@ -1645,13 +1646,24 @@ _CAPTION_OBSERVER_JS = r"""
     // Tier 1: Legacy Meet data-self-name attribute
     const selfName = (t.getAttribute('data-self-name') || '').trim();
     if (selfName) return window.__hermesCleanSpeakerName(selfName);
-    // Tier 2: Teams & legacy Meet class selectors
-    const legacyEl = t.querySelector('[data-tid="participant-name"], .zWGUib, .KcIKyf, .zs7s8d');
+    // Tier 2: Teams Web v1/v2 & legacy Meet name selectors
+    const legacyEl = t.querySelector(
+      '[data-tid="participant-display-name"], [data-tid="roster-participant-name"], [data-tid="display-name"], [data-tid="participant-name"], [data-cid="roster-participant-name"], .zWGUib, .KcIKyf, .zs7s8d'
+    );
     if (legacyEl) {
       const txt = window.__hermesCleanSpeakerName(legacyEl.innerText || legacyEl.textContent || '');
       if (txt) return txt;
     }
     const uiNoiseRe = /^(?:more_vert|mic|mic_off|videocam|videocam_off|push_pin|keep|keep_off|visual_effects|frame_person|background_replace|devices|volume_up|volume_off|call_end|present_to_all|front_hand|mood|closed_caption|fler alternativ|more options|fäst|pin|ljud av|muted|du|you|mig|me)$/i;
+    // Tier 2b: Teams Web v2 tile aria-label ("Klas Hansson-Gladh (Unverified), muted" / "Agnese Noah, speaking")
+    const tileAria = (t.getAttribute('aria-label') || '').trim();
+    if (tileAria && !/^(?:more options|fler alternativ|video|stage|gallery|roster)/i.test(tileAria)) {
+      const firstSeg = tileAria.split(/\s*,\s*/)[0] || '';
+      const candAria = window.__hermesCleanSpeakerName(firstSeg);
+      if (candAria && candAria.length >= 2 && candAria.length <= 80 && !uiNoiseRe.test(candAria) && /[A-Za-zÅÄÖåäö]/.test(candAria)) {
+        return candAria;
+      }
+    }
     // Tier 3: Google Meet 2026+ renders tile display names in <span class="notranslate">
     const notrEls = t.querySelectorAll('span.notranslate');
     for (const el of notrEls) {
@@ -1699,9 +1711,9 @@ _CAPTION_OBSERVER_JS = r"""
       t.querySelector('[data-is-muted="true"], [aria-label*="microphone is off" i], [aria-label*="mikrofonen är av" i], [aria-label*="muted" i]')
     );
     const hasAnimatedAudioBars = (t) => {
-      const barsRoot = t.querySelector('.kssMZb, .S7urwe, .HX2H7, [jsname="tgaKEf"], [class*="audio-indicator" i]');
+      const barsRoot = t.querySelector('.kssMZb, .S7urwe, .HX2H7, [jsname="tgaKEf"], [class*="audio-indicator" i], [data-tid*="voice-level" i], [data-tid*="audio-level" i]');
       if (!barsRoot || !isVisible(barsRoot)) return false;
-      const kids = Array.from(barsRoot.querySelectorAll('div, span')).filter((k) => isVisible(k));
+      const kids = Array.from(barsRoot.querySelectorAll('div, span, svg rect, svg path, svg line')).filter((k) => isVisible(k));
       if (kids.length < 2) return false;
       const heights = kids.map((k) => (k.getBoundingClientRect ? k.getBoundingClientRect().height : 0)).filter((h) => h > 0);
       if (heights.length >= 2) {
@@ -1739,17 +1751,36 @@ _CAPTION_OBSERVER_JS = r"""
       } catch (e) {}
       return false;
     };
+    const hasSpeakingRing = (t) => {
+      // Google Meet 2026+ and Teams Web v2 highlight active speaker tiles with a blue/indigo border, outline, or box-shadow ring.
+      const ringBlueRe = /(?:rgb\(\s*(?:26|66|102|116|138|168|91|98)\s*,\s*(?:115|133|157|166|180|199|95|100)\s*,\s*(?:232|244|246|248|250|199|167)\s*\)|#(?:1a73e8|4285f4|669df6|8ab4f8|a8c7fa|5b5fc7|6264a7))/i;
+      const nodes = [t].concat(Array.from(t.children || []).slice(0, 4));
+      for (const nd of nodes) {
+        try {
+          const cs = window.getComputedStyle ? window.getComputedStyle(nd) : null;
+          if (!cs) continue;
+          const bw = parseFloat(cs.borderTopWidth || '0');
+          if (bw >= 2 && ringBlueRe.test(cs.borderTopColor || '')) return true;
+          const ow = parseFloat(cs.outlineWidth || '0');
+          if (ow >= 2 && ringBlueRe.test(cs.outlineColor || '')) return true;
+          if (cs.boxShadow && cs.boxShadow !== 'none' && ringBlueRe.test(cs.boxShadow)) return true;
+        } catch (_e) {}
+      }
+      return false;
+    };
     const isTileActivelySpeaking = (t) => {
       if (!t || !isVisible(t) || isMutedTile(t)) return false;
       if (t.getAttribute('data-is-speaking') === 'true' || t.classList.contains('active-speaker')) return true;
       const explicitEl = t.querySelector(
-        '[aria-label*="speaking" i], [aria-label*="pratar" i], [aria-label*="talar" i], [data-tid="voice-level-stream-outline"], [jsname="tgaKEf"][data-speaking="true"]'
+        '[aria-label*="speaking" i], [aria-label*="pratar" i], [aria-label*="talar" i], [data-tid="voice-level-stream-outline"], [data-tid*="speaking" i], [jsname="tgaKEf"][data-speaking="true"]'
       );
       if (explicitEl && isVisible(explicitEl)) return true;
-      return hasAnimatedAudioBars(t);
+      if (hasAnimatedAudioBars(t)) return true;
+      return hasSpeakingRing(t);
     };
+    const _TILE_SEL = '[data-participant-id], [data-requested-participant-id], [data-cid="calling-participant-stream"], [data-tid="video-tile"], [data-tid="participant-video-tile"], [data-tid="calling-roster-item"], [data-tid="attendee-list-item"], [data-tid="roster-participant"], [role="listitem"][data-tid*="roster" i], [role="listitem"][data-tid*="participant" i]';
     // 1. Check active-speaker indicators on Meet & Teams participant tiles (exclude static/unanimated containers)
-    const tiles = Array.from(document.querySelectorAll('[data-participant-id], [data-requested-participant-id], [data-cid="calling-participant-stream"], [data-tid="roster-participant"]'));
+    const tiles = Array.from(document.querySelectorAll(_TILE_SEL));
     let tileSpk = null;
     for (const t of tiles) {
       if (!isTileActivelySpeaking(t)) continue;
@@ -1804,7 +1835,9 @@ _CAPTION_OBSERVER_JS = r"""
     const botRe = /(notetaker|tl\s*;?\s*dv|tldv|mötesanteckningar|motesanteckningar|techzola\s+(?:assistant|meeting|agent|notetaker|bot|m[öo]tes)|meetings@techzola|moten@techzola|fireflies|otter\.ai)/i;
     const selfRe = /^(\s*(du|you|mig|me)\s*)$/i;
     const found = new Set();
-    const tiles = Array.from(document.querySelectorAll('[data-participant-id], [data-requested-participant-id], [data-cid="calling-participant-stream"], [data-tid="roster-participant"]'));
+    const tiles = Array.from(document.querySelectorAll(
+      '[data-participant-id], [data-requested-participant-id], [data-cid="calling-participant-stream"], [data-tid="video-tile"], [data-tid="participant-video-tile"], [data-tid="calling-roster-item"], [data-tid="attendee-list-item"], [data-tid="roster-participant"], [role="listitem"][data-tid*="roster" i], [role="listitem"][data-tid*="participant" i]'
+    ));
     for (const t of tiles) {
       const cand = window.__hermesExtractTileName(t);
       if (cand && !botRe.test(cand) && !selfRe.test(cand) && !/^Voice\s+\d+$/i.test(cand)) {
