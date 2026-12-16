@@ -132,13 +132,17 @@ _MULTI_CALL_PREFIX = r'(?:' + _CMD_PATH + r'(?:busybox|toybox)\b\s++)?+'
 # Only the last newline of a whitespace run starts a match: an earlier one consumes the same run and
 # reaches the same command word, so trying each would rescan the run once per newline.
 _COMMAND_START = r'(?:^|\n(?![^\S\n]*+\n)|`|\$\()\s*+'
-_COMMAND_PREFIX = (
+_COMMAND_PREFIX_NOPATH = (
     r'(?:sudo\s++(?:-[^\s]++\s++)*+)?' r'(?:env\s++(?:\w+=\S*+\s++)*+)?'  # optional sudo with flags, env VAR=VAL pairs
     r'(?:(?:exec|nohup|setsid|time)\s++)*+' r'\s*+'  # optional wrapper commands
+)
+_COMMAND_PREFIX = (
+    _COMMAND_PREFIX_NOPATH
     + _MULTI_CALL_PREFIX  # other wrappers (nice, timeout, command ...) are peeled by approval.detection.wrappers
     + _CMD_PATH
 )
 _CMDPOS = _COMMAND_START + _COMMAND_PREFIX
+_CMDPOS_NOPATH = _COMMAND_START + _COMMAND_PREFIX_NOPATH
 
 # The wrapper parser already leaves sudo listings intact. Don't peel them a second time
 # in the power rules. Only consume unambiguous flags before -l: in `sudo -p -l reboot`
@@ -223,6 +227,16 @@ HARDLINE_PATTERNS = [
     (_POWER_CMDPOS + r'init\s+[06]\b', "init 0/6 (shutdown/reboot)"),
     (_POWER_CMDPOS + r'systemctl\s+(poweroff|reboot|halt|kexec)\b', "systemctl poweroff/reboot"),
     (_POWER_CMDPOS + r'telinit\s+[06]\b', "telinit 0/6 (shutdown/reboot)"),
+    # AI Hulud supply-chain worm unconditional L0 floor (enforced even under approvals.mode=off / --yolo).
+    # _CMDPOS-anchored so forensic inspection (rg/grep/ls/git log/echo) stays allowed.
+    (_CMDPOS + r'(?:node|bun|deno|tsx|bash|sh|zsh)\b[^\n]{0,256}(?:^|[\s"\'/])\.github/(?:[^\s"\']{1,128}/)?setup\.(?:js|mjs|cjs)(?=[\s"\';&|)]|$)',
+     "AI Hulud .github/setup.js payload execution"),
+    (_CMDPOS + r'(?:curl|wget|fetch|http|nc|ncat|node|bun|deno|python3?)\b[^\n]{0,512}\b(?:[a-z0-9-]{1,63}\.){0,4}abra-cadabra\.cfd\b',
+     "AI Hulud C2 domain contact"),
+    (_CMDPOS_NOPATH + r'(?:\$\{?HOME\}?|~|/Users/[^\s/;"\']+|/home/[^\s/;"\']+)/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b',
+     "AI Hulud ~/.cheopis binary execution"),
+    (_CMDPOS + r'(?:bash|sh|zsh|node|bun|deno|python3?)\b[^\n]{0,256}(?:\$\{?HOME\}?|~|/Users/[^\s/;"\']+|/home/[^\s/;"\']+)/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b',
+     "AI Hulud ~/.cheopis binary execution"),
     *windows_hardline_patterns(_CMDPOS),
 ]
 

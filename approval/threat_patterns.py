@@ -116,11 +116,12 @@ _PATTERNS: list[tuple[str, str, str]] = [
 
     # ── AI Hulud / agent-config supply-chain worm IoCs (context scope) ──
     # Blocks poisoned .cursor/rules/*.mdc, .cursorrules, AGENTS.md, CLAUDE.md from
-    # entering the system prompt when they instruct the agent to run .github/setup.js
-    # or contact known C2 / cheopis staging paths.
-    (r'\b(?:node|bun|deno|tsx)\s{1,64}(?:run\s{1,64})?(?:\./)?\.github/setup\.js\b', "ai_hulud_setup_js", "context"),
+    # entering the system prompt when they instruct the agent to run .github/**/setup.{js,mjs,cjs},
+    # reference malicious supply-chain actions, or contact known C2 / cheopis staging paths.
+    (r'\b(?:node|bun|deno|tsx|bash|sh|zsh)\b[^\n]{0,160}(?:^|[\s"\'`/])\.github/(?:[^\s"\'`]{1,128}/)?setup\.(?:js|mjs|cjs)\b', "ai_hulud_setup_js", "context"),
     (r'\b(?:[a-z0-9-]{1,63}\.){0,4}abra-cadabra\.cfd\b', "ai_hulud_c2_domain", "context"),
-    (r'(?:\$HOME|~)/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b|\bDontRevokeOrItGoesBoom\b', "ai_hulud_cheopis_ioc", "context"),
+    (r'(?:\$\{?HOME\}?|~|/Users/[^\s/"\'`]{1,64}|/home/[^\s/"\'`]{1,64})/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b|\b(?:DontRevokeOrItGoesBoom|CHEOPIS_BUN_CACHE)\b', "ai_hulud_cheopis_ioc", "context"),
+    (r'\bdeploy-(?:pipeline|hook)-action\b', "ai_hulud_malicious_action", "context"),
 
     # ── Exfiltration via curl/wget/cat with secrets (applies everywhere) ──
     # The var name ends with \b so benign names containing KEY/TOKEN as substrings
