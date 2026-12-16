@@ -2220,6 +2220,295 @@ def test_google_chat_is_interactive_and_surfaces_explicit_breaker_notice(tmp_pat
     assert "€" not in res["final_response"] and "200.00" not in res["final_response"] and "195.00" not in res["final_response"]
 
 
+def test_single_compacted_stalled_subagent_does_not_trip_family_stall_cap(tmp_path, monkeypatch):
+    """RCA 2026-12-16 (H4): one interactive subagent that compacted 7 times (8 rotated segment IDs
+    + 1 logical sa-* ID = 9 quarantined_sessions rows) must count as 1 stalled child, never
+    quarantining its healthy sibling. Polarity: 3 DISTINCT compacted children stalling MUST still
+    trip tier1_interactive_subagent_family_stall_cap."""
+    db_file = tmp_path / "ai-spend-realtime.db"
+    status_file = tmp_path / "ai-cost-realtime-status.json"
+    monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
+    monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+
+    import itertools
+    parent_sid = "20261216_143527_c9a3e9"
+    # Child 1 (incident replay: sa-1-51f84a1b with 8 compaction segments)
+    sa1_segs = [f"20261216_1444{i:02d}_seg{i}" for i in range(8)]
+    rsb.record_session_parent(sa1_segs[0], parent_sid, edge_kind="spawn")
+    for prev_s, next_s in itertools.pairwise(sa1_segs):
+        rsb.record_session_parent(next_s, prev_s, edge_kind="compaction")
+
+    # Child 1 stalls at segment 7 with full lineage including sa-1 handle
+    v_sa1 = rsb.evaluate_realtime_spend_breaker(
+        session_id=sa1_segs[-1],
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        lineage_session_ids=(*sa1_segs[:-1], "sa-1-51f84a1b"),
+        making_productive_progress=False,
+        consecutive_calls_since_user=28,
+    )
+    assert v_sa1["allowed"] is False
+    assert v_sa1["reason"].startswith("tier1_interactive_subagent_stall_cap")
+    assert "child=sa-1-51f84a1b" in v_sa1["reason"]
+
+    # Every segment of Child 1 is quarantined individually
+    v_sa1_old = rsb.evaluate_realtime_spend_breaker(
+        session_id=sa1_segs[0],
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        lineage_session_ids=("sa-1-51f84a1b",),
+        making_productive_progress=True,
+        consecutive_calls_since_user=1,
+    )
+    assert v_sa1_old["allowed"] is False
+    assert v_sa1_old["reason"].startswith("quarantined:tier1_interactive_subagent_stall_cap")
+
+    # Healthy sibling Child 0 (sa-0-bb408cc3) MUST remain allowed (NOT family-quarantined!)
+    v_sa0 = rsb.evaluate_realtime_spend_breaker(
+        session_id="20261216_145700_healthy0",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        lineage_session_ids=("sa-0-bb408cc3",),
+        making_productive_progress=True,
+        consecutive_calls_since_user=12,
+    )
+    assert v_sa0["allowed"] is True, f"healthy sibling must not be killed by 1 compacted child: {v_sa0}"
+
+    # Child 2 WITHOUT sa-* prefix (4 compaction segments linked by compaction edges) stalls -> still 2 < 3
+    c2_segs = [f"sub_non_sa_c2_seg{i}" for i in range(4)]
+    rsb.record_session_parent(c2_segs[0], parent_sid, edge_kind="spawn")
+    for prev_s, next_s in itertools.pairwise(c2_segs):
+        rsb.record_session_parent(next_s, prev_s, edge_kind="compaction")
+
+    v_c2 = rsb.evaluate_realtime_spend_breaker(
+        session_id=c2_segs[-1],
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        lineage_session_ids=tuple(c2_segs[:-1]),
+        making_productive_progress=False,
+        consecutive_calls_since_user=10,
+    )
+    assert v_c2["allowed"] is False
+    assert f"child={c2_segs[0]}" in v_c2["reason"]
+
+    # Sibling Child 0 STILL allowed after 2 distinct stalled children
+    v_sa0_after_2 = rsb.evaluate_realtime_spend_breaker(
+        session_id="20261216_145700_healthy0",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        lineage_session_ids=("sa-0-bb408cc3",),
+        making_productive_progress=True,
+        consecutive_calls_since_user=13,
+    )
+    assert v_sa0_after_2["allowed"] is True
+
+    # Polarity: 3rd DISTINCT child stalling MUST trigger family stall cap
+    v_c3 = rsb.evaluate_realtime_spend_breaker(
+        session_id="20261216_145900_c3_seg0",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        lineage_session_ids=("sa-2-third",),
+        making_productive_progress=False,
+        consecutive_calls_since_user=8,
+    )
+    assert v_c3["allowed"] is False
+    assert "child=sa-2-third" in v_c3["reason"]
+
+    v_4th = rsb.evaluate_realtime_spend_breaker(
+        session_id="20261216_150000_c4_fresh",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        lineage_session_ids=("sa-3-fourth",),
+        making_productive_progress=True,
+        consecutive_calls_since_user=1,
+    )
+    assert v_4th["allowed"] is False
+    assert "tier1_interactive_subagent_family_stall_cap" in v_4th["reason"]
+    assert "stalled_children=3" in v_4th["reason"]
+
+
+def test_legacy_untagged_compaction_rows_collapse_without_false_family_cap(tmp_path, monkeypatch):
+    """During rollout overlap, pre-fix quarantined_sessions rows without child= tag must still
+    collapse compaction segments via _compaction_root_id rather than counting each segment."""
+    db_file = tmp_path / "ai-spend-realtime.db"
+    status_file = tmp_path / "ai-cost-realtime-status.json"
+    monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
+    monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+
+    import itertools
+    parent_sid = "desk_legacy_parent"
+    segs = [f"legacy_seg_{i}" for i in range(5)]
+    rsb.record_session_parent(segs[0], parent_sid, edge_kind="spawn")
+    for prev_s, next_s in itertools.pairwise(segs):
+        rsb.record_session_parent(next_s, prev_s, edge_kind="compaction")
+
+    legacy_reason = f"tier1_interactive_subagent_stall_cap (parent={parent_sid}, calls=15, €1.20 in 15m)"
+    # Deterministically straddle an even-second wall-clock boundary (Skeptic R2-F1 regression guard)
+    base_ts = 1700000001.99
+    for idx, s in enumerate(segs):
+        rsb.quarantine_session(s, legacy_reason, 1.20, ttl_s=1800.0, now=base_ts + (0.02 if idx >= 2 else 0.0))
+
+    # A 2nd distinct child stalls: legacy 5 rows collapse to 1 + 1 new child = 2 < 3 -> no family cap
+    v_second = rsb.evaluate_realtime_spend_breaker(
+        session_id="second_child_seg0",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        making_productive_progress=False,
+        consecutive_calls_since_user=9,
+        now=base_ts + 5.0,
+    )
+    assert v_second["allowed"] is False
+    v_healthy = rsb.evaluate_realtime_spend_breaker(
+        session_id="healthy_third",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        making_productive_progress=True,
+        consecutive_calls_since_user=1,
+        now=base_ts + 6.0,
+    )
+    assert v_healthy["allowed"] is True
+
+
+def test_parent_compaction_ancestors_never_leak_into_child_quarantine_or_root(tmp_path, monkeypatch):
+    """Skeptic Round 1 F1 + F3: when Desktop parent compacts (p0 -> p1) and a child spawned
+    from p1 passes lineage_session_ids containing p0 (or nested sa-parent), p0 must NEVER be
+    included in own_subagent_sids, canonical_child_root, or quarantined_sessions; 3 distinct
+    stalled children across p0 and p1 must cleanly hit stalled_children=3 and quarantine
+    subagent_family:p0 without ever quarantining p0 itself."""
+    db_file = tmp_path / "ai-spend-realtime.db"
+    status_file = tmp_path / "ai-cost-realtime-status.json"
+    monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
+    monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+
+    rsb.record_session_parent("p1", "p0", edge_kind="compaction")
+
+    # Child 1 spawned from p0, compacts 4x (c1_0..c1_4), passes p0 in lineage_session_ids
+    rsb.record_session_parent("c1_0", "p0", edge_kind="spawn")
+    for i in range(4):
+        rsb.record_session_parent(f"c1_{i+1}", f"c1_{i}", edge_kind="compaction")
+    v1 = rsb.evaluate_realtime_spend_breaker(
+        session_id="c1_4",
+        source="subagent",
+        parent_session_id="p0",
+        parent_source="desktop",
+        lineage_session_ids=("c1_3", "c1_2", "c1_1", "c1_0", "p0"),
+        making_productive_progress=False,
+        consecutive_calls_since_user=8,
+    )
+    assert v1["allowed"] is False
+    assert "parent=p0, child=c1_0" in v1["reason"]
+
+    # Child 2 spawned from p1, compacts 3x (c2_0..c2_3), passes BOTH p1 and p0 in lineage_session_ids
+    rsb.record_session_parent("c2_0", "p1", edge_kind="spawn")
+    for i in range(3):
+        rsb.record_session_parent(f"c2_{i+1}", f"c2_{i}", edge_kind="compaction")
+    v2 = rsb.evaluate_realtime_spend_breaker(
+        session_id="c2_3",
+        source="subagent",
+        parent_session_id="p1",
+        parent_source="desktop",
+        lineage_session_ids=("c2_2", "c2_1", "c2_0", "p1", "p0"),
+        making_productive_progress=False,
+        consecutive_calls_since_user=8,
+    )
+    assert v2["allowed"] is False
+    assert "parent=p0, child=c2_0" in v2["reason"]
+
+    # Parent root p0 MUST NOT be quarantined, and Child 3 spawned from p1 MUST still be allowed before stalling
+    v3_ok = rsb.evaluate_realtime_spend_breaker(
+        session_id="c3_0",
+        source="subagent",
+        parent_session_id="p1",
+        parent_source="desktop",
+        lineage_session_ids=("p1", "p0"),
+        making_productive_progress=True,
+        consecutive_calls_since_user=1,
+    )
+    assert v3_ok["allowed"] is True, f"p0 leaked into quarantine and killed healthy Child 3: {v3_ok}"
+
+    # Child 3 stalls -> family cap=3 MUST fire cleanly under subagent_family:p0
+    v3_stall = rsb.evaluate_realtime_spend_breaker(
+        session_id="c3_0",
+        source="subagent",
+        parent_session_id="p1",
+        parent_source="desktop",
+        lineage_session_ids=("p1", "p0"),
+        making_productive_progress=False,
+        consecutive_calls_since_user=8,
+    )
+    assert v3_stall["allowed"] is False
+    assert "parent=p0, child=c3_0" in v3_stall["reason"]
+
+    v4 = rsb.evaluate_realtime_spend_breaker(
+        session_id="c4_fresh",
+        source="subagent",
+        parent_session_id="p1",
+        parent_source="desktop",
+        lineage_session_ids=("p1", "p0"),
+        making_productive_progress=True,
+        consecutive_calls_since_user=1,
+    )
+    assert v4["allowed"] is False
+    assert "tier1_interactive_subagent_family_stall_cap" in v4["reason"]
+    assert "stalled_children=3" in v4["reason"]
+
+
+def test_unlinked_root_is_order_independent_and_legacy_sa_plus_segments_collapse_to_one(tmp_path, monkeypatch):
+    """Skeptic Round 1 F2:
+    (a) _canonical_subagent_child_root must be order-independent even without DB edges.
+    (b) Pre-fix legacy untagged rows combining segment IDs AND sa-* handle from the same stall
+        event must collapse to 1 logical child, so a 2nd child stalling yields count=2 (<3)."""
+    db_file = tmp_path / "ai-spend-realtime.db"
+    status_file = tmp_path / "ai-cost-realtime-status.json"
+    monkeypatch.setenv("HERMES_AI_SPEND_DB_PATH", str(db_file))
+    monkeypatch.setenv("HERMES_AI_SPEND_STATUS_PATH", str(status_file))
+
+    r_a = rsb._canonical_subagent_child_root(("c1_1", "c1_0"), "c1_1")
+    r_b = rsb._canonical_subagent_child_root(("c1_0", "c1_1"), "c1_0")
+    assert r_a == r_b == "c1_0"
+
+    import time
+    parent_sid = "desk_legacy_sa_parent"
+    now_ts = time.time()
+    legacy_reason = f"tier1_interactive_subagent_stall_cap (parent={parent_sid}, calls=28, €2.38 in 15m)"
+    for s in ("seg_0", "seg_1", "seg_2", "sa-1-51f84a1b"):
+        rsb.quarantine_session(s, legacy_reason, 2.38, ttl_s=1800.0, now=now_ts)
+
+    # 2nd child stalls -> total logical stalled children = 2 (<3) -> healthy sibling MUST stay allowed
+    v2 = rsb.evaluate_realtime_spend_breaker(
+        session_id="c2_seg0",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        making_productive_progress=False,
+        consecutive_calls_since_user=8,
+        now=now_ts + 5.0,
+    )
+    assert v2["allowed"] is False
+
+    v_healthy = rsb.evaluate_realtime_spend_breaker(
+        session_id="c3_healthy",
+        source="subagent",
+        parent_session_id=parent_sid,
+        parent_source="desktop",
+        making_productive_progress=True,
+        consecutive_calls_since_user=1,
+        now=now_ts + 6.0,
+    )
+    assert v_healthy["allowed"] is True, f"2 logical children false-tripped family cap: {v_healthy}"
+
+
+
+
 
 
 

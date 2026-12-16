@@ -551,12 +551,13 @@ class ToolCallGuardrailController:
             self._no_progress[signature] = (record[0], record[1] + 1)
             return self._steer("idempotent_no_progress_steer", tool_name, record[1] + 1, signature)
         cross_map = getattr(self, "_cross_compaction_no_progress", None)
+        selective_hard_stop = bool(getattr(self.config, "selective_hard_stop_enabled", False))
         cross_rec = (
             cross_map.get(signature)
             if isinstance(cross_map, dict)
             and self._is_idempotent(tool_name)
             and getattr(self, "_compaction_epoch", 0) > 0
-            and self.config.hard_stop_enabled
+            and (self.config.hard_stop_enabled or selective_hard_stop)
             else None
         )
         cross_block_after = min(4, int(getattr(self.config, "no_progress_block_after", 4) or 4))

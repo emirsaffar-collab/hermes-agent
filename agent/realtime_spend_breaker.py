@@ -379,24 +379,52 @@ def _resolve_lineage_session_ids(
     return tuple(sids) or (session_id,)
 
 
+def _resolve_ancestor_ids(
+    session_id: str,
+    max_depth: int = 128,
+) -> tuple[str, ...]:
+    """Return ``session_id`` plus every persisted parent/ancestor (both 'compaction' and 'spawn' edges)."""
+    sids: list[str] = []
+    seen: set[str] = set()
+    cur = str(session_id or "").strip()
+    while cur and cur not in seen and len(sids) < max_depth:
+        seen.add(cur)
+        sids.append(cur)
+        nxt, _kind = _lookup_persisted_parent_edge(cur)
+        if not nxt:
+            break
+        cur = nxt
+    return tuple(sids)
+
+
 def _resolve_compaction_lineage_ids(
     session_id: str,
     stop_session_id: str = "",
     lineage_session_ids: tuple[str, ...] | list[str] | set[str] = (),
     max_depth: int = 128,
+    stop_session_ids: tuple[str, ...] | list[str] | set[str] = (),
 ) -> tuple[str, ...]:
     """Return a session's own compaction-rotation lineage (following ONLY edge_kind='compaction').
 
-    Never crosses 'spawn' edges and stops strictly before stop_session_id, so nested interactive
-    subagents (desk -> sub_A -> sub_B) never pull sub_A into sub_B's own lineage or quarantine.
+    Never crosses 'spawn' edges and stops strictly before ``stop_session_id`` and every ID in
+    ``stop_session_ids``, so compacted or nested parents (e.g. ``p0 -> p1 -> child`` or
+    ``p0 -> sa_parent -> child``) never leak into a child's own lineage or quarantine.
     """
-    stop_sid = str(stop_session_id or "").strip()
+    stop_set: set[str] = set()
+    if stop_session_id:
+        s0 = str(stop_session_id).strip()
+        if s0:
+            stop_set.add(s0)
+    for sid in stop_session_ids or ():
+        ss = str(sid or "").strip()
+        if ss:
+            stop_set.add(ss)
     sids: list[str] = []
     seen: set[str] = set()
 
     def _walk_compaction(start_sid: str) -> None:
         cur = start_sid
-        while cur and cur != stop_sid and cur not in seen and len(sids) < max_depth:
+        while cur and cur not in stop_set and cur not in seen and len(sids) < max_depth:
             seen.add(cur)
             sids.append(cur)
             nxt, kind = _lookup_persisted_parent_edge(cur)
@@ -409,16 +437,97 @@ def _resolve_compaction_lineage_ids(
         _walk_compaction(root)
     for extra in lineage_session_ids or ():
         es = str(extra or "").strip()
-        if not es or es == stop_sid or es.startswith("cron_job:"):
+        if not es or es in stop_set or es.startswith("cron_job:"):
             continue
         _walk_compaction(es)
     return tuple(sids) or (session_id,)
 
 
-def _compaction_root_id(session_id: str, stop_session_id: str = "") -> str:
+def _compaction_root_id(
+    session_id: str,
+    stop_session_id: str = "",
+    stop_session_ids: tuple[str, ...] | list[str] | set[str] = (),
+) -> str:
     """Return the earliest compaction-chain root for a session (never crossing 'spawn' edges)."""
-    chain = _resolve_compaction_lineage_ids(session_id, stop_session_id=stop_session_id)
+    chain = _resolve_compaction_lineage_ids(
+        session_id,
+        stop_session_id=stop_session_id,
+        stop_session_ids=stop_session_ids,
+    )
     return chain[-1] if chain else str(session_id or "").strip()
+
+
+_STALLED_CHILD_TAG_RE = re.compile(r"\bchild=([^,\)\s]+)")
+
+
+def _canonical_subagent_child_root(
+    own_subagent_sids: tuple[str, ...],
+    fallback_session_id: str,
+    stop_session_id: str = "",
+    stop_session_ids: tuple[str, ...] | list[str] | set[str] = (),
+) -> str:
+    """Return one stable, order-independent logical child identity across all compaction segments.
+
+    A single subagent that compacts N times produces N+1 entries in ``own_subagent_sids``
+    (its rotated segment IDs plus its logical ``sa-*`` handle). Counting raw ``session_id``
+    rows in ``quarantined_sessions`` treats one compacted child as N+1 distinct stalled
+    children and trips ``tier1_interactive_subagent_family_stall_cap`` on the very first
+    child (RCA 2026-12-16: 41/41 historical family stall caps had 1 logical child).
+    """
+    stop_set: set[str] = set()
+    if stop_session_id:
+        s0 = str(stop_session_id).strip()
+        if s0:
+            stop_set.add(s0)
+    for sid in stop_session_ids or ():
+        ss = str(sid or "").strip()
+        if ss:
+            stop_set.add(ss)
+    cleaned = [
+        str(s or "").strip()
+        for s in (own_subagent_sids or ())
+        if str(s or "").strip() and str(s or "").strip() not in stop_set
+    ]
+    sa_handles = sorted({s for s in cleaned if s.startswith("sa-")})
+    if sa_handles:
+        return sa_handles[0]
+    roots = sorted({
+        _compaction_root_id(s, stop_session_ids=stop_set)
+        for s in cleaned
+    } - {""} - stop_set)
+    if roots:
+        return roots[0]
+    return str(fallback_session_id or "").strip()
+
+
+def _extract_stalled_child_key(
+    session_id: str,
+    reason: str,
+    stop_session_id: str = "",
+    stop_session_ids: tuple[str, ...] | list[str] | set[str] = (),
+    expires_at: float | None = None,
+) -> str:
+    """Map a ``quarantined_sessions`` stall row back to its single logical child key.
+
+    Post-fix rows carry ``child=<canonical_child_root>`` in ``reason``.
+    Pre-fix legacy rows written by the same stall loop share the exact ``reason`` string
+    (identical parent, call count, and 15m spend), so grouping legacy rows by ``reason``
+    collapses both compaction segments and ``sa-*`` handles of one legacy child without
+    wall-clock bucket-boundary splits during the 30-minute rollout overlap.
+    """
+    _ = expires_at  # kept in signature for caller/test compatibility
+    reason_str = str(reason or "")
+    m = _STALLED_CHILD_TAG_RE.search(reason_str)
+    if m:
+        tagged = m.group(1).strip()
+        if tagged:
+            return f"child:{tagged}"
+    if reason_str:
+        return f"legacy:{reason_str}"
+    sid = str(session_id or "").strip()
+    if sid.startswith("sa-"):
+        return f"child:{sid}"
+    return f"child:{_compaction_root_id(sid, stop_session_id=stop_session_id, stop_session_ids=stop_session_ids) or sid}"
 
 TIER0_CRITICAL_CRON_15M_SAFETY_CAP_EUR = 12.00
 
@@ -1368,6 +1477,11 @@ def evaluate_realtime_spend_breaker(
             parent_compaction_sids: tuple[str, ...] = (
                 _resolve_compaction_lineage_ids(p_sid) if (is_interactive_subagent and p_sid) else ()
             )
+            parent_ancestor_sids: tuple[str, ...] = (
+                tuple(dict.fromkeys((*parent_compaction_sids, *_resolve_ancestor_ids(p_sid))))
+                if (is_interactive_subagent and p_sid)
+                else ()
+            )
             canonical_parent_root = parent_compaction_sids[-1] if parent_compaction_sids else p_sid
             family_job_tags: tuple[str, ...] = (
                 tuple(f"parent:{anc}" for anc in parent_compaction_sids)
@@ -1380,7 +1494,12 @@ def evaluate_realtime_spend_breaker(
                 else ""
             )
             own_subagent_sids: tuple[str, ...] = (
-                _resolve_compaction_lineage_ids(session_id, stop_session_id=p_sid, lineage_session_ids=lineage_session_ids)
+                _resolve_compaction_lineage_ids(
+                    session_id,
+                    stop_session_id=p_sid,
+                    stop_session_ids=parent_ancestor_sids,
+                    lineage_session_ids=lineage_session_ids,
+                )
                 if is_interactive_subagent
                 else ()
             )
@@ -1953,8 +2072,15 @@ def evaluate_realtime_spend_breaker(
                 "session_net_eur_15m": s_eur_15m,
                 "estate_net_eur_today": estate_today,
             }
+        canonical_child_root = _canonical_subagent_child_root(
+            own_subagent_sids,
+            session_id,
+            stop_session_id=p_sid,
+            stop_session_ids=parent_ancestor_sids,
+        )
         reason = (
             f"tier1_interactive_subagent_stall_cap (parent={canonical_parent_root}, "
+            f"child={canonical_child_root}, "
             f"calls={int(consecutive_calls_since_user or 0)}, €{own_eur_15m:.2f} in 15m)"
         )
         for l_sid in own_subagent_sids:
@@ -1963,23 +2089,29 @@ def evaluate_realtime_spend_breaker(
             try:
                 con_stall = _connect()
                 try:
-                    stalled_count = int(
-                        (
-                            con_stall.execute(
-                                """
-                                SELECT COUNT(DISTINCT session_id)
-                                FROM quarantined_sessions
-                                WHERE expires_at > ?
-                                  AND reason LIKE ?
-                                """,
-                                (ts_now, f"tier1_interactive_subagent_stall_cap (parent={canonical_parent_root},%"),
-                            ).fetchone()
-                            or (0,)
-                        )[0]
-                        or 0
-                    )
+                    stalled_rows = con_stall.execute(
+                        """
+                        SELECT session_id, reason, expires_at
+                        FROM quarantined_sessions
+                        WHERE expires_at > ?
+                          AND reason LIKE ?
+                        """,
+                        (ts_now, f"tier1_interactive_subagent_stall_cap (parent={canonical_parent_root},%"),
+                    ).fetchall()
                 finally:
                     con_stall.close()
+                stalled_logical_children = {
+                    _extract_stalled_child_key(
+                        str(row[0] or ""),
+                        str(row[1] or ""),
+                        stop_session_id=canonical_parent_root,
+                        stop_session_ids=parent_ancestor_sids,
+                        expires_at=row[2],
+                    )
+                    for row in stalled_rows
+                    if row and str(row[0] or "").strip()
+                }
+                stalled_count = len(stalled_logical_children)
                 if stalled_count >= TIER1_INTERACTIVE_SUBAGENT_FAMILY_MAX_STALLED_CHILDREN:
                     fam_reason = (
                         f"tier1_interactive_subagent_family_stall_cap "

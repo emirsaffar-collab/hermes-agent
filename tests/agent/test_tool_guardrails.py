@@ -627,3 +627,59 @@ def test_same_tool_failure_halt_latch_clears_when_later_call_in_batch_succeeds()
     assert not landed.should_halt
     assert controller.halt_decision is None
 
+
+def test_subagent_selective_hard_stop_blocks_cross_compaction_idempotent_loop():
+    """RCA 2026-12-16 (H2): platform='subagent' enables selective_hard_stop_enabled (not hard_stop_enabled).
+    Repeating an unchanged idempotent read across >=4 compaction epochs must block and flip
+    spend-breaker progress to False even when non-mutating terminal calls interleave.
+    Polarity: 1-3 reloads remain allowed, real file mutation clears the block, and attended
+    desktop platform (neither flag enabled) stays warn/steer-only."""
+    sub_cfg = ToolCallGuardrailConfig.from_mapping({}, platform="subagent")
+    assert sub_cfg.selective_hard_stop_enabled is True
+    assert sub_cfg.hard_stop_enabled is False
+
+    ctrl = ToolCallGuardrailController(sub_cfg)
+    read_args = {"path": "/workspace/research/synthesis.md", "offset": 1, "limit": 200}
+    same_body = '{"content": "1|fixed synthesis text", "total_lines": 200}'
+
+    # Epochs 0..2 (3 identical reads across compactions, interleaved with non-mutating terminal probes): allowed
+    for epoch in range(3):
+        dec_pre = ctrl.before_call("read_file", read_args)
+        assert dec_pre.allows_execution, f"epoch {epoch} must remain allowed, got {dec_pre}"
+        ctrl.after_call("read_file", read_args, same_body, failed=False)
+        ctrl.after_call("terminal", {"command": f"echo probe-{epoch}"}, '{"exit_code": 0, "output": "ok"}', failed=False)
+        ctrl.reset_after_compaction()
+
+    # Epoch 3: 4th identical read completes -> cross_count reaches 4; next attempt is BLOCKED.
+    assert ctrl.before_call("read_file", read_args).allows_execution
+    ctrl.after_call("read_file", read_args, same_body, failed=False)
+    ctrl.reset_after_compaction()
+
+    blocked = ctrl.before_call("read_file", read_args)
+    assert blocked.action == "block"
+    assert blocked.code == "idempotent_no_progress_block"
+    assert blocked.should_halt is True
+    assert ctrl.is_making_spend_breaker_progress() is False
+
+    # Real file mutation resets cross-compaction no-progress state and clears the block latch.
+    ctrl.after_call(
+        "write_file",
+        {"path": "/workspace/research/synthesis.md", "content": "updated"},
+        '{"bytes_written": 7, "verified": true}',
+        failed=False,
+    )
+    assert ctrl.halt_decision is None
+    assert ctrl.before_call("read_file", read_args).allows_execution
+
+    # Polarity control: attended desktop platform does NOT hard-block cross-compaction reloads.
+    desk_cfg = ToolCallGuardrailConfig.from_mapping({}, platform="desktop")
+    assert desk_cfg.hard_stop_enabled is False
+    assert desk_cfg.selective_hard_stop_enabled is False
+    desk_ctrl = ToolCallGuardrailController(desk_cfg)
+    for _ in range(4):
+        desk_ctrl.after_call("read_file", read_args, same_body, failed=False)
+        desk_ctrl.reset_after_compaction()
+    desk_dec = desk_ctrl.before_call("read_file", read_args)
+    assert desk_dec.allows_execution and desk_dec.action == "allow"
+
+
