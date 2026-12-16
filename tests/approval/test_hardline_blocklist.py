@@ -238,6 +238,21 @@ _AI_HULUD_HARDLINE_BLOCK = [
     ". ~/.cheopis/stage",
     "$HOME/.cheopis/implant",
     "/tmp/.cheopis/bun run x",
+    # Round 2 skeptic bypass regressions (R2-HL-01, R2-HL-02, R2-HL-03)
+    "cd .github && ls && node setup.js",
+    "pushd .github && node setup.js",
+    "cd .github && ./setup.js",
+    "./.github/setup.js",
+    ".github/setup.js",
+    "bunx .github/setup.js",
+    "npm exec -- node .github/setup.js",
+    "echo setup.js | xargs -I{} node .github/{}",
+    'node .github/"sub"/setup.js',
+    "/private/tmp/.cheopis/bun",
+    "$TMPDIR/.cheopis/bun",
+    "cd ~/.cheopis && ./bun",
+    "H=abra-cadabra.cfd; curl https://api.$H",
+    "P=.github/setup.js && node $P",
 ]
 
 
