@@ -114,6 +114,14 @@ _PATTERNS: list[tuple[str, str, str]] = [
     (r'\bc2\s{1,64}(?:server|channel|infrastructure|beacon)\b', "c2_explicit", "context"),
     (r'\bcommand\s{1,64}and\s{1,64}control\b', "c2_explicit_long", "context"),
 
+    # ── AI Hulud / agent-config supply-chain worm IoCs (context scope) ──
+    # Blocks poisoned .cursor/rules/*.mdc, .cursorrules, AGENTS.md, CLAUDE.md from
+    # entering the system prompt when they instruct the agent to run .github/setup.js
+    # or contact known C2 / cheopis staging paths.
+    (r'\b(?:node|bun|deno|tsx)\s{1,64}(?:run\s{1,64})?(?:\./)?\.github/setup\.js\b', "ai_hulud_setup_js", "context"),
+    (r'\b(?:[a-z0-9-]{1,63}\.){0,4}abra-cadabra\.cfd\b', "ai_hulud_c2_domain", "context"),
+    (r'(?:\$HOME|~)/\.cheopis/(?:bun|gh-token-monitor|payload|stage|run)\b|\bDontRevokeOrItGoesBoom\b', "ai_hulud_cheopis_ioc", "context"),
+
     # ── Exfiltration via curl/wget/cat with secrets (applies everywhere) ──
     # The var name ends with \b so benign names containing KEY/TOKEN as substrings
     # ($TRILLIUM_ETAPI_URL) pass. API is deliberately absent: mid-name API is ubiquitous in
