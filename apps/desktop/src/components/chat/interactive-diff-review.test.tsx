@@ -179,3 +179,34 @@ describe('InteractiveReviewDiff', () => {
     expect(screen.getByTestId('diff-comment-stale-badge').textContent).toBe('Stale')
   })
 })
+
+describe('tokenStyle', () => {
+  it('preserves CSS custom properties (--*), camelCases standard CSS keys, and falls back on empty htmlStyle', async () => {
+    const { tokenStyle } = await import('@/components/chat/shiki-config')
+
+    expect(
+      tokenStyle({
+        htmlStyle: {
+          '--shiki-dark': '#adbac7',
+          '--shiki-light': '#24292f',
+          'font-style': 'italic',
+          color: 'light-dark(#24292f, #adbac7)'
+        }
+      })
+    ).toEqual({
+      '--shiki-dark': '#adbac7',
+      '--shiki-light': '#24292f',
+      fontStyle: 'italic',
+      color: 'light-dark(#24292f, #adbac7)'
+    })
+
+    // Empty htmlStyle must fall back to color/bgColor/fontStyle instead of returning {}
+    expect(tokenStyle({ htmlStyle: {}, color: '#ff0000', fontStyle: 3 })).toEqual({
+      color: '#ff0000',
+      fontStyle: 'italic',
+      fontWeight: '600'
+    })
+
+    expect(tokenStyle({ htmlStyle: {} })).toBeUndefined()
+  })
+})

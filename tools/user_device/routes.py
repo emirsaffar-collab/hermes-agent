@@ -81,6 +81,36 @@ NOT_RUN_PREFIX = "[the user's computer did not run this"
 _RENEW_TIMEOUT_S = 600  # an Ask-every-time card waits for the person
 
 
+def _device_authorize_wait(timeout: float, label: str, cancelled: Callable[[], bool],
+                           *, session_key: Optional[str] = None):
+    """Context manager + cancel-poll wrapper that records a ``device.authorize`` wait in
+    ``approval.human_wait`` (so tool_executor excludes consent-card wait from the 420s
+    batch/sequential deadline) and heartbeats the inactivity watchdog while parked."""
+    import contextlib
+    from approval import context as approval_context
+    from approval.human_wait import HUMAN_WAIT_MARGIN_S, activity_heartbeat, human_wait_window
+
+    beat = activity_heartbeat(label)
+
+    def poll_cancelled() -> bool:
+        beat()
+        return cancelled()
+
+    # Prefer the ContextVar session key (propagated into tool_executor worker threads so
+    # it matches _ConcurrentToolAuthorizationGate's baseline snapshot); fall back to the
+    # explicit route session_key only when called from an unbound background thread.
+    active_key = approval_context.get_current_session_key()
+    resolved_key = None if active_key else session_key
+
+    @contextlib.contextmanager
+    def _window():
+        with human_wait_window(session_key=resolved_key, max_seconds=float(timeout) + HUMAN_WAIT_MARGIN_S):
+            beat()
+            yield poll_cancelled
+
+    return _window()
+
+
 def renew_standing_grant(route: DeviceRoute, cancelled: Callable[[], bool] = lambda: False) -> Optional[str]:
     """A fresh grant for work outside any tool call (a background command's polls and kill) once the app forgot
     the last one (a restart, a mode change, an expired once-grant): asked of the app, kept on the route."""
@@ -88,8 +118,12 @@ def renew_standing_grant(route: DeviceRoute, cancelled: Callable[[], bool] = lam
         return None
     params = {"device_id": route.descriptor.get("device_id"), "tool": "process_manage",
               "summary": "Keep checking on a background command already running on your computer"}
+    route_key = getattr(route, "session_key", None) or getattr(route, "session_id", None)
     try:
-        answer = route.request("device.authorize", params, timeout=_RENEW_TIMEOUT_S, cancelled=cancelled)
+        with _device_authorize_wait(
+            _RENEW_TIMEOUT_S, "device.authorize (renew)", cancelled, session_key=route_key
+        ) as poll_cancelled:
+            answer = route.request("device.authorize", params, timeout=_RENEW_TIMEOUT_S, cancelled=poll_cancelled)
     except DeviceRequestError:
         return None
     grant = answer.get("grant") if isinstance(answer, dict) and not answer.get("denied") else None

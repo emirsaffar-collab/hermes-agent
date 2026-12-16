@@ -1,9 +1,10 @@
 'use client'
 
 import * as React from 'react'
-import type { BundledLanguage, ThemedToken } from 'shiki'
+import type { ThemedToken } from '@/components/chat/highlight-engine'
+import { tokenStyle } from '@/components/chat/shiki-config'
 
-import { exceedsHighlightBudget, SHIKI_THEME } from '@/components/chat/shiki-highlighter'
+import { exceedsHighlightBudget } from '@/components/chat/shiki-highlighter'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { Textarea } from '@/components/ui/textarea'
@@ -167,40 +168,15 @@ function findAnchorRow(
   return null
 }
 
-function tokenStyle({ bgColor, color, fontStyle = 0 }: ThemedToken): React.CSSProperties | undefined {
-  if (!color && !bgColor && !fontStyle) {
-    return undefined
-  }
-
-  return {
-    backgroundColor: bgColor,
-    color,
-    fontStyle: fontStyle & 1 ? 'italic' : undefined,
-    fontWeight: fontStyle & 2 ? 700 : undefined,
-    textDecorationLine: fontStyle & 4 ? 'underline' : undefined
-  }
+interface HighlightedHunks {
+  fg: string | undefined
+  tokensByHunk: ThemedToken[][][]
 }
 
-function useShikiThemeName() {
-  const current = () => (document.documentElement.classList.contains('dark') ? SHIKI_THEME.dark : SHIKI_THEME.light)
-  const [theme, setTheme] = React.useState(current)
-
-  React.useEffect(() => {
-    const observer = new MutationObserver(() => setTheme(current()))
-
-    observer.observe(document.documentElement, { attributeFilter: ['class'], attributes: true })
-
-    return () => observer.disconnect()
-  }, [])
-
-  return theme
-}
-
-function useHunkTokens(parsed: ParsedUnifiedDiff, path: string | undefined, rawDiff: string): ThemedToken[][][] | null {
+function useHunkTokens(parsed: ParsedUnifiedDiff, path: string | undefined, rawDiff: string): HighlightedHunks | null {
   const language = shikiLanguageForFilename(path)
   const canHighlight = Boolean(language) && !exceedsHighlightBudget(rawDiff)
-  const theme = useShikiThemeName()
-  const [tokensByHunk, setTokensByHunk] = React.useState<ThemedToken[][][] | null>(null)
+  const [highlighted, setHighlighted] = React.useState<HighlightedHunks | null>(null)
 
   const flatLines = React.useMemo(
     () => parsed.hunks.flatMap(hunk => hunk.lines.map(line => line.text)),
@@ -209,7 +185,7 @@ function useHunkTokens(parsed: ParsedUnifiedDiff, path: string | undefined, rawD
 
   React.useEffect(() => {
     if (!canHighlight || !language || flatLines.length === 0) {
-      setTokensByHunk(null)
+      setHighlighted(null)
 
       return
     }
@@ -217,8 +193,8 @@ function useHunkTokens(parsed: ParsedUnifiedDiff, path: string | undefined, rawD
     let cancelled = false
     const code = flatLines.join('\n')
 
-    void import('shiki')
-      .then(({ codeToTokens }) => codeToTokens(code, { lang: language as BundledLanguage, theme }))
+    void import('@/components/chat/highlight-engine')
+      .then(({ highlightDualTokens }) => highlightDualTokens(code, language))
       .then(result => {
         if (cancelled) {
           return
@@ -232,20 +208,20 @@ function useHunkTokens(parsed: ParsedUnifiedDiff, path: string | undefined, rawD
           cursor += hunk.lines.length
         }
 
-        setTokensByHunk(grouped)
+        setHighlighted({ fg: result.fg, tokensByHunk: grouped })
       })
       .catch(() => {
         if (!cancelled) {
-          setTokensByHunk(null)
+          setHighlighted(null)
         }
       })
 
     return () => {
       cancelled = true
     }
-  }, [canHighlight, flatLines, language, parsed, theme])
+  }, [canHighlight, flatLines, language, parsed])
 
-  return tokensByHunk
+  return highlighted
 }
 
 function InlineCommentComposer({
@@ -456,7 +432,8 @@ export function InteractiveReviewDiff({
   const c = t.statusStack.coding
 
   const parsed = React.useMemo(() => parseUnifiedDiff(diff), [diff])
-  const tokensByHunk = useHunkTokens(parsed, path, diff)
+  const highlighted = useHunkTokens(parsed, path, diff)
+  const tokensByHunk = highlighted?.tokensByHunk ?? null
 
   const diffKey = `${review.filePath}\0${diff}`
 
@@ -772,6 +749,7 @@ export function InteractiveReviewDiff({
                           'min-w-0 flex-1 whitespace-pre px-2 leading-5',
                           rowTokens.length === 0 && KIND_TEXT[line.kind]
                         )}
+                        style={rowTokens.length > 0 && highlighted?.fg ? { color: highlighted.fg } : undefined}
                       >
                         {rowTokens.length > 0
                           ? rowTokens.map((token, tokenIndex) => (

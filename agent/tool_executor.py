@@ -180,14 +180,16 @@ def _authorization_gate_lock_timeout() -> float:
     once per gate (per batch), so a mid-process ``approvals.timeout`` change applies from the next batch.
     """
     try:
-        from approval.human_wait import human_wait_ceiling
+        from approval.human_wait import HUMAN_WAIT_MARGIN_S, human_wait_ceiling
+        from agent.deadline import MAX_SAFE_TIMEOUT_S
 
         # human_wait_ceiling is platform-safety-capped (agent/deadline.py MAX_SAFE_TIMEOUT_S): a huge
         # approvals.timeout can no longer overflow Lock.acquire's time_t on macOS (#83220). Deliberately NOT
         # min()'d with _AUTHORIZATION_GATE_LOCK_TIMEOUT_S — the gate must never give up while a legitimate
         # approval prompt is still answerable (#79719), so a configured approvals.timeout above 360s must
-        # extend the gate.
-        return human_wait_ceiling()
+        # extend the gate. Also floor at 600s + margin so concurrent device="user" authorize cards
+        # (which wait up to 600s) stay serialized even when approvals.timeout is the default 300s.
+        return min(MAX_SAFE_TIMEOUT_S, max(human_wait_ceiling(), 600.0 + HUMAN_WAIT_MARGIN_S))
     except Exception:
         return _AUTHORIZATION_GATE_LOCK_TIMEOUT_S
 

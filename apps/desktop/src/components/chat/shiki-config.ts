@@ -29,3 +29,38 @@ const SHIKI_HIGHLIGHT_SCOPE = 'hermes-highlights-v1'
 export function highlightScope(theme: HighlightTheme): string {
   return `${SHIKI_HIGHLIGHT_SCOPE}:${theme.dark}:${theme.light}`
 }
+
+/** Structural subset of `@pierre/highlights`'s `ThemedToken` needed for inline styling. */
+export interface StyleableToken {
+  bgColor?: string
+  color?: string
+  fontStyle?: number
+  htmlStyle?: Record<string, string>
+}
+
+/**
+ * Convert a syntax-highlighter token into a React-compatible inline style object.
+ * Preserves CSS custom properties (`--*`) verbatim and camelCases standard CSS keys;
+ * falls back to `bgColor`/`color`/`fontStyle` when `htmlStyle` is absent or empty.
+ * Lives in this zero-dep module so callers don't pull `@pierre/highlights` into the entry chunk.
+ */
+export function tokenStyle(token: StyleableToken): Record<string, string> | undefined {
+  if (token.htmlStyle && Object.keys(token.htmlStyle).length > 0) {
+    return Object.fromEntries(
+      Object.entries(token.htmlStyle).map(([property, value]) => [
+        property.startsWith('--')
+          ? property
+          : property.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+        value
+      ])
+    )
+  }
+
+  const style: Record<string, string> = {}
+  if (token.bgColor) style.backgroundColor = token.bgColor
+  if (token.color) style.color = token.color
+  if (token.fontStyle && (token.fontStyle & 1) !== 0) style.fontStyle = 'italic'
+  if (token.fontStyle && (token.fontStyle & 2) !== 0) style.fontWeight = '600'
+  if (token.fontStyle && (token.fontStyle & 4) !== 0) style.textDecoration = 'underline'
+  return Object.keys(style).length > 0 ? style : undefined
+}

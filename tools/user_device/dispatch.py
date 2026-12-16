@@ -12,6 +12,7 @@ started may still be read).
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Callable
 
 from terminal_backends.process_registry import process_registry
@@ -97,11 +98,36 @@ def _authorize(route, name: str, args: dict, tool_call_id, cancelled=is_interrup
     params = {"device_id": route.descriptor.get("device_id"), "tool": name, "summary": summary, "detail": detail}
     if tool_call_id:
         params["tool_call_id"] = str(tool_call_id)[:200]
+    started = time.monotonic()
     try:
-        answer = route.request("device.authorize", params, timeout=_AUTHORIZE_TIMEOUT_S, cancelled=cancelled)
+        from tools.user_device.routes import _device_authorize_wait
+
+        route_key = getattr(route, "session_key", None) or getattr(route, "session_id", None)
+        with _device_authorize_wait(
+            _AUTHORIZE_TIMEOUT_S,
+            f"device.authorize ({name})",
+            cancelled,
+            session_key=route_key,
+        ) as poll_cancelled:
+            answer = route.request("device.authorize", params, timeout=_AUTHORIZE_TIMEOUT_S, cancelled=poll_cancelled)
     except DeviceRequestError as exc:
         if exc.code == 0 and not route.connected():
             raise _Refused(NOT_CONNECTED_ERROR) from exc
+        elapsed = time.monotonic() - started
+        lower_msg = str(exc.message or "").lower()
+        if exc.code == 0 and cancelled():
+            raise _Refused("The user's computer did not allow this action (stopped).") from exc
+        is_bridge_timeout = exc.code == 0 and route.connected() and elapsed >= _AUTHORIZE_TIMEOUT_S * 0.9
+        is_rpc_timeout = exc.code != 0 and (
+            exc.code in (408, -32008) or "timed out" in lower_msg or "timeout" in lower_msg
+        )
+        if is_bridge_timeout or is_rpc_timeout:
+            waited_s = int(round(elapsed)) if elapsed >= 1.0 else int(_AUTHORIZE_TIMEOUT_S)
+            raise _Refused(
+                f"The user's computer did not allow this action (Hermes Desktop authorization prompt timed out "
+                f"after {waited_s}s — check for an approval card in Hermes Desktop or enable "
+                "'Allow agent to use this computer' in Settings)."
+            ) from exc
         raise _Refused(f"The user's computer did not allow this action ({exc.message}).") from exc
     grant = answer.get("grant") if isinstance(answer, dict) else None
     if not grant or answer.get("denied"):

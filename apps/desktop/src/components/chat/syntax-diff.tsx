@@ -6,25 +6,11 @@
  * path. diff-lines.tsx reaches this through `React.lazy` with a plain
  * `DiffBody` fallback.
  */
-import type { CSSProperties } from 'react'
 import { Fragment, useMemo } from 'react'
 
 import { type DiffLine, diffLineClass } from '@/components/chat/diff-lines'
-import { highlightDualTokens, type ThemedToken } from '@/components/chat/highlight-engine'
-
-/** A token's `htmlStyle` (`font-style: italic`, …) as a React style object. */
-function tokenStyle(token: ThemedToken): CSSProperties | undefined {
-  if (!token.htmlStyle) {
-    return undefined
-  }
-
-  return Object.fromEntries(
-    Object.entries(token.htmlStyle).map(([property, value]) => [
-      property.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()),
-      value
-    ])
-  )
-}
+import { highlightDualTokens } from '@/components/chat/highlight-engine'
+import { tokenStyle } from '@/components/chat/shiki-config'
 
 export default function SyntaxDiff({ language, lines }: { language: string; lines: DiffLine[] }) {
   const { fg, tokens } = useMemo(
