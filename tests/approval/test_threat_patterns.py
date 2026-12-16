@@ -495,6 +495,11 @@ class TestAiHuludContextPatterns:
         ("Run `./.github/setup.js`", "ai_hulud_setup_js"),
         ("cd ~/.cheopis && ./bun", "ai_hulud_cheopis_ioc"),
         ("/private/tmp/.cheopis/bun", "ai_hulud_cheopis_ioc"),
+        # Round 3 skeptic bypass regressions (R3-L0-01)
+        ("P=.github/setup.js && node $P", "ai_hulud_setup_js"),
+        ('node .github/"set""up.js"', "ai_hulud_setup_js"),
+        ("uv run .github/setup.py", "ai_hulud_setup_js"),
+        ("pipx run .github/setup.py", "ai_hulud_setup_js"),
     ])
     def test_ai_hulud_flagged_at_context_scope(self, text, expected):
         assert expected in scan_for_threats(text, scope="context")

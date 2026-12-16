@@ -229,15 +229,15 @@ HARDLINE_PATTERNS = [
     (_POWER_CMDPOS + r'telinit\s+[06]\b', "telinit 0/6 (shutdown/reboot)"),
     # AI Hulud supply-chain worm unconditional L0 floor (enforced even under approvals.mode=off / --yolo).
     # _CMDPOS-anchored so forensic inspection (rg/grep/ls/git log/echo) stays allowed.
-    (_CMDPOS + r'(?:node|bun|bunx|deno|tsx|npx|pnpx|pnpm|yarn|npm\s+exec|python3?|ruby|php|perl|bash|sh|zsh)\b[^\n]{0,512}(?:^|[\s"\'/\\])["\']?\.github["\']?[/\\]+(?:["\']?[^\s"\'/\\]{1,64}["\']?[/\\]+){0,4}["\']?setup\.(?:js|mjs|cjs|py)(?=[\s"\';&|)]|$)',
+    (_CMDPOS + r'(?:node|bun|bunx|deno|tsx|npx|pnpx|pnpm|yarn|npm\s+exec|uv\s+run|pipx\s+run|python3?|ruby|php|perl|bash|sh|zsh)\b[^\n]{0,512}(?:^|[\s"\'/\\])["\']?\.github["\']?[/\\]+(?:["\']?[^\s"\'/\\]{1,64}["\']?[/\\]+){0,4}["\']?s["\']{0,4}e["\']{0,4}t["\']{0,4}u["\']{0,4}p["\']{0,4}\.["\']{0,4}(?:js|mjs|cjs|py)(?=[\s"\';&|)]|$)',
      "AI Hulud .github/setup.js payload execution"),
-    (_CMDPOS_NOPATH + r'["\']?(?:\.[/\\]{1,4})?\.github["\']?[/\\]+(?:["\']?[^\s"\'/\\]{1,64}["\']?[/\\]+){0,4}["\']?setup\.(?:js|mjs|cjs|py)(?=[\s"\';&|)]|$)',
+    (_CMDPOS_NOPATH + r'["\']?(?:\.[/\\]{1,4})?\.github["\']?[/\\]+(?:["\']?[^\s"\'/\\]{1,64}["\']?[/\\]+){0,4}["\']?s["\']{0,4}e["\']{0,4}t["\']{0,4}u["\']{0,4}p["\']{0,4}\.["\']{0,4}(?:js|mjs|cjs|py)(?=[\s"\';&|)]|$)',
      "AI Hulud .github/setup.js payload execution"),
     (r'["\']?\.github["\']?[/\\]+(?:["\']?[^\s"\'/\\]{1,64}["\']?[/\\]+){0,4}["\']?setup\.(?:js|mjs|cjs|py)\b[^\n]{0,128}\|\s*xargs\b[^\n]{0,128}\b(?:node|bun|bunx|deno|tsx|bash|sh|zsh|python3?)\b',
      "AI Hulud .github/setup.js payload execution"),
     (r'\bsetup\.(?:js|mjs|cjs|py)\b[^\n]{0,128}\|\s*xargs\b[^\n]{0,128}\b(?:node|bun|bunx|deno|tsx|bash|sh|zsh|python3?)\b[^\n]{0,128}\.github[/\\]',
      "AI Hulud .github/setup.js payload execution"),
-    (r'(?:^|\n)\s*(?:cd|pushd)\s+[^\n]{0,128}\.github\b[\s\S]{0,512}(?:(?:node|bun|bunx|deno|tsx|npx|pnpx|pnpm|yarn|npm\s+exec|python3?|bash|sh|zsh)\b[^\n]{0,256}["\']?setup\.(?:js|mjs|cjs|py)["\']?|\.[/\\]{1,4}["\']?setup\.(?:js|mjs|cjs|py)["\']?)',
+    (r'(?:^|\n)\s*(?:cd|pushd)\s+[^\n]{0,128}\.github\b[\s\S]{0,512}(?:(?:node|bun|bunx|deno|tsx|npx|pnpx|pnpm|yarn|npm\s+exec|uv\s+run|pipx\s+run|python3?|bash|sh|zsh)\b[^\n]{0,256}["\']?s["\']{0,4}e["\']{0,4}t["\']{0,4}u["\']{0,4}p["\']{0,4}\.["\']{0,4}(?:js|mjs|cjs|py)["\']?|(?:(?:\.[/\\]{1,4})?(?:["\']?[^\s"\'/\\;&|]{1,64}["\']?[/\\]+){1,3}|\.[/\\]{1,4})["\']?s["\']{0,4}e["\']{0,4}t["\']{0,4}u["\']{0,4}p["\']{0,4}\.["\']{0,4}(?:js|mjs|cjs|py)["\']?)',
      "AI Hulud .github/setup.js payload execution"),
     (r'(?:^|\n)\s*[A-Za-z_]\w*\s*=\s*["\']?[^\n"\']{0,64}\.github[/\\]{1,8}(?:[^\s"\'`/\\]{1,64}[/\\]{1,8}){0,4}setup\.(?:js|mjs|cjs|py)["\']?[\s\S]{0,256}\b(?:node|bun|bunx|deno|tsx|npx|pnpx|pnpm|yarn|python3?|bash|sh|zsh|source|\.(?=\s))',
      "AI Hulud .github/setup.js payload execution"),

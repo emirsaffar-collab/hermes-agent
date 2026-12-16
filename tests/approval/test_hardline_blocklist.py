@@ -253,6 +253,12 @@ _AI_HULUD_HARDLINE_BLOCK = [
     "cd ~/.cheopis && ./bun",
     "H=abra-cadabra.cfd; curl https://api.$H",
     "P=.github/setup.js && node $P",
+    # Round 3 skeptic bypass regressions (R3-L0-01)
+    'node .github/"set""up.js"',
+    "uv run .github/setup.py",
+    "pipx run .github/setup.py",
+    "cd .github && sub/setup.js",
+    "cd .github && ./sub/setup.js",
 ]
 
 

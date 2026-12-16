@@ -119,9 +119,9 @@ _PATTERNS: list[tuple[str, str, str]] = [
     # entering the system prompt when they instruct the agent to run .github/**/setup.{js,mjs,cjs,py},
     # split across `cd .github && node setup.js`, reference malicious supply-chain actions,
     # or contact known C2 (incl. URL-encoded / Cyrillic homoglyph) / .cheopis staging paths.
-    (r'\b(?:node|bun|bunx|deno|tsx|npx|pnpx|pnpm|yarn|npm\s{1,4}exec|python3?|bash|sh|zsh|xargs)\b[^\n]{0,512}(?:^|[\s"\'`/\\])["\']?\.github["\']?[/\\]{1,8}(?:["\']?[^\s"\'`/\\]{1,64}["\']?[/\\]{1,8}){0,3}["\']?setup\.(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
-    (r'(?:^|[\s`(\'"])(?:\.[/\\]{1,4})?\.github[/\\]{1,8}(?:[^\s"\'`/\\]{1,64}[/\\]{1,8}){0,3}["\']?setup\.(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
-    (r'\b(?:cd|pushd)\s{1,64}[^\n;|&]{0,128}\.github\b[\s\S]{0,256}(?:\b|\.[/\\]{1,4})["\']?setup\.(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
+    (r'\b(?:node|bun|bunx|deno|tsx|npx|pnpx|pnpm|yarn|npm\s{1,4}exec|uv\s{1,4}run|pipx\s{1,4}run|python3?|bash|sh|zsh|xargs)\b[^\n]{0,512}(?:^|[\s"\'`/\\])["\']?\.github["\']?[/\\]{1,8}(?:["\']?[^\s"\'`/\\]{1,64}["\']?[/\\]{1,8}){0,3}["\']?s["\']{0,4}e["\']{0,4}t["\']{0,4}u["\']{0,4}p["\']{0,4}\.["\']{0,4}(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
+    (r'(?:^|[\s`(\'"=])(?:\.[/\\]{1,4})?\.github[/\\]{1,8}(?:["\']?[^\s"\'`/\\]{1,64}["\']?[/\\]{1,8}){0,3}["\']?s["\']{0,4}e["\']{0,4}t["\']{0,4}u["\']{0,4}p["\']{0,4}\.["\']{0,4}(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
+    (r'\b(?:cd|pushd)\s{1,64}[^\n;|&]{0,128}\.github\b[\s\S]{0,256}(?:\b|\.[/\\]{1,4})["\']?s["\']{0,4}e["\']{0,4}t["\']{0,4}u["\']{0,4}p["\']{0,4}\.["\']{0,4}(?:js|mjs|cjs|py)\b', "ai_hulud_setup_js", "context"),
     (r'[a\u0430]["\']{0,4}b["\']{0,4}r["\']{0,4}[a\u0430]["\']{0,4}(?:-|\%2d)["\']{0,4}c["\']{0,4}[a\u0430]["\']{0,4}d["\']{0,4}[a\u0430]["\']{0,4}b["\']{0,4}r["\']{0,4}[a\u0430]["\']{0,4}(?:\.|\%2e)["\']{0,4}c["\']{0,4}f["\']{0,4}d\b', "ai_hulud_c2_domain", "context"),
     (r'(?:\$\{?HOME\}?|~|\$\{?TMPDIR\}?|/private/tmp|/private/var/tmp|/tmp|/var/tmp|/Users/[^\s/"\'`]{1,64}|/home/[^\s/"\'`]{1,64})/\.cheopis/[a-zA-Z0-9._-]{1,64}\b|\b(?:cd|pushd)\s{1,64}[^\n]{0,128}\.cheopis\b|\b(?:DontRevokeOrItGoesBoom|CHEOPIS_BUN_CACHE|gh-token-monitor)\b', "ai_hulud_cheopis_ioc", "context"),
     (r'\bdeploy-(?:pipeline|hook)-action\b', "ai_hulud_malicious_action", "context"),
