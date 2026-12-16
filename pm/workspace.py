@@ -170,6 +170,55 @@ def _published_store_entries(directory: Path) -> frozenset[str]:
 _ROOT_DATA_DIRS = frozenset({"locales", "skills", "optional-skills", "plugin-catalog"})
 
 
+def _ensure_tree_writable(path: Path) -> None:
+    """Ensure a newly copied build snapshot is owner-writable without following symlinks.
+
+    Sealed releases ship directories as 0555 and files as 0444; shutil.copytree/copy2
+    preserve those read-only mode bits into the build snapshot, causing subsequent
+    writes (pyproject.toml, uv.lock) and failed-build cleanup to fail with PermissionError.
+    """
+    if path.is_symlink():
+        return
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        desired = st.st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+        if desired != st.st_mode:
+            os.chmod(path, stat.S_IMODE(desired))
+        for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+            dp = Path(dirpath)
+            for name in list(dirnames):
+                child = dp / name
+                if child.is_symlink():
+                    dirnames.remove(name)
+                    continue
+                try:
+                    cst = os.lstat(child)
+                    cdesired = cst.st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+                    if cdesired != cst.st_mode:
+                        os.chmod(child, stat.S_IMODE(cdesired))
+                except OSError:
+                    pass
+            for name in filenames:
+                child = dp / name
+                if child.is_symlink():
+                    continue
+                try:
+                    cst = os.lstat(child)
+                    if stat.S_ISREG(cst.st_mode):
+                        cdesired = cst.st_mode | stat.S_IRUSR | stat.S_IWUSR
+                        if cdesired != cst.st_mode:
+                            os.chmod(child, stat.S_IMODE(cdesired))
+                except OSError:
+                    pass
+    elif stat.S_ISREG(st.st_mode):
+        desired = st.st_mode | stat.S_IRUSR | stat.S_IWUSR
+        if desired != st.st_mode:
+            os.chmod(path, stat.S_IMODE(desired))
+
+
 def _copy_core_inputs(source: Path, destination: Path) -> None:
     """Build from a writable snapshot, never from signed/read-only source."""
     import fnmatch
@@ -217,6 +266,7 @@ def _copy_core_inputs(source: Path, destination: Path) -> None:
                      or any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in package_roots))):
             target = destination / entry.name
             shutil.copytree(long_root(entry), long_root(target), ignore=ignore)
+            _ensure_tree_writable(target)
     for name in files:
         entry = source / name
         if not entry.is_file() or entry.is_symlink():
@@ -226,6 +276,7 @@ def _copy_core_inputs(source: Path, destination: Path) -> None:
         target = destination / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(entry, target)
+        _ensure_tree_writable(target)
 
 
 def _generate_pyproject(plugin_dirs: list[Path] | Mapping[Path, Path], root: Path, *, source: Path,
@@ -916,6 +967,7 @@ def _workspace_member(plugin_dir: Path, root: Path, *, identity: Path, extras: I
         member = root / "plugin-sources" / key
         shutil.copytree(long_root(plugin_dir), long_root(member), symlinks=True,
                         ignore=_member_ignored)
+        _ensure_tree_writable(member)
         document = tomllib.loads(pyproject.read_text(encoding="utf-8-sig"))
         # uv identifies a workspace member by [project].name, so the same virtual
         # plugin enabled in two profiles would declare one name twice and fail
@@ -1153,6 +1205,7 @@ def lock_and_sync(
         # snapshotted members and their exact lock travel with the workspace.
         # Use the snapshot's exclusions: build/ may hold an in-tree backend.
         shutil.copytree(long_root(replay), long_root(root), symlinks=True, ignore=_member_ignored)
+        _ensure_tree_writable(root)
         # A generation recorded before the cutoff left the user's machine still carries it.
         manifest = root / "pyproject.toml"
         manifest.write_text(_without_release_age(manifest.read_text(encoding="utf-8-sig")), encoding="utf-8")

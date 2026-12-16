@@ -13,6 +13,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -402,6 +403,44 @@ def managed_environment(destination: Path, *, python: Path | None = None,
     )
 
 
+def _make_tree_removable(path: Path) -> None:
+    """Restore owner write+exec on non-symlink directories/files before rmtree cleanup.
+
+    Prevents shutil.rmtree(..., ignore_errors=True) from silently leaving behind
+    empty 0555 directory trees when a build fails mid-snapshot from a sealed release.
+    """
+    if path.is_symlink() or not path.exists():
+        return
+    try:
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode):
+            os.chmod(path, stat.S_IMODE(st.st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR))
+    except OSError:
+        return
+    for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        for name in list(dirnames):
+            child = dp / name
+            if child.is_symlink():
+                dirnames.remove(name)
+                continue
+            try:
+                cst = os.lstat(child)
+                os.chmod(child, stat.S_IMODE(cst.st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR))
+            except OSError:
+                pass
+        for name in filenames:
+            child = dp / name
+            if child.is_symlink():
+                continue
+            try:
+                cst = os.lstat(child)
+                if stat.S_ISREG(cst.st_mode):
+                    os.chmod(child, stat.S_IMODE(cst.st_mode | stat.S_IRUSR | stat.S_IWUSR))
+            except OSError:
+                pass
+
+
 @contextmanager
 def _fresh_build(environment: PythonEnvironment, *, sealed: bool, lock: Path | None = None) -> Iterator[None]:
     """Own only the output claimed by this build, including failed validation."""
@@ -415,6 +454,7 @@ def _fresh_build(environment: PythonEnvironment, *, sealed: bool, lock: Path | N
         if sealed:
             prune_site_pth(out)
     except BaseException:
+        _make_tree_removable(out)
         shutil.rmtree(long_root(out), ignore_errors=True)
         raise
 
