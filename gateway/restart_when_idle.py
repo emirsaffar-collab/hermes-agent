@@ -32,6 +32,31 @@ _STATUS_EVERY_S = 30.0
 # Backoff after a failed Telegram transport barrier (the restart stays pending meanwhile).
 _BARRIER_RETRY_S = 5.0
 _BARRIER_RETRY_MAX_S = 60.0
+# CF-116 (RCA 2026-12-16): self-healing upper bound on passive restart-when-idle wait so an
+# orphaned SIGUSR1 / pause-for-update can never wedge _inprocess_cron_can_dispatch() indefinitely
+# and starve scheduled crons. Set HERMES_RESTART_IDLE_MAX_WAIT=0 to disable.
+DEFAULT_RESTART_IDLE_MAX_WAIT_S = 480.0
+
+
+class _RestartIdleMaxWaitExceeded(Exception):
+    """Internal signal that passive restart-when-idle wait hit its self-healing TTL."""
+
+
+def _resolve_restart_idle_max_wait(runner) -> float:
+    raw = os.environ.get("HERMES_RESTART_IDLE_MAX_WAIT")
+    if raw is not None and raw.strip() != "":
+        try:
+            val = float(raw.strip())
+            return max(0.0, val)
+        except ValueError:
+            pass
+    attr = getattr(runner, "_restart_idle_max_wait", None)
+    if attr is not None:
+        try:
+            return max(0.0, float(attr))
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_RESTART_IDLE_MAX_WAIT_S
 
 
 def delegation_units(now: float) -> list[dict]:
@@ -212,14 +237,27 @@ async def await_idle(runner) -> bool:
     if _idle(runner) or force.is_set():
         return not force.is_set()
     warn_every = float(getattr(runner, "_restart_after_turn_timeout", 0.0) or 0.0)
-    logger.info("Restart requested; waiting for idle while serving normally (warn after %.0fs): %s",
-                warn_every, _log_view(runner._describe_active_work()))
+    max_wait = _resolve_restart_idle_max_wait(runner)
+    logger.info("Restart requested; waiting for idle while serving normally (warn after %.0fs, max_wait=%.0fs): %s",
+                warn_every, max_wait, _log_view(runner._describe_active_work()))
     loop = asyncio.get_running_loop()
     started = loop.time()
     next_warn = started + warn_every
     last_status = 0.0
     while not _idle(runner):
         now = loop.time()
+        if (
+            max_wait > 0.0
+            and not force.is_set()
+            and not getattr(runner, "_draining", False)
+            and (now - started) >= max_wait
+        ):
+            logger.warning(
+                "Restart idle wait exceeded max_wait=%.0fs (elapsed=%.1fs); auto-cancelling pending "
+                "restart so scheduled cron dispatch resumes without starvation. Still active: %s",
+                max_wait, now - started, _log_view(runner._describe_active_work()),
+            )
+            raise _RestartIdleMaxWaitExceeded(now - started)
         if now >= next_warn:
             logger.warning(
                 "Restart still waiting after %.0fs; live work is NOT interrupted (only a forced "
@@ -255,6 +293,23 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
         try:
             await _restart_when_idle()
         except asyncio.CancelledError:
+            return
+        except _RestartIdleMaxWaitExceeded:
+            if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
+                return
+            runner.__dict__.pop("_adopted_restart_plan", None)
+            runner._restart_task = None
+            runner._restart_task_started = False
+            runner._restart_requested = False
+            runner._restart_detached = False
+            runner._restart_via_service = False
+            runner._restart_command_source = None
+            runner._restart_force_event = None
+            budgets = runner.__dict__.pop("_budgets_before_force", None)
+            if budgets is not None:
+                runner._restart_drain_timeout, runner._cron_drain_timeout = budgets
+            if not getattr(runner, "_external_drain_active", False):
+                runner._scale_to_zero_status(runner._serving_state(), "restart idle timeout: status restore failed")
             return
         except Exception:
             # Nothing else awaits this task, so its failure is logged here, except one raised inside its

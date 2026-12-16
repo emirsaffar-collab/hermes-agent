@@ -829,6 +829,36 @@ class WebhookAdapter(BasePlatformAdapter):
                        delivery["deliver"], result.error)
         return web.json_response(failed, status=502)
 
+    def _cron_trigger_blocked_by_restart(self, profile: Optional[str] = None) -> Optional[str]:
+        """Return a deferral reason if the routed profile's gateway is draining or waiting to restart.
+
+        Without this gate, webhook-triggered cron jobs (e.g. chat-fast-lane) bypass
+        ``_inprocess_cron_can_dispatch()`` and keep spawning multi-minute in-process agent runs
+        during ``await_idle()``, livelocking graceful cutover (RCA 2026-12-16, CF-115).
+        Set ``HERMES_WEBHOOK_CRON_RESTART_GATE=0`` to disable.
+        """
+        raw_switch = os.environ.get("HERMES_WEBHOOK_CRON_RESTART_GATE", "1").strip().lower()
+        if raw_switch in ("0", "false", "no", "off"):
+            return None
+        try:
+            from gateway.run_bootstrap import _inprocess_cron_can_dispatch
+            from gateway.session_cron import owner_for_home
+            from hermes_constants import get_hermes_home
+            with self._profile_scope(profile):
+                home = get_hermes_home()
+            bound = owner_for_home(home)
+            if bound is None:
+                return None
+            runner = getattr(bound[0], "runner", None)
+            if runner is None or _inprocess_cron_can_dispatch(runner):
+                return None
+            if getattr(runner, "_draining", False) or getattr(runner, "_external_drain_active", False):
+                return "gateway_draining"
+            return "gateway_restarting"
+        except Exception:
+            logger.debug("[webhook] restart gate probe failed; allowing trigger", exc_info=True)
+            return None
+
     def _handle_cron_trigger(self, prompt: str, route_config: dict, route_name: str, event_type: str,
                              delivery_id: str, profile: Optional[str] = None) -> web.Response:
         """cron_job: fire an EXISTING cron job on this event instead of starting a webhook agent session.
@@ -836,6 +866,16 @@ class WebhookAdapter(BasePlatformAdapter):
         the job's own prompt, skills, model and delivery apply. Same auth/rate-limit/filter/script/idempotency
         pipeline as agent routes; 202 immediately, the run happens on a worker thread."""
         job_ref = str(route_config["cron_job"])
+        blocked_reason = self._cron_trigger_blocked_by_restart(profile)
+        if blocked_reason:
+            logger.info("[webhook] cron-trigger deferred (%s) event=%s route=%s job=%s delivery=%s",
+                        blocked_reason, event_type, route_name, job_ref, delivery_id)
+            return web.json_response(
+                {"status": "deferred", "reason": blocked_reason, "route": route_name,
+                 "cron_job": job_ref, "event": event_type, "delivery_id": delivery_id},
+                status=503,
+                headers={"Retry-After": "30"},
+            )
         event_context = (f"This run was triggered by webhook event '{event_type}' on route '{route_name}' "
                          f"(not the schedule).\n\n{prompt}")
         logger.info("[webhook] cron-trigger event=%s route=%s job=%s delivery=%s", event_type, route_name, job_ref,
