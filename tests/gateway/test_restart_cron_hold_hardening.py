@@ -84,6 +84,7 @@ def _make_webhook_adapter() -> WebhookAdapter:
                 "chat-fast-lane": {
                     "path": "/webhooks/chat-fast-lane",
                     "cron_job": "c247fast0001",
+                    "secret": "test-webhook-secret",
                 }
             },
         },
@@ -197,3 +198,67 @@ def test_cf116_resolve_max_wait_defaults_and_zero_disable(monkeypatch) -> None:
 
     monkeypatch.setenv("HERMES_RESTART_IDLE_MAX_WAIT", "300")
     assert _resolve_restart_idle_max_wait(r_attr) == 300.0
+
+    # E2: non-finite values (nan / inf) must fall back to DEFAULT_RESTART_IDLE_MAX_WAIT_S
+    for bad in ("nan", "NaN", "inf", "-inf"):
+        monkeypatch.setenv("HERMES_RESTART_IDLE_MAX_WAIT", bad)
+        assert _resolve_restart_idle_max_wait(r_default) == DEFAULT_RESTART_IDLE_MAX_WAIT_S == 480.0
+
+
+@pytest.mark.asyncio
+async def test_cf115_http_503_does_not_poison_delivery_id_dedupe(monkeypatch) -> None:
+    """E1 regression: a 503-deferred webhook cron request MUST NOT record delivery_id so the
+    caller's retry with the SAME delivery_id executes (202) instead of being dropped (200 duplicate)."""
+    from aiohttp.test_utils import make_mocked_request
+
+    monkeypatch.delenv("HERMES_WEBHOOK_CRON_RESTART_GATE", raising=False)
+    adapter = _make_webhook_adapter()
+    runner = _DummyRunner(active=1)
+    runner._restart_requested = True
+    authority = SimpleNamespace(runner=runner)
+    loop = asyncio.get_running_loop()
+    fired: list[tuple[str, str]] = []
+
+    def _fake_exec(job_ref: str, event_context: str) -> dict:
+        fired.append((job_ref, event_context))
+        return {"success": True}
+
+    import hashlib, hmac
+    payload_bytes = json.dumps({"text": "hello"}).encode("utf-8")
+    sig = "sha256=" + hmac.new(b"test-webhook-secret", payload_bytes, hashlib.sha256).hexdigest()
+
+    async def _make_req(delivery_hdr: str):
+        req = make_mocked_request(
+            "POST",
+            "/webhooks/chat-fast-lane",
+            match_info={"route_name": "chat-fast-lane"},
+            headers={
+                "Content-Type": "application/json",
+                "X-Delivery-Id": delivery_hdr,
+                "X-Hub-Signature-256": sig,
+            },
+        )
+        async def _read() -> bytes:
+            return payload_bytes
+        req.read = _read  # type: ignore[method-assign]
+        return req
+
+    with patch("gateway.session_cron.owner_for_home", return_value=(authority, loop)), \
+         patch("tools.cronjob_tools.execute_job_for_event", side_effect=_fake_exec):
+        # First attempt during restart -> 503 Retry-After: 30, NOT recorded in dedupe cache
+        r1 = await adapter._handle_webhook(await _make_req("retry-same-id-42"))
+        assert r1.status == 503
+        assert r1.headers.get("Retry-After") == "30"
+        assert fired == []
+
+        # Restart clears -> retry with the EXACT SAME delivery_id MUST return 202 and execute!
+        runner._restart_requested = False
+        r2 = await adapter._handle_webhook(await _make_req("retry-same-id-42"))
+        assert r2.status == 202, f"Expected 202 on retry after 503, got {r2.status}: {r2.text}"
+        await asyncio.gather(*list(adapter._background_tasks))
+        assert len(fired) == 1
+
+        # Third request with SAME delivery_id AFTER 202 accepted -> genuine duplicate (200)
+        r3 = await adapter._handle_webhook(await _make_req("retry-same-id-42"))
+        assert r3.status == 200
+        assert json.loads(r3.text or "{}")["status"] == "duplicate"

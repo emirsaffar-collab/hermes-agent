@@ -1006,6 +1006,27 @@ class WebhookAdapter(BasePlatformAdapter):
         # deliver_only, cron_job and coalesced events act before (or without) a durable admission, so
         # the ledger cannot dedupe a provider retry or a replayed signed delivery; the route-scoped
         # in-memory guard is their only replay defence (main dedupes every route here).
+        if route_config.get("cron_job"):
+            # CF-115 (E1 fix): check restart gate BEFORE recording delivery_id so provider retries
+            # after HTTP 503 + Retry-After: 30 are NOT dropped as 200 {"status": "duplicate"}.
+            blocked_reason = self._cron_trigger_blocked_by_restart(profile)
+            if blocked_reason is not None:
+                logger.info(
+                    "[webhook] Deferring cron_job %s on route %s while gateway restart is pending (%s)",
+                    route_config.get("cron_job"), route_name, blocked_reason,
+                )
+                return web.json_response(
+                    {
+                        "status": "deferred",
+                        "reason": "gateway_restart_pending",
+                        "detail": blocked_reason,
+                        "route": route_name,
+                        "cron_job": route_config.get("cron_job"),
+                        "delivery_id": delivery_id,
+                    },
+                    status=503,
+                    headers={"Retry-After": "30"},
+                )
         non_durable = bool(route_config.get("deliver_only") or route_config.get("cron_job")
                            or isinstance(coalesce, dict))
         if non_durable and not self._record_delivery_id(delivery_identity, now):

@@ -43,17 +43,21 @@ class _RestartIdleMaxWaitExceeded(Exception):
 
 
 def _resolve_restart_idle_max_wait(runner) -> float:
+    import math
     raw = os.environ.get("HERMES_RESTART_IDLE_MAX_WAIT")
     if raw is not None and raw.strip() != "":
         try:
             val = float(raw.strip())
-            return max(0.0, val)
+            if math.isfinite(val):
+                return max(0.0, val)
         except ValueError:
             pass
     attr = getattr(runner, "_restart_idle_max_wait", None)
     if attr is not None:
         try:
-            return max(0.0, float(attr))
+            val = float(attr)
+            if math.isfinite(val):
+                return max(0.0, val)
         except (TypeError, ValueError):
             pass
     return DEFAULT_RESTART_IDLE_MAX_WAIT_S
