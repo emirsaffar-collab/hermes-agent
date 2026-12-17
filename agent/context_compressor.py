@@ -1458,7 +1458,7 @@ _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("handles", re.compile(r"(?:[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}|@[A-Za-z0-9._-]{3,30})\b", re.IGNORECASE), 40),
 ]
 _SWEDISH_ORGNR_ANCHOR_RE = re.compile(
-    r"(?<![\w/.-])(?:16)?(?:2[0-9]|3[0-9]|5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9])[2-9]\d{3}-\d{4}(?![\w/.-])"
+    r"(?<![\w/.-])(?:16)?(?!(?:20(?:2[2-9]|3[0-9])(?:0[1-9]|1[0-2]))-)(?:2[0-9]|3[0-9]|5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9])[2-9]\d{3}-\d{4}(?![\w/.-])"
 )
 _TOOL_FACT_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("file_states", re.compile(r"\b(?:lines=\d+\s+sha256=[0-9a-f]{8,64}|total_lines[\"']?\s*[:=]\s*\d+|bytes=\d+\s+lines=\d+)\b"), 25),

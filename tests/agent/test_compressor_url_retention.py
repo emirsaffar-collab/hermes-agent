@@ -328,7 +328,7 @@ def test_demoted_read_file_preserves_swedish_orgnrs_in_anchor_index():
     """RCA 2026-12-17: mid-turn demotion of read_file(src-03.md) must retain tool Swedish org.nr anchors."""
     lease_body = (
         "Hyresavtal 2023-08-01 t.o.m. 2028-07-31: BB PARTS AB (556981-1101) "
-        "samt HIGH CLASS LACK AB (559336-3699). Personnummer 850412-1234 ska inte hamna i org.nr.\n"
+        "samt HIGH CLASS LACK AB (559336-3699). Personnummer 850412-1234 och periodkod 202612-1701 ska inte hamna i org.nr.\n"
         + ("x" * 2000)
     )
     messages = [
@@ -358,6 +358,7 @@ def test_demoted_read_file_preserves_swedish_orgnrs_in_anchor_index():
     assert "556981-1101" in idx
     assert "559336-3699" in idx
     assert "850412-1234" not in idx
+    assert "202612-1701" not in idx
 
 
 def test_assistant_confabulated_swedish_orgnr_never_enters_tool_anchor_index():
