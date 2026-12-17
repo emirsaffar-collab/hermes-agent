@@ -549,8 +549,8 @@ class InProcessCronScheduler(CronScheduler):
 
     def start(
         self, stop_event, *, adapters=None, loop=None, interval=60, can_dispatch=None,
-        profile_homes=None, profile_adapters=None, default_profile=None, profile_gate=None,
-        profile_bot_platforms=None,
+        can_dispatch_no_agent=None, profile_homes=None, profile_adapters=None,
+        default_profile=None, profile_gate=None, profile_bot_platforms=None,
     ):
         from cron.scheduler import CronTickYielded
         from cron.scheduler import tick as cron_tick
@@ -570,7 +570,8 @@ class InProcessCronScheduler(CronScheduler):
         if profile_homes is not None and (callable(profile_homes) or profile_homes):
             self._start_multiplex(
                 stop_event, profile_homes=profile_homes, adapters=adapters, loop=loop,
-                interval=interval, can_dispatch=can_dispatch, profile_adapters=profile_adapters,
+                interval=interval, can_dispatch=can_dispatch,
+                can_dispatch_no_agent=can_dispatch_no_agent, profile_adapters=profile_adapters,
                 default_profile=default_profile, profile_gate=profile_gate,
                 profile_bot_platforms=profile_bot_platforms,
             )
@@ -603,8 +604,18 @@ class InProcessCronScheduler(CronScheduler):
             ok = False
             try:
                 if can_dispatch is not None and not can_dispatch():
-                    logger.debug("Cron dispatch paused while gateway drains existing work")
                     note_held()
+                    if can_dispatch_no_agent is not None and can_dispatch_no_agent():
+                        logger.debug(
+                            "Cron agent dispatch paused during passive restart wait; "
+                            "ticking due no_agent script jobs only"
+                        )
+                        cron_tick(
+                            verbose=False, adapters=adapters, loop=loop, sync=False,
+                            can_dispatch=can_dispatch_no_agent, no_agent_only=True,
+                        )
+                    else:
+                        logger.debug("Cron dispatch paused while gateway drains existing work")
                 else:
                     note_dispatching()
                     cron_tick(
@@ -650,8 +661,8 @@ class InProcessCronScheduler(CronScheduler):
 
     def _start_multiplex(
         self, stop_event, *, profile_homes, adapters=None, loop=None, interval=60,
-        can_dispatch=None, profile_adapters=None, default_profile=None, profile_gate=None,
-        profile_bot_platforms=None,
+        can_dispatch=None, can_dispatch_no_agent=None, profile_adapters=None,
+        default_profile=None, profile_gate=None, profile_bot_platforms=None,
     ):
         """Tick every profile's store, each scoped via ``_profile_cron_scope``. ``profile_gate(name,
         home)``, when given, is consulted every cycle; a rejected profile is neither ticked nor
@@ -677,17 +688,20 @@ class InProcessCronScheduler(CronScheduler):
                 profile_name, adapters=adapters, default_profile=default_profile,
                 profile_adapters=profile_adapters, profile_bot_platforms=profile_bot_platforms)
 
-        def tick_profiles(cycle_homes, profile_errors) -> BaseException | None:
+        def tick_profiles(cycle_homes, profile_errors, *, no_agent_only: bool = False) -> BaseException | None:
             """Tick served profiles against the same primary route snapshot (#138105)."""
             cycle_exc: BaseException | None = None
             with primary_routes_pass():
                 for _pname, home in cycle_homes:
                     try:
                         with _profile_cron_scope(home):
-                            note_dispatching()
+                            if not no_agent_only:
+                                note_dispatching()
                             cron_tick(
                                 verbose=False, adapters=tick_adapters_for(_pname), loop=loop,
-                                sync=False, can_dispatch=can_dispatch,
+                                sync=False,
+                                can_dispatch=can_dispatch_no_agent if no_agent_only else can_dispatch,
+                                no_agent_only=no_agent_only,
                             )
                     except CronTickYielded as e:
                         # Yield for THIS profile only; one fresh gateway must not stop others.
@@ -749,8 +763,20 @@ class InProcessCronScheduler(CronScheduler):
                 consecutive_failures = _note_tick_failure(e, consecutive_failures)
             try:
                 if can_dispatch is not None and not can_dispatch():
-                    logger.debug("Cron dispatch paused while gateway drains existing work")
                     note_held_profiles(cycle_homes)
+                    if can_dispatch_no_agent is not None and can_dispatch_no_agent():
+                        logger.debug(
+                            "Cron agent dispatch paused during passive restart wait; "
+                            "ticking due no_agent script jobs only"
+                        )
+                        _cycle_exc = tick_profiles(
+                            cycle_homes, _profile_errors, no_agent_only=True
+                        )
+                        ok = not _profile_errors
+                        if _cycle_exc is not None:
+                            consecutive_failures = _note_tick_failure(_cycle_exc, consecutive_failures)
+                    else:
+                        logger.debug("Cron dispatch paused while gateway drains existing work")
                 else:
                     _cycle_exc = tick_profiles(cycle_homes, _profile_errors)
                     ok = not _profile_errors

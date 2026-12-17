@@ -31,7 +31,7 @@ def _log_tick_yield_once(reason: str) -> None:
 
 
 def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None,
-         headless: bool = False):
+         headless: bool = False, no_agent_only: bool = False):
     from hermes_cli.backend_retirement import retirement
     from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
     from hermes_constants import get_hermes_home
@@ -48,7 +48,7 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
         if not admitted:
             return 0
         return _tick_admitted(verbose, adapters, loop, sync, can_dispatch=can_dispatch,
-                              headless=headless)
+                              headless=headless, no_agent_only=no_agent_only)
 
 
 def _acquire_tick_lock_or_degrade(_sched):
@@ -97,9 +97,18 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     _sched._maybe_reap_dead_owners()
 
 
+def _load_eligible_due_jobs(_sched, *, headless: bool, no_agent_only: bool) -> list:
+    due_jobs = _sched.get_due_jobs()
+    if no_agent_only:
+        due_jobs = [job for job in due_jobs if job.get("no_agent")]
+    _sched._sweep_stale_inflight_for_tick(due_jobs)
+    from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
+    return refuse_agent_jobs_without_gateway(due_jobs, transitioning_only=not headless)
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
-    headless: bool = False):
+    headless: bool = False, no_agent_only: bool = False):
     """Check and run all due jobs. File-locked so only one tick runs at a time (gateway ticker vs
     standalone daemon / manual tick). ``can_dispatch``: optional gate; false leaves due jobs for the
     next allowed tick. ``headless``: the tick runs outside any gateway (system crontab, ``hermes
@@ -137,11 +146,8 @@ def _tick_admitted(
         except Exception as _wt_exc:
             _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
-        due_jobs = _sched.get_due_jobs()
-        _sched._sweep_stale_inflight_for_tick(due_jobs)
-        from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
-        due_jobs = refuse_agent_jobs_without_gateway(
-            due_jobs, transitioning_only=not headless
+        due_jobs = _load_eligible_due_jobs(
+            _sched, headless=headless, no_agent_only=no_agent_only
         )
 
         if not due_jobs:
