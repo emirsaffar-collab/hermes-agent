@@ -1253,6 +1253,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         repo_label: str = "",
         workdir_display: str = "",
         intent: str = "",
+        llm_gloss: str = "",
     ) -> None:
         if len(self._approval_state) >= self._EA_MAX_PENDING:
             oldest = next(iter(self._approval_state))
@@ -1268,6 +1269,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             "repo_label": repo_label,
             "workdir_display": workdir_display,
             "intent": intent,
+            "llm_gloss": llm_gloss,
         }
 
     def _record_settled_approval(
@@ -1411,6 +1413,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 repo_label=summary.repo_label,
                 workdir_display=summary.workdir_display,
                 intent=summary.intent,
+                llm_gloss=summary.llm_gloss,
             )
         return result
 
@@ -1426,6 +1429,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         from plugins.platforms.google_chat.approval_summary import (
             analyze_command,
             build_exec_approval_card,
+            maybe_enrich_summary,
         )
 
         actions = self._filter_exec_approval_actions(prompt.actions)
@@ -1442,6 +1446,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             description=prompt.description,
             timeout_window=format_approval_window(timeout_s),
         )
+        summary = await maybe_enrich_summary(summary, prompt.command)
         card, fits_whole = build_exec_approval_card(
             card_id=card_id,
             approval_id=approval_id,
@@ -1486,6 +1491,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 repo_label=summary.repo_label,
                 workdir_display=summary.workdir_display,
                 intent=summary.intent,
+                llm_gloss=summary.llm_gloss,
             )
         return result
 
@@ -1531,6 +1537,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             repo_label = matched_state.get("repo_label") or ""
             workdir_display = matched_state.get("workdir_display") or ""
             intent = matched_state.get("intent") or ""
+            llm_gloss = matched_state.get("llm_gloss") or ""
             card_id = matched_state.get("card_id") or "approval-timed-out"
         else:
             summary = analyze_command(command, description=reason)
@@ -1538,6 +1545,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             repo_label = summary.repo_label
             workdir_display = summary.workdir_display
             intent = summary.intent
+            llm_gloss = summary.llm_gloss
             card_id = "approval-timed-out"
 
         card_v2 = build_settled_exec_approval_card(
@@ -1548,6 +1556,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             repo_label=repo_label,
             workdir_display=workdir_display,
             intent=intent,
+            llm_gloss=llm_gloss,
             detail_note=f"Timed out after {window} — the command was NOT run.",
         )
         if matched_aid:
@@ -1752,6 +1761,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             repo_label = state.get("repo_label") or ""
             workdir_display = state.get("workdir_display") or ""
             intent = state.get("intent") or ""
+            llm_gloss = state.get("llm_gloss") or ""
             if not summary_title:
                 fallback_summary = analyze_command(
                     state.get("command", ""), description=state.get("description", ""),
@@ -1770,6 +1780,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 repo_label=repo_label,
                 workdir_display=workdir_display,
                 intent=intent,
+                llm_gloss=llm_gloss,
                 detail_note="Denied — command was NOT run." if choice == "deny" else f"Approved ({choice}).",
             )
             self._record_settled_approval(

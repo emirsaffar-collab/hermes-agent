@@ -35,8 +35,9 @@ from approval.detection.patterns import (
 )
 from approval.detection.remote_vcs import detect_remote_writes
 from approval.floors import (
-    _command_matches_permanent_allowlist, _hardline_block_result, _matching_permanent_allowlist_entry, _match_user_deny_rule, _sudo_stdin_block_result,
-    _user_deny_block_result,
+    _command_matches_button_only_readonly_allowlist, _command_matches_permanent_allowlist,
+    _hardline_block_result, _matching_permanent_allowlist_entry, _match_user_deny_rule,
+    _sudo_stdin_block_result, _user_deny_block_result,
 )
 from approval.gateway_wait import _await_gateway_decision
 from approval.provenance import allowlisted_result, preapproved_result
@@ -1565,8 +1566,12 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     session_key = get_current_session_key()
     findings = _command_findings(command)
     if button_only:
-        # Forged-text-DM protection: every terminal execution requires an explicit one-shot
-        # button tap (no allowlist, no session/always reuse, no smart auto-approve).
+        # Opt-in strictly read-only fast-path (named argv-validated profiles only; runs AFTER
+        # hardline, approvals.deny, hardline_scan_incomplete, and _command_findings all pass).
+        if not unread and not findings and _command_matches_button_only_readonly_allowlist(command, workdir=workdir):
+            return _allowlisted(command)
+        # Forged-text-DM protection: every other terminal execution requires an explicit one-shot
+        # button tap (no generic allowlist, no session/always reuse, no smart auto-approve).
         if not findings:
             platform = approval_context._get_session_platform() or "gateway"
             findings = [("button_required:terminal",

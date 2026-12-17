@@ -658,10 +658,12 @@ def build_exec_approval_card(
     elif summary.repo_label:
         overview_lines.append(f"<b>Repo:</b> <code>{_escape(summary.repo_label)}</code>")
 
-    overview_lines.append(f"<b>Action:</b> {_escape(summary.intent)}")
-
-    if summary.llm_gloss:
-        overview_lines.append(f"<b>Details:</b> {_escape(summary.llm_gloss)}")
+    if summary.llm_gloss and summary.intent.startswith("Execute inline script"):
+        overview_lines.append(f"<b>Action:</b> {_escape(summary.llm_gloss)}")
+    else:
+        overview_lines.append(f"<b>Action:</b> {_escape(summary.intent)}")
+        if summary.llm_gloss:
+            overview_lines.append(f"<b>Details:</b> {_escape(summary.llm_gloss)}")
 
     if summary.touched_files and len(summary.touched_files) > 0 and summary.char_count > _INLINE_COMMAND_MAX_CHARS:
         files_html = ", ".join(f"<code>{_escape(f)}</code>" for f in summary.touched_files)
@@ -770,9 +772,10 @@ def build_settled_exec_approval_card(
     repo_label: str = "",
     workdir_display: str = "",
     intent: str = "",
+    llm_gloss: str = "",
     detail_note: str = "",
 ) -> dict[str, Any]:
-    """Build a button-free Cards v2 HTML card for approved, denied, or timed-out prompts."""
+    """Build a compact, button-free Cards v2 HTML card for approved, denied, or timed-out prompts."""
     color_map = {
         "approved": _SUCCESS_TEXT_HEX,
         "denied": _DANGER_TEXT_HEX,
@@ -780,22 +783,31 @@ def build_settled_exec_approval_card(
         "expired": _MUTED_TEXT_HEX,
     }
     badge_color = color_map.get(status, _MUTED_TEXT_HEX)
-    lines: list[str] = []
-    if detail_note:
-        lines.append(f'<font color="{badge_color}"><b>{_escape(detail_note)}</b></font>')
-    if repo_label and workdir_display:
-        lines.append(
-            f"<b>Repo / Dir:</b> {_escape(repo_label)} (<code>{_escape(workdir_display)}</code>)"
-        )
+    action_text = (llm_gloss or intent or "").strip()
+    parts: list[str] = []
+    if repo_label:
+        parts.append(f"<b>{_escape(repo_label)}</b>")
     elif workdir_display:
-        lines.append(f"<b>Dir:</b> <code>{_escape(workdir_display)}</code>")
-    elif repo_label:
-        lines.append(f"<b>Repo:</b> <code>{_escape(repo_label)}</code>")
-    if intent:
-        lines.append(f"<b>Action:</b> {_escape(intent)}")
+        parts.append(f"<code>{_escape(workdir_display)}</code>")
+    if action_text:
+        parts.append(_escape(action_text))
+    summary_line = " · ".join(parts)
+
+    meta_parts: list[str] = []
+    if detail_note:
+        meta_parts.append(f'<font color="{badge_color}"><b>{_escape(detail_note)}</b></font>')
     if actor:
-        lines.append(f"<b>By:</b> {_escape(actor)}")
-    if not lines:
+        meta_parts.append(f"<i>{_escape(actor)}</i>")
+    meta_line = " — ".join(meta_parts)
+
+    lines: list[str] = []
+    if summary_line and meta_line:
+        lines.append(f"{summary_line}<br>{meta_line}")
+    elif summary_line:
+        lines.append(summary_line)
+    elif meta_line:
+        lines.append(meta_line)
+    else:
         lines.append(_escape(title))
 
     header: dict[str, Any] = {"title": title[:120]}

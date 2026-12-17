@@ -426,6 +426,22 @@ def is_button_only_approval_platform(platform: str | None = None) -> bool:
     return bool(target) and target in get_require_button_platforms()
 
 
+def get_button_only_readonly_allowlist() -> frozenset[str]:
+    """Named strictly-read-only terminal command profiles allowed to auto-approve on
+    ``approvals.require_button_platforms`` (opt-in; empty by default).
+
+    Valid profile names are enforced fail-closed in :mod:`approval.floors` (no arbitrary
+    globs) and only run after hardline, ``approvals.deny``, scan-completeness, and
+    dangerous-pattern checks all pass cleanly.
+    """
+    raw = _get_approval_config().get("button_only_readonly_allowlist")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(str(p).strip().lower() for p in raw if str(p).strip())
+
+
 def _get_approval_mode() -> str:
     """Return 'manual', 'smart', or 'off' (a hosted-room policy overrides config).
 

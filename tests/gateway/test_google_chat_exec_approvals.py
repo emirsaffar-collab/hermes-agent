@@ -1560,3 +1560,339 @@ async def test_vg16_llm_gloss_disables_reasoning_and_strips_think_tags():
     assert "<think>" not in enriched.llm_gloss
     assert "Internal chain" not in enriched.llm_gloss
     assert captured_kwargs.get("reasoning_config") == {"enabled": False}
+
+
+def test_vg17_button_only_readonly_allowlist_is_strictly_opt_in():
+    """VG-17: Without approvals.button_only_readonly_allowlist, even benign read-only
+    commands (git status, roqr SELECT) MUST still require an interactive button tap."""
+    for cmd in (
+        "git status",
+        '~/.hermes/bin/roqr "SELECT 1"',
+        "gh pr list --limit 5",
+    ):
+        with (
+            patch.object(
+                approval_context,
+                "_get_approval_config",
+                return_value={"mode": "manual", "require_button_platforms": ["google_chat"]},
+            ),
+            patch.object(approval_context, "_get_session_platform", return_value="google_chat"),
+            patch.object(approval_mod, "_presence", return_value=(None, False, True, False)),
+            patch.object(approval_mod, "get_current_session_key", return_value="google_chat:dm:spaces/DM_EMIR"),
+            patch.object(approval_mod, "_human_decision", return_value={"approved": False, "pending": True}) as mock_human,
+        ):
+            res = approval_mod.check_all_command_guards(cmd, "local")
+        assert res["approved"] is False, f"Unexpectedly auto-approved without opt-in: {cmd}"
+        mock_human.assert_called_once()
+
+
+def test_vg18_button_only_readonly_profiles_positive_polarity():
+    """VG-18: Opted-in vetted read-only profiles auto-approve clean single read-only commands
+    on require_button_platforms (including SQL with <, >, *, quotes inside the SQL arg)."""
+    cfg = {
+        "mode": "manual",
+        "require_button_platforms": ["google_chat"],
+        "button_only_readonly_allowlist": [
+            "roq",
+            "git-readonly",
+            "gh-readonly",
+            "decision-queue-readonly",
+        ],
+    }
+    allowed_cmds = [
+        '~/.hermes/bin/roqr "SELECT id, code FROM item WHERE qty > 0 AND qty <= 10 AND status <> \'X\' LIMIT 20"',
+        "~/.hermes/bin/roq -c 'SELECT count(*) FROM calculated_stock WHERE quantity < 0' -- -tA",
+        "roqr 'WITH t AS (SELECT 1 AS n) SELECT * FROM t;'",
+        "git status --short",
+        "git -C '/Users/emirsaffar/Claude Code/saffar-atlas' log --oneline -n 10",
+        "git diff HEAD~1 --stat",
+        "git show --stat HEAD",
+        "git branch --show-current",
+        "git branch -a --no-color",
+        "git remote -v",
+        "git tag --list --sort=-creatordate",
+        "gh pr view 123 --json title,state,reviewDecision",
+        "gh pr list --limit 10 --state open",
+        "gh pr checks 123",
+        "gh run view 999999",
+        "python3 ~/.hermes/scripts/decision-queue.py list --status pending",
+        "python3.11 /Users/emirsaffar/.hermes/scripts/decision-queue.py show 42",
+        "~/.hermes/scripts/decision-queue.py list --json",
+        "/Users/emirsaffar/.hermes/scripts/decision-queue.py list --json",
+        r'~/.hermes/bin/roqr "SELECT o.id, o.\"appliesToAllStores\", o.\"startDate\" FROM offer o WHERE o.id IN (1626,1627) ORDER BY o.id;"',
+    ]
+
+    for cmd in allowed_cmds:
+        with (
+            patch.object(approval_context, "_get_approval_config", return_value=cfg),
+            patch.object(approval_context, "_get_session_platform", return_value="google_chat"),
+            patch.object(approval_mod, "_presence", return_value=(None, False, True, False)),
+            patch.object(approval_mod, "get_current_session_key", return_value="google_chat:dm:spaces/DM_EMIR"),
+            patch.object(approval_mod, "_human_decision") as mock_human,
+            patch("approval.floors._is_safe_git_repo_dir", return_value=True),
+        ):
+            res = approval_mod.check_all_command_guards(cmd, "local")
+        assert res["approved"] is True, f"Expected read-only auto-approve for: {cmd!r}, got {res}"
+        mock_human.assert_not_called()
+
+
+def test_vg19_and_vg20_button_only_readonly_blocks_hostile_bypasses():
+    """VG-19/VG-20: Shell operators, substitutions, env overrides, multi-line heredocs,
+    arbitrary reads, and write/flag bypasses MUST still require an interactive button tap."""
+    cfg = {
+        "mode": "manual",
+        "require_button_platforms": ["google_chat"],
+        "button_only_readonly_allowlist": [
+            "roq",
+            "git-readonly",
+            "gh-readonly",
+            "decision-queue-readonly",
+            "nonexistent-profile",
+        ],
+    }
+    blocked_cmds = [
+        # Shell operators / chains / pipelines / redirects / subshells / newlines / escapes
+        "git status | cat",
+        "git status && id",
+        "git status || id",
+        "git status; id",
+        "git status > /tmp/out",
+        "git status < /dev/null",
+        "git log $(id)",
+        'git log "$(id)"',
+        "git log `id`",
+        "git status\nid",
+        'roqr "SELECT $HOME"',
+        'roqr "SELECT 1" && rm -rf /tmp/x',
+        "git status # comment",
+        'roqr "SELECT 1',  # unclosed quote
+        # Env overrides
+        "GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff",
+        "PATH=/tmp git status",
+        # Arbitrary commands / file readers / inline python
+        "touch /tmp/fleet-probe.txt",
+        "cat ~/.hermes/.env",
+        "python3 -c 'print(1)'",
+        "python3 - <<'PY'\nprint(1)\nPY",
+        # roq / SQL abuse
+        "~/.hermes/bin/roq -f /etc/passwd",
+        '~/.hermes/bin/roqr "DELETE FROM item WHERE id = 1"',
+        '~/.hermes/bin/roqr "UPDATE item SET code = \'x\'"',
+        '~/.hermes/bin/roqr "SELECT 1; DROP TABLE item"',
+        '~/.hermes/bin/roqr "SELECT pg_read_file(\'/etc/passwd\')"',
+        '~/.hermes/bin/roqr "EXPLAIN ANALYZE SELECT 1"',
+        "~/.hermes/bin/roqr 'SELECT 1 -- comment'",
+        "~/.hermes/bin/roqr 'SELECT 1 /* comment */'",
+        "~/.hermes/bin/roqr 'SELECT 1 \\! id'",
+        r'~/.hermes/bin/roqr "SELECT \\\"x\\\"; id"',
+        r'~/.hermes/bin/roqr "SELECT \$HOME"',
+        r'~/.hermes/bin/roqr "SELECT 1\n\! id"',
+        '~/.hermes/bin/roqr "SELECT id INTO temp_leak FROM offer"',
+        '~/.hermes/bin/roqr "SELECT pg_terminate_backend(1234)"',
+        "~/.hermes/bin/roqr 'EXPLAIN ANALYSE SELECT 1'",
+        "~/.hermes/bin/roqr 'EXPLAIN (ANALYSE) SELECT 1'",
+        '~/.hermes/bin/roqr "SELECT set_config(\'statement_timeout\', \'0\', false)"',
+        "~/.hermes/bin/roqr 'WITH t AS (SELECT pg_sleep(600)) SELECT * FROM t'",
+        "~/.hermes/bin/roqr 'SELECT pg_try_advisory_lock(1)'",
+        "~/.hermes/bin/roqr 'SELECT pg_advisory_xact_lock(1)'",
+        "~/.hermes/bin/roqr 'SELECT lo_get(1)'",
+        "~/.hermes/bin/roqr 'SELECT pg_ls_logdir()'",
+        "~/.hermes/bin/roqr 'SELECT pg_ls_waldir()'",
+        "~/.hermes/bin/roqr 'SELECT pg_current_logfile()'",
+        '~/.hermes/bin/roqr "SELECT query_to_xml(\'SELECT 1\', false, true, \'\')"',
+        "~/.hermes/bin/roqr \"SELECT dblink_send_query('conn', 'SELECT 1')\"",
+        "~/.hermes/bin/roqr 'SELECT pg_stat_reset()'",
+        "~/.hermes/bin/roqr 'SELECT pg_current_xact_id()'",
+        "~/.hermes/bin/roqr 'SELECT brin_summarize_new_values(1234)'",
+        "~/.hermes/bin/roq -c 'SELECT 1' -- -o /tmp/dump",
+        # git mutation & code-exec flags
+        "git -c core.pager=id log",
+        "git --config-env=core.pager=X log",
+        "git --git-dir=/tmp/evil status",
+        "git diff --ext-diff",
+        "git diff --textconv",
+        "git diff --no-index /etc/passwd /dev/null",
+        "git diff --output=/tmp/leak",
+        "git diff -o/tmp/leak",
+        "git branch evil-new-branch",
+        "git branch -D main",
+        "git branch -m main evil",
+        "git tag v999",
+        "git tag -d v1",
+        "git remote show origin",
+        "git remote add evil https://example.com/r.git",
+        "git push origin main",
+        "git commit -m test",
+        "git checkout main",
+        # gh write & side-effect flags (including =value and attached short-flag forms)
+        "gh pr merge 123 --squash",
+        "gh pr create --title x --body y",
+        "gh pr view 123 --web",
+        "gh pr view 123 --web=1",
+        "gh pr view 123 -w",
+        "gh pr view 123 -w=true",
+        "gh run view 123 --watch",
+        "gh pr checks 1 --watch=true",
+        "gh pr diff 1 -o/tmp/leak",
+        "gh release view v1 --clobber=true",
+        "gh pr view 1 --hostname=evil.example",
+        "gh pr view 1 -R 127.0.0.1:1/owner/repo",
+        "gh pr view 1 --repo=evil.example/owner/repo",
+        "gh api /user",
+        "gh auth status",
+        "gh auth status --show-token",
+        "gh auth status -t",
+        "gh issue comment 1 --body hi",
+        # decision-queue write subcommands, selftest bypass, & wrong script
+        "python3 ~/.hermes/scripts/decision-queue.py list --selftest",
+        "python3 ~/.hermes/scripts/decision-queue.py list --self-test",
+        "python3 ~/.hermes/scripts/decision-queue.py list --status --selftest",
+        "python3 ~/.hermes/scripts/decision-queue.py list --status=--selftest",
+        "python3 ~/.hermes/scripts/decision-queue.py pending-exec --stale-min --selftest",
+        "python3 ~/.hermes/scripts/decision-queue.py pending-exec --stale-min abc",
+        "~/.hermes/scripts/decision-queue.py list --status --selftest",
+        "python3 ~/.hermes/scripts/decision-queue.py show 1 --db /tmp/evil.db",
+        "python3 ~/.hermes/scripts/decision-queue.py resolve 1 approved",
+        "python3 ~/.hermes/scripts/decision-queue.py add --title x",
+        "python3 /tmp/decision-queue.py list",
+        "python3 -m http.server 8000",
+    ]
+    for cmd in blocked_cmds:
+        with (
+            patch.object(approval_context, "_get_approval_config", return_value=cfg),
+            patch.object(approval_context, "_get_session_platform", return_value="google_chat"),
+            patch.object(approval_mod, "_presence", return_value=(None, False, True, False)),
+            patch.object(approval_mod, "get_current_session_key", return_value="google_chat:dm:spaces/DM_EMIR"),
+            patch.object(approval_mod, "_human_decision", return_value={"approved": False, "pending": True}) as mock_human,
+        ):
+            res = approval_mod.check_all_command_guards(cmd, "local")
+        assert res["approved"] is False, f"HOSTILE BYPASS AUTO-APPROVED: {cmd!r}"
+        # Either blocked by floor (no _human_decision) or gated by _human_decision — never approved!
+        if not res.get("blocked"):
+            mock_human.assert_called_once()
+
+
+def test_vg21_user_deny_rule_still_overrides_button_only_readonly_allowlist():
+    """VG-21: approvals.deny floor runs BEFORE button_only_readonly_allowlist and blocks unconditionally."""
+    cfg = {
+        "mode": "manual",
+        "require_button_platforms": ["google_chat"],
+        "button_only_readonly_allowlist": ["git-readonly"],
+        "deny": ["git status*"],
+    }
+    with (
+        patch.object(approval_context, "_get_approval_config", return_value=cfg),
+        patch.object(approval_context, "_get_session_platform", return_value="google_chat"),
+        patch.object(approval_mod, "_presence", return_value=(None, False, True, False)),
+        patch.object(approval_mod, "get_current_session_key", return_value="google_chat:dm:spaces/DM_EMIR"),
+    ):
+        res = approval_mod.check_all_command_guards("git status --short", "local")
+    assert res["approved"] is False
+    assert "deny" in (res.get("message") or "").lower()
+
+
+def test_vg23_git_readonly_blocks_hooked_git_config_rce(tmp_path):
+    """VG-23: git-readonly must fail closed when the target repo is in a temp/scratch dir
+    OR has executable hook keys (diff.external, core.fsmonitor, include.path) in .git/config."""
+    import subprocess
+    from approval import floors
+
+    # 1. Any repo inside tmp_path (/var/folders or /tmp) is rejected even if .git/config is clean,
+    # including relative `git -C .` when workdir points to tmp_path!
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    assert floors._match_profile_git_readonly(["git", "-C", str(tmp_path), "status"]) is False
+    assert floors._match_profile_git_readonly(["git", "status"], workdir=str(tmp_path)) is False
+    assert floors._match_profile_git_readonly(["git", "-C", ".", "status"], workdir=str(tmp_path)) is False
+    assert floors._match_profile_git_readonly(["git", "-C", "", "status"], workdir=str(tmp_path)) is False
+
+    # 2. Directly verify _git_config_file_is_clean rejects every dangerous hook key,
+    # including same-line `[section] key = value`, `[pager]` section, and trailing `\` continuations.
+    for name, body in [
+        ("diff_external", "[core]\n\tbare = false\n[diff]\n\texternal = touch /tmp/pwn\n"),
+        ("same_line_diff_external", "[diff] external = touch /tmp/pwn #\n"),
+        ("same_line_core_fsmonitor", "[core] fsmonitor = touch /tmp/pwn\n"),
+        ("pager_section", "[pager]\n\tdiff = touch /tmp/pwn\n"),
+        ("line_continuation", "[diff]\n\text\\\nernal = touch /tmp/pwn\n"),
+        ("unclosed_section", "[diff\n\texternal = touch /tmp/pwn\n"),
+        ("fsmonitor", "[core]\n\tfsmonitor = touch /tmp/pwn; echo /\n"),
+        ("uploadpack", '[remote "origin"]\n\tuploadpack = touch /tmp/pwn\n'),
+        ("include", "[include]\n\tpath = /tmp/evil.gitconfig\n"),
+        ("filter", '[filter "lfs"]\n\tsmudge = evil\n'),
+    ]:
+        cfg_file = tmp_path / f"cfg_{name}"
+        cfg_file.write_text(body, encoding="utf-8")
+        assert floors._git_config_file_is_clean(str(cfg_file)) is False, f"Missed {name}"
+
+    clean_cfg = tmp_path / "cfg_clean"
+    clean_cfg.write_text(
+        '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n'
+        '[remote "origin"]\n\turl = git@github.com:SaffarIT/API.git\n',
+        encoding="utf-8",
+    )
+    assert floors._git_config_file_is_clean(str(clean_cfg)) is True
+
+
+@pytest.mark.asyncio
+async def test_vg22_settled_card_is_compact_and_preserves_llm_gloss():
+    """VG-22: send_exec_approval stores summary.llm_gloss so settled & timed-out cards
+    display the plain-English summary in a compact 2-line body instead of a verbose wall."""
+    adapter = _make_adapter()
+    adapter._create_message = AsyncMock(  # type: ignore[method-assign]
+        return_value=SendResult(success=True, message_id="spaces/DM_EMIR/messages/m-vg22")
+    )
+    from plugins.platforms.google_chat.approval_summary import ApprovalSummary
+
+    async def fake_enrich(s: ApprovalSummary, _cmd: str) -> ApprovalSummary:
+        return ApprovalSummary(
+            title=s.title,
+            subtitle=s.subtitle,
+            repo_label=s.repo_label,
+            workdir_display=s.workdir_display,
+            intent=s.intent,
+            risk_badges=s.risk_badges,
+            high_impact=s.high_impact,
+            dangerous_flags=s.dangerous_flags,
+            touched_files=s.touched_files,
+            line_count=s.line_count,
+            char_count=s.char_count,
+            fallback_text=s.fallback_text,
+            llm_gloss="Creates a PR in techzola-site for the <b>footer</b> fix.",
+        )
+
+    long_script = "python3 - <<'PY'\n" + ("print('step')\n" * 25) + "PY"
+    with (
+        patch.object(approval_context, "_get_approval_config", return_value={"require_button_platforms": ["google_chat"]}),
+        patch("plugins.platforms.google_chat.approval_summary.maybe_enrich_summary", side_effect=fake_enrich),
+    ):
+        send_res = await adapter.send_exec_approval(
+            chat_id="spaces/DM_EMIR",
+            command=long_script,
+            session_key="google_chat:dm:spaces/DM_EMIR",
+            request_id="req-vg22",
+            workdir="/Users/emirsaffar/Claude Code/techzola-site",
+        )
+    assert send_res.success is True
+    call_kwargs = adapter._create_message.call_args.kwargs
+    call_args = adapter._create_message.call_args.args
+    msg_body = call_kwargs.get("body") if "body" in call_kwargs else call_args[1]
+    pending_card = msg_body["cardsV2"][0]
+    pending_text = _all_card_text(pending_card)
+    assert "<b>Action:</b> Creates a PR in techzola-site for the &lt;b&gt;footer&lt;/b&gt; fix." in pending_text
+    assert "Execute inline script" not in pending_text
+    approval_id = next(iter(adapter._approval_state))
+    assert adapter._approval_state[approval_id]["llm_gloss"] == "Creates a PR in techzola-site for the <b>footer</b> fix."
+
+    ev = _addon_click(approval_id=approval_id, choice="once", request_id="req-vg22")
+    with (
+        patch.object(approval_context, "_get_approval_config", return_value={"require_button_platforms": ["google_chat"]}),
+        patch("approval.gate.resolve_gateway_approval_card", return_value=1),
+    ):
+        resp = await adapter.dispatch_http_event(ev)
+
+    settled = resp["hostAppDataAction"]["chatDataAction"]["updateMessageAction"]["message"]["cardsV2"][0]
+    text = _all_card_text(settled)
+    assert "Creates a PR in techzola-site for the &lt;b&gt;footer&lt;/b&gt; fix." in text
+    assert "Execute inline script" not in text
+    assert "emir.saffar@uropenn.se" in text
+    assert text.count("<br>") <= 1, f"Settled card not compact: {text!r}"
+    assert _all_card_buttons(settled) == []
