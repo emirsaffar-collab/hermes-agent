@@ -72,6 +72,17 @@ _google_id_token_request: Any = None
 _google_id_token_request_lock = threading.Lock()
 
 
+def _gchat_jwks_timeout_s() -> Optional[float]:
+    raw = os.environ.get("HERMES_GCHAT_JWKS_TIMEOUT_S", "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
 class _CachedGoogleAuthRequest:
     """Caches successful GET responses (Google cert fetches) for ``ttl_seconds``."""
 
@@ -80,6 +91,9 @@ class _CachedGoogleAuthRequest:
         self._cache: dict[tuple[str, str], tuple[float, Any]] = {}
 
     def __call__(self, url: str, method: str = "GET", **kwargs: Any) -> Any:
+        timeout_s = _gchat_jwks_timeout_s()
+        if timeout_s is not None:
+            kwargs.setdefault("timeout", timeout_s)
         cache_key = (method.upper(), url)
         if cache_key[0] != "GET":
             return self._request(url=url, method=method, **kwargs)

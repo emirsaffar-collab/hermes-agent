@@ -201,14 +201,25 @@ class GatewayConfigLoadersMixin:
         return _get_channel_override(config, platform, chat_id, thread_id=thread_id, parent_id=parent_id)
 
     def _idle_compact_after_for_source(self, source: SessionSource, user_config: dict) -> int:
-        """``compression.idle_compact_after_seconds`` for *source*'s chat: the first ``channel_overrides``
-        entry along chat -> thread -> parent that sets it (0 = off in that channel), else the global
-        value from the turn's *user_config*. A channel policy, so it outlives ``/new``."""
+        """``compression.idle_compact_after_seconds`` for *source*'s chat:
+        1. ``channel_overrides`` entry along chat -> thread -> parent (0 = off in that channel)
+        2. ``compression.platform_idle_compact_after_seconds.<platform>`` (e.g. ``local: 14400``)
+        3. global ``compression.idle_compact_after_seconds`` from *user_config* (0 = disabled).
+        A channel/platform policy, so it outlives ``/new``."""
         override = self._channel_override(source.platform, source.chat_id or "", source.thread_id,
                                           source.parent_chat_id, source)
         value = getattr(override, "idle_compact_after_seconds", None)
         if value is not None:
             return value
+        platform_map = cfg_get(user_config or {}, "compression", "platform_idle_compact_after_seconds", default=None)
+        if isinstance(platform_map, dict):
+            plat_key = getattr(getattr(source, "platform", None), "value", None) or str(getattr(source, "platform", "") or "")
+            plat_val = platform_map.get(plat_key.lower())
+            if plat_val is not None and not isinstance(plat_val, bool):
+                try:
+                    return max(0, int(plat_val))
+                except (TypeError, ValueError):
+                    pass
         configured = cfg_get(user_config or {}, "compression", "idle_compact_after_seconds", default=0)
         try:
             return max(0, int(configured or 0))

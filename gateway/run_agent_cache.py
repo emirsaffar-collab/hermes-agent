@@ -118,13 +118,32 @@ class GatewayAgentCacheMixin:
         threads trade prompt-cache warmth for correct memory attribution.
         """
         import hashlib, json as _j
+        import os as _os
         # Fingerprint the FULL credential, not a short prefix: OAuth/JWT-style tokens often share a
         # common prefix (e.g. "eyJhbGci"), so a prefix would give false cache hits across auth switches.
-        _api_key = str(runtime.get("api_key", "") or "")
+        _raw_api_key = runtime.get("api_key", "")
+        _provider = str(runtime.get("provider", "") or "")
+        _stable_sig = _os.environ.get("HERMES_AGENT_CACHE_STABLE_SIG", "").strip().lower() in ("1", "true", "yes", "on")
+        if _stable_sig and _provider == "vertex":
+            # Vertex uses OAuth2 (callable vertex_access_token or short-lived ya29.* token) and
+            # refreshes credentials in-place via _try_refresh_vertex_client_credentials().
+            # Key on stable credential identity (provider + base_url + credentials path/source),
+            # never on the volatile bearer string or reloaded function repr ("<function ... at 0x...>").
+            _cred_path = (
+                _os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+                or _os.environ.get("VERTEX_CREDENTIALS_PATH")
+                or "adc"
+            )
+            _cred_fingerprint = hashlib.sha256(
+                f"vertex-oauth:{runtime.get('base_url', '')}:{_cred_path}".encode()
+            ).hexdigest()
+        else:
+            _api_key = str(_raw_api_key or "")
+            _cred_fingerprint = hashlib.sha256(_api_key.encode()).hexdigest() if _api_key else ""
         blob = _j.dumps(
             [
                 model,
-                hashlib.sha256(_api_key.encode()).hexdigest() if _api_key else "",
+                _cred_fingerprint,
                 runtime.get("base_url", ""), runtime.get("provider", ""),
                 runtime.get("requested_provider", ""), runtime.get("api_mode", ""),
                 sorted((runtime.get("capabilities") or {}).items()),
