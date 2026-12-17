@@ -168,12 +168,21 @@ class _BotState:
     @staticmethod
     def clean_speaker_label(speaker: str) -> str:
         spk = (speaker or "").strip()
-        spk = re.sub(
-            r"\s+(?:och\s+\d+\s+till|and\s+\d+\s+more|\((?:presentation|presenterar|presenting)\))\s*$",
-            "",
-            spk,
-            flags=re.IGNORECASE,
-        ).strip()
+        # Drop pure overflow labels like "och 2 till" / "and 3 more" / "+4"
+        if re.fullmatch(r"(?:(?:och|and)\s+\d+\s+(?:till|more|andra|others)|\+\s*\d+)", spk, flags=re.IGNORECASE):
+            return ""
+        # Strip Google Meet / Teams spotlight, screen-share & overflow suffixes repeatedly
+        # so combined suffixes (e.g. "Emir Saffar (presentation) på huvudskärmen") normalize cleanly.
+        for _ in range(3):
+            cleaned = re.sub(
+                r"(?:\s+(?:på\s+(?:huvud)?skärmen|on\s+(?:the\s+)?main\s+screen|pinned\s+to\s+(?:your\s+)?screen|och\s+\d+\s+till|and\s+\d+\s+(?:more|others)|presenterar|is\s+presenting|delar\s+sin\s+skärm)|\s*\((?:presentation|presenterar|presenting|skärmdelning|unverified|guest|gäst|external|extern|organizer|organisatör)\))\s*$",
+                "",
+                spk,
+                flags=re.IGNORECASE,
+            ).strip()
+            if cleaned == spk:
+                break
+            spk = cleaned
         return spk
 
     def record_dom_participant(self, participant: str) -> None:
@@ -1092,7 +1101,8 @@ class _RtcTranscriber:
                 else [(0, total_samples)]
             )
             segs = []
-            det_lang = lang_env
+            is_auto_lang = (not lang_env) or (lang_env == "auto") or lang_env.startswith("auto_")
+            det_lang = "sv" if is_auto_lang else lang_env
             det_prob = 0.98
             no_speech_p = 0.0
             comp_ratio = 1.0
@@ -1108,7 +1118,7 @@ class _RtcTranscriber:
                     axis=-2,
                 ).astype(mx.float16)
                 audio_features = m.encoder(mel[None])
-                if not lang_env or lang_env == "auto":
+                if is_auto_lang:
                     tok = get_tokenizer(
                         m.is_multilingual,
                         num_languages=m.num_languages,
@@ -1485,7 +1495,9 @@ class _RtcTranscriber:
                     model = self._whisper()
             if not use_mlx_dynamic:
                 assert model is not None
-                fw_lang = None if lang_env == "auto" else lang_env
+                # Normalize auto / auto_sv_en / auto_* to None so faster_whisper runs language detection
+                # instead of crashing with ValueError: 'auto_sv_en' is not a valid language code.
+                fw_lang = None if (not lang_env or lang_env == "auto" or lang_env.startswith("auto_")) else lang_env
                 with self._whisper_lock:
                     segs_iter, _info = model.transcribe(
                         tail,
@@ -1635,10 +1647,15 @@ _CAPTION_OBSERVER_JS = r"""
   window.__hermesSpeakerQueue = [];
   window.__hermesCleanSpeakerName = (raw) => {
     let s = (raw || '').replace(/\s+/g, ' ').trim();
-    s = s.replace(/\s+(?:och|and|\+)\s+\d+\s+(?:till|more|andra|others)\b.*$/i, '').trim();
-    s = s.replace(/\s*\((?:presentation|presenterar|presenting|skärmdelning|unverified|guest|gäst|external|extern|organizer|organisatör)\)\s*$/i, '').trim();
-    s = s.replace(/\s*,\s*(?:muted|unmuted|ljud av|mikrofon av|speaking|pratar|talar)\s*$/i, '').trim();
-    s = s.replace(/\s+(?:presenterar|is presenting|delar sin skärm)\s*$/i, '').trim();
+    if (/^(?:(?:och|and)\s+\d+\s+(?:till|more|andra|others)|\+\s*\d+)$/i.test(s)) return '';
+    for (let i = 0; i < 3; i++) {
+      const prev = s;
+      s = s.replace(/\s+(?:och|and|\+)\s+\d+\s+(?:till|more|andra|others)\b.*$/i, '').trim();
+      s = s.replace(/\s*\((?:presentation|presenterar|presenting|skärmdelning|unverified|guest|gäst|external|extern|organizer|organisatör)\)\s*$/i, '').trim();
+      s = s.replace(/\s*,\s*(?:muted|unmuted|ljud av|mikrofon av|speaking|pratar|talar)\s*$/i, '').trim();
+      s = s.replace(/\s+(?:p[åa]\s+(?:huvud)?sk[äa]rmen|on\s+(?:the\s+)?main\s+screen|pinned\s+to\s+(?:your\s+)?screen|presenterar|is presenting|delar sin sk[äa]rm)\s*$/i, '').trim();
+      if (s === prev) break;
+    }
     return s;
   };
   window.__hermesExtractTileName = (t) => {
