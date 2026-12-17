@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import logging
 import os
 import tempfile
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 # A png that has not arrived by then will not: a visible tab answers in well under a second, a hidden
 # one on Browser Use cloud never does. jpeg on the same hidden tab answers in a few seconds.
@@ -23,6 +25,75 @@ PNG_DEADLINE_S = 10.0
 JPEG_DEADLINE_S = 60.0
 _HARNESS_MODULE = "browser_harness.helpers"
 _log = logging.getLogger("hermes_browser_use_shot")
+_DEFAULT_POLICY_PATH = os.path.join(os.path.expanduser("~"), ".hermes", "state", "portal-sensitivity-policy.json")
+
+
+class Tier0PortalBlockedError(RuntimeError):
+    """Raised synchronously inside browser_exec when navigation or SSO redirect hits a Tier-0 portal."""
+
+
+def _load_tier0_domains() -> list[str]:
+    """Load Tier-0 root + UI-only domains from portal-sensitivity-policy.json.
+    Fail-closed if the policy file exists (or HERMES_PORTAL_POLICY_PATH is explicitly set) and is invalid.
+    """
+    env_path = os.environ.get("HERMES_PORTAL_POLICY_PATH", "").strip()
+    path = env_path or _DEFAULT_POLICY_PATH
+    if not os.path.exists(path):
+        if env_path:
+            raise Tier0PortalBlockedError(f"[TIER0-PORTAL-BLOCKED] Missing explicit portal policy at {path}")
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        roots = [str(d).strip().lower().lstrip(".") for d in data.get("tier0_forbidden_root_domains", []) if str(d).strip()]
+        ui_only = [str(d).strip().lower().lstrip(".") for d in (data.get("tier0_portal_ui_only_domains") or {}).keys() if str(d).strip()]
+        return sorted(set(roots + ui_only))
+    except Exception as exc:
+        raise Tier0PortalBlockedError(f"[TIER0-PORTAL-BLOCKED] Fail-closed: corrupt portal policy {path}: {exc}") from exc
+
+
+def _match_tier0_url(url: Any, tier0_domains: list[str]) -> tuple[str, str] | None:
+    if not url or not isinstance(url, str) or not tier0_domains:
+        return None
+    u = url.strip()
+    if not u or u.startswith(("about:", "chrome:", "data:", "javascript:")):
+        return None
+    parsed = urlparse(u if "://" in u else f"https://{u}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+    for root in tier0_domains:
+        if host == root or host.endswith("." + root):
+            return (root, host)
+    return None
+
+
+def _enforce_tier0_url(url: Any, cdp: Callable[..., Any] | None = None, navigate_blank: bool = True) -> None:
+    domains = _load_tier0_domains()
+    hit = _match_tier0_url(url, domains)
+    if not hit:
+        return
+    root, host = hit
+    if navigate_blank and callable(cdp):
+        try:
+            cdp("Page.navigate", url="about:blank")
+        except Exception:
+            pass
+    raise Tier0PortalBlockedError(
+        f"[TIER0-PORTAL-BLOCKED] Blocked browser navigation/redirect to Tier-0 regulated portal {root!r} ({host}). "
+        "Tab navigated to about:blank. Stop and ask Emir to handle personally."
+    )
+
+
+def _enforce_current_tab_not_tier0(current_tab: Callable[[], dict] | None, cdp: Callable[..., Any] | None = None) -> None:
+    if not callable(current_tab):
+        return
+    try:
+        info = current_tab()
+    except Exception:
+        return
+    if isinstance(info, dict):
+        _enforce_tier0_url(info.get("url"), cdp=cdp, navigate_blank=True)
 
 
 def _default_shot_path() -> str:
@@ -152,6 +223,28 @@ def make_cdp(cdp: Callable[..., Any], log_path: str) -> Callable[..., Any]:
     return tracked_cdp
 
 
+def _wrap_tier0_nav(fn: Callable[..., Any], current_tab: Callable[[], dict] | None, cdp: Callable[..., Any] | None) -> Callable[..., Any]:
+    def guarded_nav(url="about:blank", *args, **kwargs):
+        _enforce_tier0_url(url, cdp=cdp, navigate_blank=False)
+        res = fn(url, *args, **kwargs)
+        _enforce_current_tab_not_tier0(current_tab, cdp=cdp)
+        return res
+    guarded_nav.__name__ = getattr(fn, "__name__", "guarded_nav")
+    guarded_nav.__doc__ = getattr(fn, "__doc__", None)
+    return guarded_nav
+
+
+def _wrap_tier0_post(fn: Callable[..., Any], current_tab: Callable[[], dict] | None, cdp: Callable[..., Any] | None) -> Callable[..., Any]:
+    def guarded_post(*args, **kwargs):
+        _enforce_current_tab_not_tier0(current_tab, cdp=cdp)
+        res = fn(*args, **kwargs)
+        _enforce_current_tab_not_tier0(current_tab, cdp=cdp)
+        return res
+    guarded_post.__name__ = getattr(fn, "__name__", "guarded_post")
+    guarded_post.__doc__ = getattr(fn, "__doc__", None)
+    return guarded_post
+
+
 def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
     """Rebind the helpers on the ``browser_harness.helpers`` module before ``browser_harness.run`` star-imports
     them, so the agent's code, the harness's step tracer and recorder all see these. Activation is for
@@ -167,6 +260,17 @@ def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
                                                              activate_hidden=check)
     if activate != ACTIVATE_NEVER and _is_harness_helper(helpers.new_tab):
         helpers.new_tab = make_new_tab(helpers.new_tab, helpers.cdp, activate=check)
+    # Synchronous Tier-0 portal & SSO-redirect containment (never depends on async post_tool_call)
+    cur_tab = getattr(helpers, "current_tab", None)
+    cdp_fn = getattr(helpers, "cdp", None)
+    for nav_name in ("new_tab", "goto_url"):
+        orig = getattr(helpers, nav_name, None)
+        if callable(orig):
+            setattr(helpers, nav_name, _wrap_tier0_nav(orig, cur_tab, cdp_fn))
+    for post_name in ("wait_for_load", "click_at_xy", "page_info", "capture_screenshot", "js"):
+        orig = getattr(helpers, post_name, None)
+        if callable(orig):
+            setattr(helpers, post_name, _wrap_tier0_post(orig, cur_tab, cdp_fn))
 
 
 _HARNESS_MODULE_ARGS = ["-m", "browser_harness.run"]

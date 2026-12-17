@@ -50,6 +50,9 @@ _FAKE_TRANSPORT = textwrap.dedent("""\
             return {"targetId": "T2"}
         if method == "Target.attachToTarget":
             return {"sessionId": "S2"}
+        if method == "Page.navigate":
+            state["url"] = params.get("url", "about:blank")
+            return {}
         if method == "Page.captureScreenshot":
             if params.get("format") == "png" and state["hidden"]:
                 raise h._IPCResponseTimeout(f"{method} timed out after {_response_timeout:g}s")
@@ -58,7 +61,7 @@ _FAKE_TRANSPORT = textwrap.dedent("""\
 
     h.cdp = cdp
     h._send = lambda req: {}
-    h.current_tab = lambda: {"targetId": "T1", "target_id": "T1", "url": "about:blank", "title": ""}
+    h.current_tab = lambda: {"targetId": "T1", "target_id": "T1", "url": state.get("url", os.environ.get("FAKE_TAB_URL", "about:blank")), "title": ""}
     import browser_harness.admin as admin, browser_harness.telemetry as telemetry
     admin.ensure_daemon = admin.print_update_banner = lambda *a, **k: None
     admin.daemon_alive = lambda *a, **k: True
@@ -171,3 +174,93 @@ def test_autospawn_route_activates_only_when_the_harness_actually_reached_cloud(
     assert result.get("success") is True, result.get("stderr") or result
     activations = [c["targetId"] for c in calls if c["method"] == "Target.activateTarget"]
     assert activations == (["T1", "T2"] if daemon_kind == "cloud" else []), calls
+
+
+def test_tier0_direct_navigation_blocked_synchronously(run_exec, monkeypatch, tmp_path):
+    pol = tmp_path / "policy.json"
+    pol.write_text(json.dumps({
+        "tier0_forbidden_root_domains": ["soderbergpartners.se"],
+        "tier0_portal_ui_only_domains": {"fortnox.se": {"allowed_api_hosts": ["api.fortnox.se"]}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("HERMES_PORTAL_POLICY_PATH", str(pol))
+    result, _, calls = run_exec(True, code="new_tab('https://payroll.soderbergpartners.se/attest')")
+    assert result.get("success") is False, result
+    assert "TIER0-PORTAL-BLOCKED" in (result.get("stderr", "") + result.get("output", "") + result.get("error", "")), result
+    assert "Target.createTarget" not in [c["method"] for c in calls], calls
+
+
+def test_tier0_sync_install_unit(monkeypatch, tmp_path):
+    """Direct synchronous unit tests for Tier-0 navigation + SSO-redirect containment in browser_use_shot.install()."""
+    from tools import browser_use_shot as bus
+
+    pol = tmp_path / "pol.json"
+    pol.write_text(json.dumps({
+        "tier0_forbidden_root_domains": ["soderbergpartners.se", "heartpace.com"],
+        "tier0_portal_ui_only_domains": {"fortnox.se": {"allowed_api_hosts": ["api.fortnox.se"]}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("HERMES_PORTAL_POLICY_PATH", str(pol))
+
+    calls = []
+    tab_state = {"url": "https://myapplications.microsoft.com/"}
+
+    from types import SimpleNamespace
+    h = SimpleNamespace()
+
+    def fake_cdp(method, **kw):
+        calls.append((method, kw))
+        if method == "Page.navigate":
+            tab_state["url"] = kw.get("url", "about:blank")
+        return {}
+
+    def fake_new_tab(url="about:blank"):
+        calls.append(("new_tab", url))
+        tab_state["url"] = url
+        return {"url": url}
+
+    def fake_goto(url):
+        calls.append(("goto_url", url))
+        tab_state["url"] = url
+
+    def fake_click(x, y):
+        calls.append(("click", x, y))
+        tab_state["url"] = "https://payroll.soderbergpartners.se/attest/dec"
+
+    def fake_shot(path=None):
+        calls.append(("shot", path))
+        return "shot.png"
+
+    h.cdp = fake_cdp
+    h.current_tab = lambda: {"url": tab_state["url"]}
+    h.new_tab = fake_new_tab
+    h.goto_url = fake_goto
+    h.wait_for_load = lambda *a, **k: None
+    h.click_at_xy = fake_click
+    h.page_info = lambda: {"url": tab_state["url"]}
+    h.capture_screenshot = fake_shot
+    h.js = lambda expr: "ok"
+    bus.install(h)
+
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.new_tab("https://payroll.soderbergpartners.se/")
+    assert ("new_tab", "https://payroll.soderbergpartners.se/") not in calls
+
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.goto_url("https://apps.fortnox.se/fs/fs/login.php")
+
+    h.new_tab("https://myapplications.microsoft.com/")
+    assert tab_state["url"] == "https://myapplications.microsoft.com/"
+
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.click_at_xy(100, 200)
+    assert tab_state["url"] == "about:blank"
+    assert ("Page.navigate", {"url": "about:blank"}) in calls
+
+    tab_state["url"] = "https://app.heartpace.com/people"
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.capture_screenshot("/tmp/x.png")
+    assert ("shot", "/tmp/x.png") not in calls
+    assert tab_state["url"] == "about:blank"
+
+    pol.write_text("{broken", encoding="utf-8")
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.new_tab("https://example.com/")
