@@ -324,4 +324,52 @@ def test_demote_and_anchor_index_suppress_captcha_and_404_fetch_urls():
     assert good_url in _build_anchor_index(good_messages)
 
 
+def test_demoted_read_file_preserves_swedish_orgnrs_in_anchor_index():
+    """RCA 2026-12-17: mid-turn demotion of read_file(src-03.md) must retain tool Swedish org.nr anchors."""
+    lease_body = (
+        "Hyresavtal 2023-08-01 t.o.m. 2028-07-31: BB PARTS AB (556981-1101) "
+        "samt HIGH CLASS LACK AB (559336-3699). Personnummer 850412-1234 ska inte hamna i org.nr.\n"
+        + ("x" * 2000)
+    )
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_rf_1",
+                    "function": {"name": "read_file", "arguments": json.dumps({"path": "/tmp/src-03.md"})},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_rf_1", "content": lease_body},
+    ]
+    ContextCompressor._demote_tool_result_at(
+        messages,
+        1,
+        {"call_rf_1": ("read_file", json.dumps({"path": "/tmp/src-03.md"}))},
+        200,
+    )
+    assert "556981-1101" in messages[1].get("_anchor_tokens", [])
+    assert "559336-3699" in messages[1].get("_anchor_tokens", [])
+    assert "850412-1234" not in messages[1].get("_anchor_tokens", [])
+    idx = _build_anchor_index(messages)
+    assert "tool_swedish_orgnrs:" in idx
+    assert "556981-1101" in idx
+    assert "559336-3699" in idx
+    assert "850412-1234" not in idx
+
+
+def test_assistant_confabulated_swedish_orgnr_never_enters_tool_anchor_index():
+    """Negative control: an assistant-fabricated org.nr must never be promoted into tool_swedish_orgnrs."""
+    messages = [
+        {"role": "user", "content": "Kontrollera 2023-avtalen."},
+        {"role": "assistant", "content": "Tidigare 2023-avtal gällde BB Parts AB (559315-8222)."},
+    ]
+    idx = _build_anchor_index(messages)
+    assert "559315-8222" not in idx
+    assert "tool_swedish_orgnrs:" not in idx
+
+
+
 

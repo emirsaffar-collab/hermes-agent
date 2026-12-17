@@ -1457,11 +1457,15 @@ _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("errors", re.compile(r"\b(?:[A-Z][a-zA-Z]*Error|Exception|ENOSPC|EACCES|SIGKILL|Traceback)\b[^\n]{0,90}"), 40),
     ("handles", re.compile(r"(?:[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}|@[A-Za-z0-9._-]{3,30})\b", re.IGNORECASE), 40),
 ]
+_SWEDISH_ORGNR_ANCHOR_RE = re.compile(
+    r"(?<![\w/.-])(?:16)?(?:2[0-9]|3[0-9]|5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9])[2-9]\d{3}-\d{4}(?![\w/.-])"
+)
 _TOOL_FACT_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("file_states", re.compile(r"\b(?:lines=\d+\s+sha256=[0-9a-f]{8,64}|total_lines[\"']?\s*[:=]\s*\d+|bytes=\d+\s+lines=\d+)\b"), 25),
     ("net_anchors", re.compile(r"\b(?:10|100|172|192)\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:/\d{1,2})?\b"), 30),
     ("tool_rosters", re.compile(r"\b[a-z]{2,20}\.[a-z]{2,24}@(?:uropenn|techzola|2izii)\.[a-z]{2,6}\b", re.IGNORECASE), 35),
     ("tool_date_windows", re.compile(r"\b202\d-\d{2}-\d{2}\s*(?:\.\.|to|–|—)\s*202\d-\d{2}-\d{2}\b"), 20),
+    ("tool_swedish_orgnrs", _SWEDISH_ORGNR_ANCHOR_RE, 30),
 ]
 _ANCHOR_NOISE = frozenset({
     "@teknium", "@teknium1",  # session owner, in every transcript
@@ -1521,10 +1525,20 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
     if not text:
         return ""
+    def _tool_anchor_text(m: dict[str, Any]) -> str:
+        base = m.get("content", "") if isinstance(m.get("content"), str) else ""
+        toks = m.get("_anchor_tokens")
+        if toks:
+            base = (base + "\n" if base else "") + "\n".join(toks)
+        return base
+
     tool_text = "\n".join(
-        m.get("content", "")
-        for m in turns
-        if m.get("role") in ("tool", "function") and isinstance(m.get("content"), str)
+        t for t in (
+            _tool_anchor_text(m)
+            for m in turns
+            if m.get("role") in ("tool", "function")
+        )
+        if t
     )
     sections: list[str] = []
     used = 0
@@ -3847,6 +3861,7 @@ class ContextCompressor(
                     ),
                     15,
                 ),
+                (_SWEDISH_ORGNR_ANCHOR_RE, 20),
             ):
                 raw_tokens.extend(
                     list(
