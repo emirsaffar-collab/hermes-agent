@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from .method_ctx import bind_module
 from .methods_projects import _TREE_RPC_METHODS, _tree_pool
 
@@ -82,7 +84,25 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
             if normalized[1] in _CONNECTOR_RPC_METHODS and isinstance(owner, dict) and owner.get("type") == "session":
                 ctx.run(_capture_connector_rpc_owner, normalized[2])
 
+            enqueued_at = time.monotonic()
+            if normalized[1] in _TREE_RPC_METHODS:
+                pool, pool_name = _tree_pool, "tree"
+            else:
+                pool, pool_name = _select_rpc_pool(normalized[1], normalized[2])  # ty: ignore[unresolved-reference]
+
             def run():
+                wait_ms = (time.monotonic() - enqueued_at) * 1000.0
+                warn_ms = _rpc_queue_warn_ms()  # ty: ignore[unresolved-reference]
+                if warn_ms > 0 and wait_ms >= warn_ms:
+                    logger.warning(  # ty: ignore[unresolved-reference]
+                        "rpc queue_wait_ms=%.1f method=%s pool=%s",
+                        wait_ms, normalized[1], pool_name,
+                    )
+                else:
+                    logger.debug(  # ty: ignore[unresolved-reference]
+                        "rpc queue_wait_ms=%.1f method=%s pool=%s",
+                        wait_ms, normalized[1], pool_name,
+                    )
                 with retirement.worker_thread_scope():
                     try:
                         resp = _handle_admitted_request(req)
@@ -91,8 +111,6 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
                         resp = _err(req.get("id"), -32000, f"handler error: {exc}")
                     if resp is not None:
                         t.write(resp)
-            # `_pool` is server.py's, bound onto this module by bind_module.
-            pool = _tree_pool if normalized[1] in _TREE_RPC_METHODS else _pool  # ty: ignore[unresolved-reference]
             future = pool.submit(lambda: ctx.run(run))
         except BaseException:
             retirement.release(bind_thread=False)

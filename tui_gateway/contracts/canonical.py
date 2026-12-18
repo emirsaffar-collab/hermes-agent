@@ -291,6 +291,24 @@ class SessionStats(Result):
     plan_gauge: PlanGauge | None = None
     # ``agent/prompt_cache_clock.py::prompt_cache_warm_until``: epoch seconds; absent = unknown.
     prompt_cache_warm_until: float | None = None
+    estimated_cost_usd: float | None = None
+    cost_status: str | None = None
+
+    @classmethod
+    def _cost_fields_enabled(cls) -> bool:
+        import os
+        return os.environ.get("HERMES_SESSION_STATS_COST_FIELDS", "").strip().lower() in ("1", "true", "yes", "on")
+
+    from pydantic import model_validator as _model_validator
+
+    @_model_validator(mode="before")
+    @classmethod
+    def _gate_cost_fields(cls, data: object) -> object:
+        if isinstance(data, dict) and not cls._cost_fields_enabled():
+            for forbidden in ("estimated_cost_usd", "cost_status"):
+                if forbidden in data:
+                    raise ValueError(f"Extra inputs are not permitted ({forbidden}; set HERMES_SESSION_STATS_COST_FIELDS=1)")
+        return data
 
 
 canonical_method("session.stats", params=SessionStatsParams, result=SessionStats,

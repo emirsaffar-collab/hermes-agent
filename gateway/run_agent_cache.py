@@ -66,7 +66,9 @@ class GatewayAgentCacheMixin:
                 out[f"{section}.{key}"] = cfg_get(cfg, section, key, default=default)
         try:
             from tools.registry import registry
-            out["tools.registry_generation"] = getattr(registry, "_generation", None)
+            import os as _os_reg
+            _reg_stable = _os_reg.environ.get("HERMES_REGISTRY_GEN_STABLE_ON_IDENTICAL", "").strip().lower() in ("1", "true", "yes", "on")
+            out["tools.registry_generation"] = getattr(registry, "stable_generation" if _reg_stable else "_generation", None)
         except Exception:
             out["tools.registry_generation"] = None
         for key, value in cls._memory_provider_identity_signature(cfg_get(cfg, "memory", "provider")).items():

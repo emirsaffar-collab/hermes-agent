@@ -1774,6 +1774,18 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             timeout, _cron_drain_cfg, watchdog_delay=_cron_leash, elapsed=ctx.elapsed(),
             cleanup_reserve_s=_cleanup_reserve,
         )
+        from gateway.restart import _shutdown_drain_watchdog_margin_enabled, _shutdown_watchdog_margin_s
+        if _shutdown_drain_watchdog_margin_enabled() and _cron_leash is not None and _cron_leash > 0.0:
+            _remaining_before_watchdog = max(0.0, _cron_leash - ctx.elapsed() - _shutdown_watchdog_margin_s())
+            if timeout > _remaining_before_watchdog or _cron_timeout > _remaining_before_watchdog:
+                logger.info(
+                    "Shutdown drain margin guard clamping interactive=%.2fs cron=%.2fs -> <=%.2fs "
+                    "(leash=%.2fs elapsed=%.2fs reserve=%.2fs)",
+                    timeout, _cron_timeout, _remaining_before_watchdog,
+                    _cron_leash, ctx.elapsed(), _shutdown_watchdog_margin_s(),
+                )
+            timeout = min(timeout, _remaining_before_watchdog)
+            _cron_timeout = min(_cron_timeout, _remaining_before_watchdog)
         if (_cron_at_start or _api_at_start or _deleg_at_start) and _cron_timeout > timeout:
             logger.info(
                 "Shutdown drain: %d in-flight cron job(s), %d api_server run(s), %d background delegation(s) "

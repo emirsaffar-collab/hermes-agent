@@ -545,6 +545,10 @@ class ToolRegistry:
         self._lock = threading.RLock()
         # Bumped on every mutation; get_tool_definitions memoizes against it.
         self._generation: int = 0
+        # p48a: content-derived counter, see ``stable_generation``.
+        self._stable_gen: int = 0
+        self._stable_fp: Optional[str] = None
+        self._stable_seen_gen: int = -1
         # The tools every platform's base toolset carries; ``tools/toolsets.py`` assigns them when it is
         # imported. A check that drops one is logged as a warning, since a core tool is never searchable.
         self.core_tool_names: frozenset[str] = frozenset()
@@ -639,6 +643,44 @@ class ToolRegistry:
                 )
             self._toolset_aliases[alias] = toolset
             self._generation += 1
+
+    @property
+    def stable_generation(self) -> int:
+        """Counter that advances only when the model-visible registry content changes.
+
+        ``_generation`` bumps on every register/deregister/alias call, including a lazy MCP
+        server's first spawn re-registering identical tools, which evicted every cached agent
+        (cold prompt cache). This counter derives from a content fingerprint (scope, name,
+        toolset, description, schema, toolset aliases), memoized per ``_generation``, so an
+        identical re-registration or a deregister + identical register does not advance it.
+        Handlers, check_fn and execution limits are resolved at dispatch / get_definitions
+        time and are deliberately not part of the fingerprint."""
+        with self._lock:
+            gen = self._generation
+            if self._stable_seen_gen == gen:
+                return self._stable_gen
+            import hashlib
+            h = hashlib.sha256()
+
+            def _feed(scope_key, entries):
+                for tool_name in sorted(entries):
+                    e = entries[tool_name]
+                    h.update(repr((scope_key, tool_name, e.toolset, e.description)).encode("utf-8", "replace"))
+                    try:
+                        h.update(json.dumps(e.schema, sort_keys=True, default=str).encode("utf-8", "replace"))
+                    except Exception:
+                        h.update(repr(e.schema).encode("utf-8", "replace"))
+
+            _feed("", self._tools)
+            for scope_key in sorted(self._scoped_tools):
+                _feed(scope_key, self._scoped_tools[scope_key])
+            h.update(repr(sorted(self._toolset_aliases.items())).encode("utf-8", "replace"))
+            fp = h.hexdigest()
+            if fp != self._stable_fp:
+                self._stable_fp = fp
+                self._stable_gen += 1
+            self._stable_seen_gen = gen
+            return self._stable_gen
 
     def get_registered_toolset_aliases(self) -> dict[str, str]:
         with self._lock:

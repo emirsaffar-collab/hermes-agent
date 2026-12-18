@@ -112,13 +112,31 @@ def _resolved_mode(selected: str, engines: dict[str, dict[str, Any]]) -> str:
     return next((mode for mode in AUTO_ORDER if engines[mode]["available"]), CHAINED_MODE)
 
 
-def resolve_voice_live_status(voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+def _skip_probe_when_chained_enabled(voice: dict[str, Any]) -> bool:
+    import os
+    raw = os.environ.get("HERMES_VOICE_LIVE_SKIP_PROBE_WHEN_CHAINED", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return voice.get("probe_live_when_chained") is False
+
+
+def resolve_voice_live_status(
+    voice: Optional[dict[str, Any]] = None, *, force_probe: bool = False,
+) -> dict[str, Any]:
     """Non-secret readiness for the client: the configured mode (``selected``), the mode the next
     conversation mounts (``mode``, with ``auto`` resolved), and each engine's availability. The
     top-level ``available``/``reason``/``model``/``voice`` describe ``mode``'s engine."""
     voice = voice_section() if voice is None else voice
     selected = voice_chat_mode(voice)
-    engines = {mode: engine.status(voice) for mode, engine in LIVE_ENGINES.items()}
+    if not force_probe and selected == CHAINED_MODE and _skip_probe_when_chained_enabled(voice):
+        engines = {
+            mode: {"available": False, "reason": None, "model": "", "voice": ""}
+            for mode in LIVE_ENGINES
+        }
+    else:
+        engines = {mode: engine.status(voice) for mode, engine in LIVE_ENGINES.items()}
     mode = _resolved_mode(selected, engines)
     active = engines.get(mode) or {
         "available": False,
