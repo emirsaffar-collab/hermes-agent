@@ -27,13 +27,12 @@ from gateway.restart import (
     CRON_DRAIN_CLEANUP_RESERVE_S, DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget
 )
+from gateway.restart_when_idle import clamp_cron_drain_timeout
 from gateway.run_common import _UNSET
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_home_notice import (
-    HOME_NOTICE_MUTED,
-    GatewayHomeShutdownNoticeMixin,
-    settle_home_online_notice_debt,
+    HOME_NOTICE_MUTED, GatewayHomeShutdownNoticeMixin, settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
@@ -1758,7 +1757,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _deferred_at_start = ctx.deferred_count()
         _deleg_at_start = _active_async_delegation_count()
         # Cron floor clamped to the watchdog leash; getattr-guard for bare shutdown-path doubles.
-        _cron_drain_cfg = getattr(self, "_cron_drain_timeout", DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT)
+        _cron_drain_cfg = clamp_cron_drain_timeout(
+            self, getattr(self, "_cron_drain_timeout", DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT), timeout)
         # Under launchd the real leash is launchd's own exit timeout, not our watchdog
         # (drain + grace): a signal-driven stop that lets cron work push past it is SIGKILLed
         # before cleanup runs.

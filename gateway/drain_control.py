@@ -112,9 +112,10 @@ def ws_method_refused_while_draining(runner, method) -> bool:
 _DRAIN_REQUEST_FILENAME = ".drain_request.json"
 # Drain-gated lifecycle actions complete in minutes; an hour bounds the wedge a leaked
 # marker can cause. Long drains refresh the marker instead of raising this.
-# Max-age fallback for a same-epoch orphaned marker (#85433). Long-running drains refresh the marker via
-# write_drain_request() (idempotent re-write bumps ``requested_at``) rather than raising this bound.
-DRAIN_REQUEST_MAX_AGE_SECONDS = 3600.0
+# Max-age fallback for a same-epoch orphaned marker (#85433, CF-117 / ATLAS-150). Long-running
+# drains refresh the marker via write_drain_request() (idempotent re-write bumps ``requested_at``)
+# rather than raising this bound above the 10-minute SLA ceiling.
+DRAIN_REQUEST_MAX_AGE_SECONDS = 600.0
 # Dedup for the expired-marker warning (the watcher re-reads every second); keyed by
 # ``requested_at`` so a keep-alive re-write that later expires logs again.
 _expiry_logged_for: Optional[str] = None
@@ -175,28 +176,39 @@ def clear_drain_request(*, home: Optional[Path] = None) -> bool:
         return False
 
 
-def _marker_is_expired(body: dict[str, Any]) -> bool:
-    """True iff ``requested_at`` parses AND is older than the max-age.
+def _marker_is_expired(body: dict[str, Any], *, marker_path: Optional[Path] = None) -> bool:
+    """True iff ``requested_at`` (or the marker file's mtime when ``requested_at`` is missing/corrupt)
+    is older than :data:`DRAIN_REQUEST_MAX_AGE_SECONDS`.
 
-    Missing/unparseable and future-dated (clock skew) timestamps are honoured.
+    Fresh missing/unparseable markers and future-dated (clock skew) timestamps are still honoured,
+    while orphaned legacy/corrupt markers expire after the 10-minute cap instead of wedging forever.
     Logged once per marker, not per poll — the operator's breadcrumb for a leak.
 
-    See #85433.
+    See #85433, CF-117 (ATLAS-150).
     """
     global _expiry_logged_for
     raw = body.get("requested_at")
     requested_at = _parse_iso(raw)
+    dedup_key: Optional[str] = raw if isinstance(raw, str) else None
     if requested_at is None:
-        return False
-    age = (datetime.now(UTC) - requested_at).total_seconds()
+        if marker_path is None:
+            return False
+        try:
+            mtime = marker_path.stat().st_mtime
+        except OSError:
+            return False
+        age = datetime.now(UTC).timestamp() - mtime
+        dedup_key = f"mtime:{int(mtime)}"
+    else:
+        age = (datetime.now(UTC) - requested_at).total_seconds()
     if age <= DRAIN_REQUEST_MAX_AGE_SECONDS:
         return False
-    if _expiry_logged_for != raw:
-        _expiry_logged_for = raw
+    if _expiry_logged_for != dedup_key:
+        _expiry_logged_for = dedup_key
         _log.warning(
             "drain-control: ignoring expired drain marker (requested_at=%s, age=%.0fs > max %.0fs, principal=%s) "
             "— the drain that wrote it was never cancelled; treating as stale so the gateway keeps accepting turns.",
-            raw, age, DRAIN_REQUEST_MAX_AGE_SECONDS, body.get("principal"),
+            raw if raw is not None else dedup_key, age, DRAIN_REQUEST_MAX_AGE_SECONDS, body.get("principal"),
         )
     return True
 
@@ -207,7 +219,10 @@ def _active_drain_body(home: Optional[Path]) -> Optional[dict[str, Any]]:
     if body is None:
         return None
     current, marker_epoch = current_instantiation_epoch(), body.get("epoch")
-    if (current and marker_epoch and marker_epoch != current) or _marker_is_expired(body):
+    if (
+        (current and marker_epoch and marker_epoch != current)
+        or _marker_is_expired(body, marker_path=drain_request_path(home))
+    ):
         return None
     return body
 

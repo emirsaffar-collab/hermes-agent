@@ -500,6 +500,40 @@ def _inprocess_cron_can_dispatch(runner) -> bool:
     )
 
 
+def _non_cron_awaitable_work_count(runner) -> int:
+    """Live non-wedged foreground/API/delegation work keeping a passive restart wait open."""
+    from gateway.run_runtime import managed_turn_count
+    from gateway.run_shutdown import _active_async_delegation_count
+
+    non_cron = (
+        runner._running_agent_count()
+        + managed_turn_count(runner)
+        + runner._active_api_run_count()
+        + runner._active_deferred_agent_worker_count()
+    )
+    wedged_fn = getattr(runner, "_wedged_chat_agent_count", None)
+    wedged = wedged_fn() if callable(wedged_fn) else 0
+    return max(0, non_cron - wedged) + _active_async_delegation_count()
+
+
+def _inprocess_cron_can_dispatch_no_agent(runner) -> bool:
+    """CF-117 (ATLAS-150): allow ``no_agent`` script/watchdog crons to keep ticking while a
+    passive graceful restart waits on live non-cron work (e.g. a long chat turn).
+
+    Once non-cron work clears (``_non_cron_awaitable_work_count == 0``), this returns False so
+    in-process script jobs cannot livelock ``await_idle()`` (preserving CF-103). Active shutdown
+    (``_draining``) and external drain (``_external_drain_active``) always block dispatch.
+    Set ``runner._cron_no_agent_during_restart = False`` (config/runner toggle) to disable.
+    """
+    if not getattr(runner, "_cron_no_agent_during_restart", True):
+        return False
+    if runner._draining or runner._external_drain_active:
+        return False
+    if not getattr(runner, "_restart_requested", False):
+        return False
+    return _non_cron_awaitable_work_count(runner) > 0
+
+
 def _start_gateway_start_cron_and_housekeeping(runner):
     """Start the cron scheduler thread + gateway housekeeping thread; returns
     ``(cron_stop, cron_provider, cron_thread, housekeeping_thread)``."""
@@ -577,6 +611,7 @@ def _start_cron_ticker(runner, cron_provider, cron_stop: threading.Event, cron_p
     # Only the in-process ticker polls local due jobs, so only it gets the drain/restart dispatch gate.
     if isinstance(cron_provider, InProcessCronScheduler):
         cron_start_kwargs["can_dispatch"] = lambda: _inprocess_cron_can_dispatch(runner)
+        cron_start_kwargs["can_dispatch_no_agent"] = lambda: _inprocess_cron_can_dispatch_no_agent(runner)
     # Supervised: a ticker that dies without a stop request is respawned by housekeeping (#111010).
     from cron.scheduler_thread import SupervisedTickerThread
     cron_thread = SupervisedTickerThread(

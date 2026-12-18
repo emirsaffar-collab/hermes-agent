@@ -36,10 +36,39 @@ _BARRIER_RETRY_MAX_S = 60.0
 # orphaned SIGUSR1 / pause-for-update can never wedge _inprocess_cron_can_dispatch() indefinitely
 # and starve scheduled crons. Set HERMES_RESTART_IDLE_MAX_WAIT=0 to disable.
 DEFAULT_RESTART_IDLE_MAX_WAIT_S = 480.0
+# CF-117 (ATLAS-150): hard 10-minute ceiling on positive passive restart wait overrides.
+MAX_RESTART_IDLE_MAX_WAIT_S = 600.0
 
 
 class _RestartIdleMaxWaitExceeded(Exception):
     """Internal signal that passive restart-when-idle wait hit its self-healing TTL."""
+
+
+def _clamp_restart_idle_max_wait(val: float) -> float:
+    if val <= 0.0:
+        return 0.0
+    return min(val, MAX_RESTART_IDLE_MAX_WAIT_S)
+
+
+def clamp_cron_drain_timeout(runner, cron_drain_cfg: float, chat_timeout: float) -> float:
+    """CF-117 (ATLAS-150): keep passive restart-when-idle + active cron drain <=10 min total
+    while never undercutting the active chat drain floor (``chat_timeout``)."""
+    idle_started_at = runner.__dict__.pop("_restart_idle_started_at", None)
+    if not isinstance(idle_started_at, (int, float)) or cron_drain_cfg <= 0.0:
+        return cron_drain_cfg
+    cap = _resolve_restart_idle_max_wait(runner)
+    if cap <= 0.0:
+        return cron_drain_cfg
+    idle_elapsed = max(0.0, time.monotonic() - float(idle_started_at))
+    remaining_cap = max(float(chat_timeout), cap - idle_elapsed)
+    if cron_drain_cfg <= remaining_cap:
+        return cron_drain_cfg
+    logger.info(
+        "Shutdown drain: clamping cron_drain_timeout from %.0fs to %.0fs "
+        "(passive restart wait already consumed %.1fs of %.0fs total cap)",
+        cron_drain_cfg, remaining_cap, idle_elapsed, cap,
+    )
+    return remaining_cap
 
 
 def _resolve_restart_idle_max_wait(runner) -> float:
@@ -49,7 +78,7 @@ def _resolve_restart_idle_max_wait(runner) -> float:
         try:
             val = float(raw.strip())
             if math.isfinite(val):
-                return max(0.0, val)
+                return _clamp_restart_idle_max_wait(val)
         except ValueError:
             pass
     attr = getattr(runner, "_restart_idle_max_wait", None)
@@ -57,7 +86,7 @@ def _resolve_restart_idle_max_wait(runner) -> float:
         try:
             val = float(attr)
             if math.isfinite(val):
-                return max(0.0, val)
+                return _clamp_restart_idle_max_wait(val)
         except (TypeError, ValueError):
             pass
     return DEFAULT_RESTART_IDLE_MAX_WAIT_S
@@ -228,7 +257,7 @@ async def _try_idle_cutover(runner) -> bool:
                     raise result
 
 
-async def await_idle(runner) -> bool:
+async def await_idle(runner, *, started_at: float | None = None) -> bool:
     """Keep serving until the gateway is idle (True) or a force arrives (False).
 
     ``agent.restart_after_turn_timeout`` is a warning interval: each time it elapses with work
@@ -238,14 +267,29 @@ async def await_idle(runner) -> bool:
     force = getattr(runner, "_restart_force_event", None)
     if force is None:
         force = runner._restart_force_event = asyncio.Event()
+    max_wait = _resolve_restart_idle_max_wait(runner)
+    loop = asyncio.get_running_loop()
+    started = loop.time() if started_at is None else started_at
+    if (
+        started_at is not None
+        and max_wait > 0.0
+        and not force.is_set()
+        and not getattr(runner, "_draining", False)
+        and (loop.time() - started) >= max_wait
+    ):
+        elapsed = loop.time() - started
+        logger.warning(
+            "Restart idle wait exceeded max_wait=%.0fs across cutover retries (elapsed=%.1fs); "
+            "auto-cancelling pending restart so scheduled cron dispatch resumes without starvation. "
+            "Still active: %s",
+            max_wait, elapsed, _log_view(runner._describe_active_work()),
+        )
+        raise _RestartIdleMaxWaitExceeded(elapsed)
     if _idle(runner) or force.is_set():
         return not force.is_set()
     warn_every = float(getattr(runner, "_restart_after_turn_timeout", 0.0) or 0.0)
-    max_wait = _resolve_restart_idle_max_wait(runner)
     logger.info("Restart requested; waiting for idle while serving normally (warn after %.0fs, max_wait=%.0fs): %s",
                 warn_every, max_wait, _log_view(runner._describe_active_work()))
-    loop = asyncio.get_running_loop()
-    started = loop.time()
     next_warn = started + warn_every
     last_status = 0.0
     while not _idle(runner):
@@ -297,11 +341,14 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
         try:
             await _restart_when_idle()
         except asyncio.CancelledError:
+            if getattr(runner, "_stop_task", None) is None:
+                runner.__dict__.pop("_restart_idle_started_at", None)
             return
         except _RestartIdleMaxWaitExceeded:
             if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
                 return
             runner.__dict__.pop("_adopted_restart_plan", None)
+            runner.__dict__.pop("_restart_idle_started_at", None)
             runner._restart_task = None
             runner._restart_task_started = False
             runner._restart_requested = False
@@ -332,6 +379,7 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
                 logger.warning("The detached restart helper launched for this restart still runs and will "
                                "restart the gateway; this process launches no second helper, so if that "
                                "restart fails, a later detached /restart stops the gateway without relaunching it")
+            runner.__dict__.pop("_restart_idle_started_at", None)
             runner._draining = False
             runner._restart_task_started = runner._restart_requested = False
             # Drop the failed restart's plan too: a later plain stop would otherwise exit 75 and be relaunched.
@@ -352,7 +400,10 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
 
     async def _restart_when_idle() -> None:
         failures = 0
-        while await await_idle(runner):
+        loop = asyncio.get_running_loop()
+        wait_started = loop.time()
+        runner._restart_idle_started_at = time.monotonic()
+        while await await_idle(runner, started_at=wait_started):
             if getattr(runner, "_stop_task", None) is not None:
                 return
             try:
@@ -367,6 +418,16 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
                 logger.warning("Restart cutover barrier failed (%s); still serving, retrying in %.0fs",
                                type(exc).__name__, delay)
                 logger.debug("Restart cutover barrier failure", exc_info=True)
+            max_wait = _resolve_restart_idle_max_wait(runner)
+            if (
+                max_wait > 0.0
+                and not runner._restart_force_event.is_set()
+                and not getattr(runner, "_draining", False)
+            ):
+                remaining = max_wait - (loop.time() - wait_started)
+                if remaining <= 0.0:
+                    raise _RestartIdleMaxWaitExceeded(loop.time() - wait_started)
+                delay = min(delay, remaining)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(runner._restart_force_event.wait(), timeout=delay)
         else:
@@ -456,6 +517,7 @@ def cancel_update_pause(runner) -> dict[str, bool]:
     task = getattr(runner, "_restart_task", None)
     if task is not None and not task.done():
         task.cancel()
+    runner.__dict__.pop("_restart_idle_started_at", None)
     runner._restart_task = None
     runner._restart_task_started = False
     runner._restart_requested = False
