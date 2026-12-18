@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVar, overload
 
 from hermes_constants import mkdir_under_hermes_home
+from persistence.core import diag as _diag
 from persistence.core.io_guard import check_storage_io
 from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
 from persistence.sqlite._state.holders import read_only_db_uri
@@ -778,6 +779,7 @@ class StoreHolder:
         self._thread_read_conn.conn = None
         if conn is None:
             return
+        _diag.lease_end(conn)
         self._read_budget.note_return()  # the lease ends here, before another thread can borrow the reader
         returned = False
         with self._read_conns_lock:
@@ -824,6 +826,7 @@ class StoreHolder:
             self._thread_read_conn.conn = conn
             self._thread_read_conn.depth = 1
             self._read_budget.note_borrow()
+            _diag.lease_begin()
             try:
                 yield conn
             finally:
@@ -1050,6 +1053,7 @@ class StoreHolder:
                         _txn_hold_s, self._SLOW_TXN_HOLD_WARN_S,
                         getattr(fn, "__qualname__", getattr(fn, "__name__", "<fn>")),
                     )
+                _diag.note_write(_wait_s, _txn_hold_s, fn, self.db_path)
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
@@ -1513,6 +1517,7 @@ class StoreHolder:
             if self._wal_lock_guard:
                 _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
             result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            _diag.note_checkpoint(result, self.db_path)
             if result and result[1] > 0:
                 logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
         except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed

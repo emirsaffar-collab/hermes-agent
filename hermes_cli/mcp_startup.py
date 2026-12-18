@@ -188,7 +188,8 @@ def _discovery_gil_budget() -> Iterator[None]:
     """Temporarily lower the interpreter switch interval so discovery's CPU work can't
     monopolize the GIL against concurrent threads (see _DISCOVERY_SWITCH_INTERVAL_S)."""
     prev = sys.getswitchinterval()
-    sys.setswitchinterval(_DISCOVERY_SWITCH_INTERVAL_S)
+    # Never loosen a tighter global setting (HERMES_GIL_SWITCH_INTERVAL_S) while discovery runs.
+    sys.setswitchinterval(min(prev, _DISCOVERY_SWITCH_INTERVAL_S))
     try:
         yield
     finally:

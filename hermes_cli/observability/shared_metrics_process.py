@@ -81,11 +81,15 @@ def flush_before_hard_exit(timeout_s: float = EXIT_FLUSH_TIMEOUT_S) -> bool:
     runtimes = sys.modules.get("hermes_cli.observability.relay_shared_metrics")
     relay_runtime = sys.modules.get("agent.relay_runtime")
     stores = sys.modules.get("hermes_cli.observability.shared_metrics")
-    if runtimes is None and relay_runtime is None and stores is None:
+    skill_usage = sys.modules.get("tools.skill_usage")  # its write-behind buffer: the atexit flush never runs past os._exit
+    usage_pending = skill_usage is not None and skill_usage.write_behind_pending()
+    if runtimes is None and relay_runtime is None and stores is None and not usage_pending:
         return True
     deadline = time.monotonic() + max(0.0, timeout_s)
 
     def _flush() -> None:
+        if usage_pending:  # first: a small local write, bounded by its own lock timeouts (0.5 s each)
+            skill_usage.flush_write_behind(lock_timeout_s=0.5)
         if runtimes is not None:
             runtimes.shutdown_runtimes()
         if stores is not None:  # every store that deferred a write, root/Desktop ones included

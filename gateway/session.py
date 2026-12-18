@@ -1203,8 +1203,8 @@ class SessionStore(
             if not session_key or entry is None or entry.session_id != parent_session_id:
                 return False
             entry.session_id = child_session_id
-            save = self._routing_save_locked(session_key)
-        self._persist_routing_data(*save)
+            staged = self._route_transition_locked(session_key)
+        self._persist_route_transition(staged)
         return True
 
     def update_session(

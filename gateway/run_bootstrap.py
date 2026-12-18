@@ -1116,6 +1116,10 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     _planned_stop_watcher_stop = None
     try:
         _start_gateway_configure_logging(verbosity)
+        # After logging (the receipt lands in gateway.log) and after the refusal/attach exits, before the plugin
+        # recovery, the runner and MCP discovery (initialize_gateway_runtime) start threads. No-op unless the flag is set.
+        from hermes_cli.gil_switch import apply_global_switch_interval
+        apply_global_switch_interval()
 
         # A platform plugin owed to the credentials this profile has installs beside the start, never
         # long ahead of it: one landing within the head start is in the runner's config; a slower one
