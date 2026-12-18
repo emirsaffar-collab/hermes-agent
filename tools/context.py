@@ -551,3 +551,13 @@ class CallIds:
             "conversation_id": self.conversation_id or "",
             "parent_session_id": self.parent_session_id or "",
         }
+
+
+before_tool_handler: contextvars.ContextVar[Callable[[CallIds], None] | None] = contextvars.ContextVar(
+    "before_tool_handler", default=None,
+)
+
+
+class ToolNotStarted(RuntimeError):
+    """Raised by ``before_tool_handler`` to keep a handler from starting: an expected refusal the model
+    reads as the call's result, not a dispatch crash."""

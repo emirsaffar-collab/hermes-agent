@@ -78,7 +78,7 @@ def harness(monkeypatch):
     agent._executed = []
 
     monkeypatch.setattr(ttr, "validate_tool_calls", lambda *a, **k: SimpleNamespace(action="proceed", mixed_invalid_batch=False))
-    monkeypatch.setattr(ttr, "stage_tool_call_message", lambda agent, **k: (k["assistant_message"], False))
+    monkeypatch.setattr(ttr, "stage_tool_call_message", lambda agent, **k: ({"role": "assistant", "tool_calls": k["assistant_message"].tool_calls}, False))
     monkeypatch.setattr(ttr, "append_message", lambda msgs, m: msgs.append(m))
     def _compress_stub(agent, **k):
         return SimpleNamespace(

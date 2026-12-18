@@ -7,10 +7,11 @@ import json
 import sqlite3
 import time
 from typing import Any, Iterable, Optional
+from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turns import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
     sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
-    mint_uid, coalesce_tool_call_id, COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
+    COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
     restates_inflight_request, sidecar_steer_text, STEER_DISPLAY_KIND,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
@@ -23,7 +24,7 @@ from persistence.sqlite.conversation._store.sql_common import (
 )
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
-    display_copy_order_sql, later_tool_copy_ids, not_a_later_tool_copy_sql,
+    carried_text, display_copy_order_sql, durable_copy, later_copy_ids, not_a_later_copy_sql,
 )
 from persistence.sqlite.conversation._store.replayed_user import ReplayUserIndex
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
@@ -35,8 +36,9 @@ from persistence.sqlite.conversation._store.messages_sql import (
     DISPLAY_VISIBLE_SQL, _ACTIVE_IDS_SQL, _ARCHIVE_ACTIVE_SQL, _BUMP_GENERATION_SQL, _DELETE_COMPRESSION_LOCK_SQL,
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
-    _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _TURN_LEASE_ROW_SQL,
+    _coerce_timestamp, _lineage_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
+    _stamp_compaction_summary_timestamps, _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -235,11 +237,7 @@ def _stamp_tool_call_uids(msg: dict[str, Any], tool_calls: Any, batch_index: dic
     (``tool_call_uid_from_history``) or, on restore, from the preceding assistant row."""
     role = msg.get("role")
     if role == "assistant" and tool_calls:
-        uids = _tool_call_uid_map(msg)
-        for tc in tool_calls:
-            call_id = coalesce_tool_call_id(tc)
-            if call_id and call_id not in uids:
-                uids[call_id] = mint_uid()  # one per provider id: a repeat in one response shares it
+        uids = tool_call_uid_map(_tool_call_uid_map(msg), tool_calls)
         if uids:
             msg[TOOL_CALL_UIDS] = uids
         index_tool_call_uids(batch_index, msg)  # this row's ids shadow any earlier occurrence's
@@ -694,7 +692,7 @@ def _fold_compaction_summary_seam(messages: list[dict[str, Any]]) -> int:
 
 
 def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
-                         prune_checkpoints: bool = True) -> tuple[int, int]:
+                         originals: Optional[dict] = None, prune_checkpoints: bool = True) -> tuple[int, int]:
     """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
     Never touches sessions.* counters (callers reconcile differently); reasoning kept for assistant rows.
     A caller that re-archives some rows afterwards passes ``prune_checkpoints=False`` and prunes once they
@@ -711,8 +709,9 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         # the live dict never disagree. Tool calls get their per-occurrence ids the same way.
         stamp_message_uid(msg)
         _stamp_tool_call_uids(msg, tool_calls, batch_tool_index)
+        stored = durable_copy(msg, originals, message_timestamp) if originals else msg
         cur = conn.execute(_INSERT_MESSAGE_SQL, _message_row_params(holder,
-            session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
+            session_id, role, stored, tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
         # Keep the caller's live row aligned with the durable identity. Rows created without an explicit
         # timestamp (notably mid-turn steers) may be carried through several compaction generations; if
         # the generated timestamp exists only in SQLite, every copy receives a new identity and renders
@@ -722,7 +721,7 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
             msg["_row_id"] = cur.lastrowid
         inserted += 1
         tool_calls_total += _tool_calls_count(tool_calls)
-        now_ts = max(now_ts, message_timestamp) + 1e-6
+        now_ts = max(now_ts, message_timestamp) + _TIMESTAMP_EPS
     if prune_checkpoints:
         _prune_shadowed_checkpoints(holder, conn, session_id, messages)
     # Every inserter (flush, compaction clone, replace, rotation handoff, import) gets the new rows' own
@@ -984,7 +983,7 @@ def _strip_superseded_compaction_rows(
 def _archive_named_rows(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], covered: list[int], *,
     tail_count: int, carried_messages: Optional[list[dict[str, Any]]], patched_model_config: Any,
-    patch: bool, merged_away: set[int],
+    patch: bool, merged_away: set[int], originals: dict,
 ) -> int:
     """Archive *covered* as summarized and clone every other active row after the new set."""
     from persistence.sqlite.conversation._store.coverage import (
@@ -1011,6 +1010,7 @@ def _archive_named_rows(
         rewind_ids += _filter_verbatim_tail_originals(conn, tail_orig_ids, compacted_messages)
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
+    last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute(
@@ -1020,7 +1020,9 @@ def _archive_named_rows(
     conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     _carry_parent_timestamps(holder, conn, session_id, compacted_messages, donor_row_ids=rewind_ids)
     _fold_compaction_summary_seam(compacted_messages)
-    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
+    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+    inserted, tool_calls_total = _insert_message_rows(
+        holder, conn, session_id, compacted_messages, originals=originals)
     if clone_ids:
         _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
             conn,
@@ -1121,11 +1123,12 @@ def _archive_and_compact_on_conn(
             raise HeldRowRewrittenError(
                 f"a held row of session {session_id} was rewritten in place before the commit")
     proved = _proved_coverage(holder, conn, session_id, covered_ids, unresolved_held, watermark)
+    originals = carried_text(conn, session_id, compacted_messages)
     if proved is not None:
         return _archive_named_rows(holder,
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
             carried_messages=carried_messages, patched_model_config=patched_model_config, patch=patch,
-            merged_away=proved[1])
+            merged_away=proved[1], originals=originals)
     raw_tail_ids: list[int] = []
     if watermark is not None:
         raw_tail_ids = [int(row["id"]) for row in conn.execute(
@@ -1160,6 +1163,7 @@ def _archive_and_compact_on_conn(
         rewind_ids += _filter_verbatim_tail_originals(conn, tail_orig_ids, compacted_messages)
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
+    last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute("UPDATE messages SET active = 0, compacted = 0 "
@@ -1167,9 +1171,13 @@ def _archive_and_compact_on_conn(
         conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({placeholders})", [session_id, *rewind_ids])
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
+    # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
+    # durable row's timestamp so display dedupe still collapses generations.
     _carry_parent_timestamps(holder, conn, session_id, compacted_messages, donor_row_ids=rewind_ids)
     _fold_compaction_summary_seam(compacted_messages)
-    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
+    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+    inserted, tool_calls_total = _insert_message_rows(
+        holder, conn, session_id, compacted_messages, originals=originals)
     if clone_ids:
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)
@@ -1356,7 +1364,7 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
     removed_first: dict[Any, int] = {}
     rows = rows if isinstance(rows, list) else list(rows)
     has_display_order = bool(rows) and "display_order" in rows[0].keys()
-    later_copies = later_tool_copy_ids(holder, rows)
+    later_copies = later_copy_ids(holder, rows, display=drop_removed)
     if drop_removed:
         removed_ts = {row["timestamp"] for row in rows if not row["active"] and not row["compacted"]}
         drop_removed = bool(removed_ts)
@@ -1595,7 +1603,7 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
     return conn.execute(
         f"""WITH page AS (
                    SELECT display_order FROM messages
-                   WHERE session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("messages")}{keyset}
+                   WHERE session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_copy_sql("messages")}{keyset}
                    GROUP BY display_order ORDER BY display_order {direction}
                    LIMIT ? OFFSET ?
                )
@@ -1604,7 +1612,7 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
                    SELECT candidate.id FROM messages AS candidate
                    WHERE candidate.session_id = ?
                      AND candidate.display_order = page.display_order
-                     AND (candidate.active = 1 OR candidate.compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("candidate")}
+                     AND (candidate.active = 1 OR candidate.compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_copy_sql("candidate")}
                    ORDER BY {display_copy_order_sql("candidate")} LIMIT 1
                )
                ORDER BY page.display_order ASC""",
@@ -1618,7 +1626,7 @@ def display_message_count(holder: StoreHolder, session_id: str) -> int:
     backfills them), so the count is zero exactly when the read paints nothing."""
     row = holder._read_one(
         "SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages WHERE session_id = ?"
-        f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')})", (session_id,))
+        f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_copy_sql('messages')})", (session_id,))
     return int(row[0]) if row is not None else 0
 
 
