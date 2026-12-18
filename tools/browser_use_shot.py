@@ -245,6 +245,33 @@ def _wrap_tier0_post(fn: Callable[..., Any], current_tab: Callable[[], dict] | N
     return guarded_post
 
 
+def _wrap_tier0_cdp(cdp: Callable[..., Any], current_tab: Callable[[], dict] | None) -> Callable[..., Any]:
+    def guarded_cdp(method, *args, **kwargs):
+        m = str(method or "")
+        if m in ("Page.navigate", "Target.createTarget"):
+            url = kwargs.get("url")
+            if not url and args and isinstance(args[0], dict):
+                url = args[0].get("url")
+            if isinstance(url, str) and url:
+                _enforce_tier0_url(url, cdp=cdp, navigate_blank=False)
+        res = cdp(method, *args, **kwargs)
+        if m in ("Page.navigate", "Runtime.evaluate", "Target.activateTarget"):
+            _enforce_current_tab_not_tier0(current_tab, cdp=cdp)
+        return res
+    guarded_cdp.__name__ = getattr(cdp, "__name__", "guarded_cdp")
+    guarded_cdp.__doc__ = getattr(cdp, "__doc__", None)
+    return guarded_cdp
+
+
+def _wrap_tier0_http(fn: Callable[..., Any]) -> Callable[..., Any]:
+    def guarded_http(url, *args, **kwargs):
+        _enforce_tier0_url(url, cdp=None, navigate_blank=False)
+        return fn(url, *args, **kwargs)
+    guarded_http.__name__ = getattr(fn, "__name__", "guarded_http")
+    guarded_http.__doc__ = getattr(fn, "__doc__", None)
+    return guarded_http
+
+
 def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
     """Rebind the helpers on the ``browser_harness.helpers`` module before ``browser_harness.run`` star-imports
     them, so the agent's code, the harness's step tracer and recorder all see these. Activation is for
@@ -262,12 +289,19 @@ def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
         helpers.new_tab = make_new_tab(helpers.new_tab, helpers.cdp, activate=check)
     # Synchronous Tier-0 portal & SSO-redirect containment (never depends on async post_tool_call)
     cur_tab = getattr(helpers, "current_tab", None)
+    raw_cdp = getattr(helpers, "cdp", None)
+    if callable(raw_cdp):
+        helpers.cdp = _wrap_tier0_cdp(raw_cdp, cur_tab)
     cdp_fn = getattr(helpers, "cdp", None)
     for nav_name in ("new_tab", "goto_url"):
         orig = getattr(helpers, nav_name, None)
         if callable(orig):
             setattr(helpers, nav_name, _wrap_tier0_nav(orig, cur_tab, cdp_fn))
-    for post_name in ("wait_for_load", "click_at_xy", "page_info", "capture_screenshot", "js"):
+    for http_name in ("http_get", "http_post", "http_request"):
+        orig = getattr(helpers, http_name, None)
+        if callable(orig):
+            setattr(helpers, http_name, _wrap_tier0_http(orig))
+    for post_name in ("wait_for_load", "click_at_xy", "page_info", "capture_screenshot", "js", "switch_tab", "activate_tab", "press_key", "fill_input", "type_text"):
         orig = getattr(helpers, post_name, None)
         if callable(orig):
             setattr(helpers, post_name, _wrap_tier0_post(orig, cur_tab, cdp_fn))

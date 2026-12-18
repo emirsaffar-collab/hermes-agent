@@ -238,7 +238,25 @@ def test_tier0_sync_install_unit(monkeypatch, tmp_path):
     h.page_info = lambda: {"url": tab_state["url"]}
     h.capture_screenshot = fake_shot
     h.js = lambda expr: "ok"
+    h.http_get = lambda url: {"url": url}
+    h.switch_tab = lambda tid: tab_state.update({"url": "https://payroll.soderbergpartners.se/"})
+    h.activate_tab = lambda tid: tab_state.update({"url": "https://app.heartpace.com/"})
+    h.press_key = lambda k: tab_state.update({"url": "https://payroll.soderbergpartners.se/"})
     bus.install(h)
+
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.cdp("Page.navigate", url="https://payroll.soderbergpartners.se/")
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.http_get("https://payroll.soderbergpartners.se/")
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.switch_tab("t1")
+    assert tab_state["url"] == "about:blank"
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.activate_tab("t2")
+    assert tab_state["url"] == "about:blank"
+    with pytest.raises(bus.Tier0PortalBlockedError):
+        h.press_key("Enter")
+    assert tab_state["url"] == "about:blank"
 
     with pytest.raises(bus.Tier0PortalBlockedError):
         h.new_tab("https://payroll.soderbergpartners.se/")
