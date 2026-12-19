@@ -708,17 +708,12 @@ def get_profiles_sessions(
                 if use_cache:
                     cached_pair = _sidebar_profile_cache_get(_cache_key())
                 if cached_pair is None:
-                    def _read(store, scoped=scoped, _cache_key=_cache_key, use_cache=use_cache,
-                              include_subagents=include_subagents, exclude=exclude):
+                    def _read(store, scoped=scoped, _cache_key=_cache_key, use_cache=use_cache):
                         rows = _session_rows(
                             store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
                             # Same SQL-level blob skip as /api/sessions.
                             compact_rows=not full, include_pinned=True, **scoped)
-                        sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
-                        cnt = store.sessions.count_sessions(SessionCountQuery(
-                            sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
-                            min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
-                            archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
+                        cnt = _session_count(store, **scoped)
                         pair = (rows, cnt)
                         if use_cache:
                             _sidebar_profile_cache_put(_cache_key(), pair)
