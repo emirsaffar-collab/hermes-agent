@@ -210,7 +210,7 @@ def test_unset_ancestor_probe_reads_only_the_walked_rows(tmp_path):
     """The fast path runs on every usage write of a stamped compression child: its final lookup
     must join the walked ids to sessions by key, never scan the table (ms per write at 30k rows)."""
     from persistence.sqlite.conversation._store.compression import _CHAIN_CAP, _UNSET_ANCESTOR_SQL
-    from persistence.sqlite.conversation._store.detached_results import _DELEGATION_DELIVERY_MATCH, _LINEAGE_MATCH_SQL
+    from persistence.sqlite.conversation._store.detached_results import _DELEGATION_DELIVERY_MATCH, _SESSION_MATCH_SQL
     from persistence.sqlite.housekeeping.maintenance import _PINNED_TAIL_SQL
     from persistence.sqlite.conversation._store.sessions import _LINEAGE_CTE_SQL
 
@@ -240,8 +240,8 @@ def test_unset_ancestor_probe_reads_only_the_walked_rows(tmp_path):
         assert not [step for step in lineage_plan if "idx_sessions_end_reason (end_reason=?)" in step], lineage_plan
 
         detached_plan = [row[3] for row in db._conn.execute(
-            "EXPLAIN QUERY PLAN " + _LINEAGE_MATCH_SQL + _DELEGATION_DELIVERY_MATCH + " LIMIT 1",
-            ("tip", "deleg_1", ""),
+            "EXPLAIN QUERY PLAN " + _SESSION_MATCH_SQL + _DELEGATION_DELIVERY_MATCH + ") AND m.id > ? LIMIT 1",
+            ("tip", "deleg_1", "", 0),
         )]
         assert not [step for step in detached_plan if step.startswith("SCAN m")], detached_plan
         assert any(step.startswith("SEARCH m USING INDEX ") and "(session_id=?" in step for step in detached_plan), detached_plan

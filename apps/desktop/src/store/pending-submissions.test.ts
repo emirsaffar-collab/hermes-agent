@@ -6,6 +6,7 @@ import { handleSessionInfoEvent } from '@/app/session/hooks/use-message-stream/g
 import type { GatewayEventContext } from '@/app/session/hooks/use-message-stream/gateway-event/types'
 import { applyRuntimeInfo } from '@/app/session/hooks/use-session-actions/utils'
 import { isSteerableEntry } from '@/store/composer-queue'
+import { pageStorage } from '@/test/page-storage'
 import type { SessionInfo } from '@/types/hermes'
 
 import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts, migrateQueuedPrompts } from './composer-queue'
@@ -417,7 +418,7 @@ it('a full origin evicts statusless pre-tracks first, never evicts live cards fo
   }
 
   expect(readPendingSubmissions('chat').card?.status).toBe('queued')
-  expect(readPendingSubmissions('chat')['skipped-pre']).toBeUndefined()
+  expect(window.localStorage.getItem(`hermes.desktop.pendingSubmissions.v2:${JSON.stringify(['chat', 'skipped-pre'])}`)).toBeNull()
 })
 
 it('a fresh module load sweeps leftover pre-tracks and rewrites oversized stored texts (#ATLAS-125)', async () => {
@@ -434,4 +435,35 @@ it('a fresh module load sweeps leftover pre-tracks and rewrites oversized stored
   expect(journal.leftover).toBeUndefined()
   expect(journal.fat).toMatchObject({ status: 'queued' })
   expect(journal.fat?.text.length).toBe(4_096)
+})
+
+it('projects the owner queue even when its receipt cannot be persisted', () => {
+  const write = vi.spyOn(pageStorage(), 'setItem').mockImplementation(() => {
+    throw new DOMException('Storage full', 'QuotaExceededError')
+  })
+
+  const listed = [{ admission_id: 'served', status: 'queued', user: 'hello' }]
+  const snapshot = (sequence: number) => ({ epoch: 'quota', sequence })
+
+  try {
+    trackPendingSubmission('quota-tip', { id: 'served', text: 'hello', displayText: '/cmd' })
+    reconcilePendingSubmissions('quota-tip', listed, snapshot(10))
+    $sessions.set([{ id: 'quota-tip', _lineage_root_id: 'quota-chat' } as SessionInfo])
+    migrateQueuedPrompts('quota-tip', 'quota-chat')
+    reconcilePendingSubmissions('quota-tip', [], snapshot(9))
+    expect(getQueuedPrompts('quota-chat')).toMatchObject([{ id: 'served', displayText: '/cmd', serverStatus: 'queued' }])
+
+    reconcilePendingSubmissions('quota-chat', [], snapshot(11))
+    reconcilePendingSubmissions('quota-chat', listed, snapshot(10))
+    expect(getQueuedPrompts('quota-chat')).toEqual([])
+
+    write.mockRestore()
+    reconcilePendingSubmissions('quota-tip', listed, snapshot(10))
+  } finally {
+    write.mockRestore()
+    $sessions.set([])
+  }
+
+  const key = 'hermes.desktop.pendingSubmissions.v2:' + JSON.stringify(['quota-chat', 'served'])
+  expect(JSON.parse(window.localStorage.getItem(key) ?? '{}').status).toBe('retired')
 })
