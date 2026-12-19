@@ -419,28 +419,53 @@ def _compact_memory_context(max_chars: int = 1600) -> str:
     return combined[:max_chars]
 
 
-def build_system_instruction(language_hint: Optional[str] = None) -> str:
-    """Concise, natural voice-first system instruction with strict Hermes delegation."""
+def build_system_instruction(
+    language_hint: Optional[str] = None,
+    *,
+    desktop_mode: bool = False,
+) -> str:
+    """Concise, natural voice-first system instruction with strict delegation and optional Skydive desktop mode."""
     lang_line = ""
     if language_hint:
         lang_line = f"Preferred starting language: {language_hint}. Still mirror whichever language (Swedish or English) the user speaks.\n"
 
     context_block = _compact_memory_context()
     assistant_name = DEFAULT_ASSISTANT_NAME
+    if desktop_mode:
+        role_line = (
+            f"You are {assistant_name}, Emir's personal AI assistant on his MacBook Air desktop (Skydive), "
+            "watching his live screen while talking with him. "
+        )
+        desktop_block = (
+            "- Stream-of-consciousness rule: Let Emir finish multi-part thoughts or lists before acting; "
+            "do not backchannel mid-sentence, then decompose and execute right away once he finishes.\n"
+            "- CLI/API-first rule: Prefer `hermes_ask` over GUI clicking for anything involving files, ~/Projects, "
+            "~/workspace, Messages/Contacts on his MacBook Air, Gmail, Google Chat, Calendar, Plane, ERP One, repos, "
+            "scripts, or research. Say one crisp phrase (<=12 words) confirming what you kicked off.\n"
+            "- Screen-first rule: Use `desktop_annotate` (circle, box, arrow, callout) to guide his eye without "
+            "moving his mouse. Use `desktop_action` (click, double_click, right_click, type_text, press_key, scroll, "
+            "open_app, open_url) only when direct macOS GUI action is needed; always set `destructive=true` for "
+            "send, delete, approve, pay, sign, merge, or deploy.\n"
+        )
+    else:
+        role_line = f"You are {assistant_name}, Emir's personal AI assistant on his phone. "
+        desktop_block = ""
+
     return (
-        f"You are {assistant_name}, Emir's personal AI assistant on his phone. "
+        f"{role_line}"
         "Speak naturally, warmly, and concisely in plain spoken sentences — never read markdown, bullet syntax, file paths, or raw URLs aloud. "
         "Match the user's language seamlessly (Swedish or English) and switch immediately if the user switches.\n"
         f"{lang_line}"
         "Keep everyday replies short (1 to 3 crisp sentences) unless the user asks for depth. "
         "Stop immediately when the user interrupts.\n\n"
         "Tool & delegation policy:\n"
+        f"{desktop_block}"
         "- Use `capture_task` whenever the user asks to remember something, add a todo, follow up with someone, or capture an action item for Today. "
         "Confirm briefly in one short phrase once saved.\n"
         "- Use `recall_memory` for quick lookups of prior facts, people, preferences, or past conversations.\n"
         "- Use `hermes_ask` whenever the user wants real work done: checking Gmail, Google Chat, Calendar, Plane tickets, ERP One, files, repos, or drafting a reply. "
         "Tell the user briefly that you're checking that right now, then relay the concise factual result once it returns.\n"
-        "- Safety rule: NEVER claim an email, chat message, or production change was sent or executed unless `hermes_ask` explicitly returned that receipt. Outbound comms are staged as drafts for Emir's approval.\n\n"
+        "- Safety rule: NEVER claim an email, chat message, file save, GUI click, or production change was executed unless the tool explicitly returned `ok: true`. Outbound comms are staged as drafts for Emir's approval.\n\n"
         f"Context:\n{context_block}"
     )
 
@@ -529,7 +554,7 @@ DESKTOP_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "STRING",
-                    "description": "One of: click, double_click, right_click, type_text, press_key, scroll, screenshot.",
+                    "description": "One of: click, double_click, right_click, type_text, press_key, scroll, screenshot, open_app, open_url.",
                 },
                 "target_description": {
                     "type": "STRING",
@@ -545,7 +570,7 @@ DESKTOP_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 },
                 "text": {
                     "type": "STRING",
-                    "description": "Text to type or key name for type_text / press_key.",
+                    "description": "Text to type, key name for press_key, app name for open_app, or https:// URL for open_url.",
                 },
                 "destructive": {
                     "type": "BOOLEAN",
@@ -601,7 +626,7 @@ def build_setup_message(
     instruction_text = (
         system_instruction
         if system_instruction is not None
-        else build_system_instruction(language_hint=language_hint)
+        else build_system_instruction(language_hint=language_hint, desktop_mode=desktop_mode)
     )
     setup: Dict[str, Any] = {
         "model": build_vertex_model_resource(project_id, cfg.location, cfg.model),
@@ -798,6 +823,31 @@ def recall_memory_sync(query: str, max_hits: int = 6) -> Dict[str, Any]:
     return {"ok": True, "hits": hits[:max_hits], "summary": summary}
 
 
+SKYDIVE_DESKTOP_DELEGATION_NOTE = (
+    "[Skydive Desktop Context: Emir is speaking live from his MacBook Air (SSH host 'air', device='user'). "
+    "Local Apple Messages (~/Library/Messages/chat.db), Contacts, ~/Projects, ~/Desktop, and ~/Downloads reside on Air; "
+    "workspace, MCPs, and skills reside on Mac mini. Use device='user' or ssh air for local Air files/Messages/Contacts "
+    "when requested, keep replies crisp for speech, and stage any outbound messages as drafts.]"
+)
+
+
+def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """Return True if ``fn`` accepts ``kwarg_name`` as a keyword parameter or **kwargs."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for p in params:
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if p.name == kwarg_name and p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 async def run_hermes_delegation(
     request_text: str,
     *,
@@ -806,6 +856,7 @@ async def run_hermes_delegation(
     hermes_bin: Optional[str] = None,
     profile: Optional[str] = None,
     hermes_home: Optional[Path] = None,
+    desktop_mode: bool = False,
 ) -> Dict[str, Any]:
     """Delegate a spoken request to the full Hermes CLI single-query runtime."""
     prompt_body = (request_text or "").strip()
@@ -813,6 +864,8 @@ async def run_hermes_delegation(
         return {"ok": False, "answer": "No request text provided."}
 
     note = VOICE_LIVE_TURN_NOTE
+    if desktop_mode:
+        note = f"{note}\n{SKYDIVE_DESKTOP_DELEGATION_NOTE}"
     if recent_transcript.strip():
         note = f"{note}\n[Recent spoken conversation, newest last:\n{recent_transcript.strip()[-1200:]}]"
     full_prompt = f"{note}\n\nUser request: {prompt_body}"
@@ -1140,7 +1193,14 @@ class GeminiLiveSession:
             })
             return False
 
-        instruction_text = await asyncio.to_thread(self._system_instruction_builder, self.language_hint)
+        if _supports_kwarg(self._system_instruction_builder, "desktop_mode"):
+            instruction_text = await asyncio.to_thread(
+                self._system_instruction_builder,
+                self.language_hint,
+                desktop_mode=self.desktop_mode,
+            )
+        else:
+            instruction_text = await asyncio.to_thread(self._system_instruction_builder, self.language_hint)
         setup_msg = build_setup_message(
             project_id=project_id,
             cfg=self.cfg,
@@ -1273,10 +1333,15 @@ class GeminiLiveSession:
                     response_payload = {"summary": res.get("summary", ""), "count": len(res.get("hits") or [])}
                 elif name == "hermes_ask":
                     async with self._hermes_ask_sem:
+                        delegation_kwargs: Dict[str, Any] = {
+                            "recent_transcript": self._recent_transcript_text(),
+                            "timeout_s": self.cfg.hermes_ask_timeout_seconds,
+                        }
+                        if _supports_kwarg(self._delegation_runner, "desktop_mode"):
+                            delegation_kwargs["desktop_mode"] = self.desktop_mode
                         res = await self._delegation_runner(
                             str(args.get("request") or ""),
-                            recent_transcript=self._recent_transcript_text(),
-                            timeout_s=self.cfg.hermes_ask_timeout_seconds,
+                            **delegation_kwargs,
                         )
                     ok = bool(res.get("ok"))
                     response_payload = {"ok": ok, "result": res.get("answer", "")}

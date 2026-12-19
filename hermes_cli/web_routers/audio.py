@@ -245,9 +245,9 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         with grant_home_scope(grant), _config_profile_scope(profile):
             return resolve_vertex_auth(c)
 
-    def _scoped_instruction(language_hint):
+    def _scoped_instruction(language_hint, *, desktop_mode: bool = False):
         with grant_home_scope(grant), _config_profile_scope(profile):
-            return build_system_instruction(language_hint)
+            return build_system_instruction(language_hint, desktop_mode=desktop_mode)
 
     def _scoped_memory(query):
         with grant_home_scope(grant), _config_profile_scope(profile):
@@ -261,13 +261,20 @@ async def gemini_live_ws(ws: WebSocket) -> None:
         await ws.close(code=1011)
         return
 
-    async def _scoped_delegation(request_text, *, recent_transcript="", timeout_s=90.0):
+    async def _scoped_delegation(
+        request_text,
+        *,
+        recent_transcript="",
+        timeout_s=90.0,
+        desktop_mode: bool = False,
+    ):
         return await run_hermes_delegation(
             request_text,
             recent_transcript=recent_transcript,
             timeout_s=timeout_s,
             profile=profile,
             hermes_home=scoped_home,
+            desktop_mode=desktop_mode,
         )
 
     session = GeminiLiveSession(

@@ -1124,5 +1124,115 @@ async def test_hardening_r2_cancel_during_supersede_releases_fence_and_session(m
         mod._ACTIVE_SESSIONS.pop(key, None)
 
 
+def test_desktop_mode_system_instruction_and_tools():
+    """Skydive desktop_mode uses desktop-aware persona, CLI-first guidance, and open_app/open_url tools."""
+    from speech.voice.vertex_gemini_live import build_system_instruction
+
+    phone_prompt = build_system_instruction(language_hint="sv")
+    desktop_prompt = build_system_instruction(language_hint="sv", desktop_mode=True)
+
+    assert "on his phone" in phone_prompt
+    assert "You are Techzola," in desktop_prompt
+    assert "on his MacBook Air desktop (Skydive)" in desktop_prompt
+    assert "on his phone" not in desktop_prompt
+    assert "Stream-of-consciousness rule" in desktop_prompt
+    assert "CLI/API-first rule" in desktop_prompt
+    assert "desktop_annotate" in desktop_prompt
+    assert "desktop_action" in desktop_prompt
+
+    cfg = GeminiLiveConfig(desktop_vision_enabled=True)
+    setup = build_setup_message(project_id="uop-atlas", cfg=cfg, desktop_mode=True)["setup"]
+    instr = setup["systemInstruction"]["parts"][0]["text"]
+    assert "on his MacBook Air desktop (Skydive)" in instr
+
+    decls = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
+    action_desc = decls["desktop_action"]["parameters"]["properties"]["action"]["description"]
+    assert "open_app" in action_desc
+    assert "open_url" in action_desc
+
+
+@pytest.mark.asyncio
+async def test_desktop_mode_propagates_to_builder_and_delegation():
+    """GeminiLiveSession forwards desktop_mode=True to both instruction builder and hermes_ask delegation."""
+    from speech.voice.vertex_gemini_live import build_system_instruction
+
+    seen_builder: list[bool] = []
+    seen_delegation: list[bool] = []
+
+    def fake_builder(language_hint, *, desktop_mode: bool = False):
+        seen_builder.append(desktop_mode)
+        return build_system_instruction(language_hint, desktop_mode=desktop_mode)
+
+    async def fake_delegation(request_text, *, recent_transcript="", timeout_s=90.0, desktop_mode: bool = False):
+        seen_delegation.append(desktop_mode)
+        return {"ok": True, "answer": f"handled desktop={desktop_mode}: {request_text}"}
+
+    vertex_ws = FakeVertexWebSocket([
+        {"setupComplete": {}},
+        {
+            "toolCall": {
+                "functionCalls": [
+                    {
+                        "id": "call-desk-1",
+                        "name": "hermes_ask",
+                        "args": {"request": "Save summary to ~/Projects"},
+                    }
+                ]
+            }
+        },
+    ])
+
+    async def _connect(_uri: str, _tok: str):
+        return vertex_ws
+
+    client_ws = FakeClientWebSocket([{"type": "websocket.disconnect"}])
+    session = GeminiLiveSession(
+        client_ws,
+        cfg=GeminiLiveConfig(ambient_extraction=False, persist_transcripts=False, desktop_vision_enabled=True),
+        principal_key="emir-desktop-prop-test",
+        auth_resolver=lambda _cfg: ("tok", "uop-atlas"),
+        vertex_connector=_connect,
+        system_instruction_builder=fake_builder,
+        delegation_runner=fake_delegation,
+        desktop_mode=True,
+    )
+    await session.run()
+
+    assert seen_builder == [True]
+    assert seen_delegation == [True]
+
+
+@pytest.mark.asyncio
+async def test_run_hermes_delegation_injects_skydive_desktop_context(monkeypatch):
+    """run_hermes_delegation includes Air/CLI context when desktop_mode=True and omits it in phone mode."""
+    import os
+    from speech.voice.vertex_gemini_live import run_hermes_delegation
+
+    captured_prompts: list[str] = []
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"Done.", b""
+
+    async def fake_exec(*cmd, **_kwargs):
+        captured_prompts.append(str(cmd[-1]))
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(os.path, "isfile", lambda _p: True)
+
+    res_desk = await run_hermes_delegation("Grab messages from Alfred", hermes_bin="/bin/hermes", desktop_mode=True)
+    res_phone = await run_hermes_delegation("Check my calendar", hermes_bin="/bin/hermes", desktop_mode=False)
+
+    assert res_desk["ok"] is True
+    assert res_phone["ok"] is True
+    assert "Skydive Desktop Context" in captured_prompts[0]
+    assert "chat.db" in captured_prompts[0]
+    assert "Skydive Desktop Context" not in captured_prompts[1]
+
+
+
 
 
