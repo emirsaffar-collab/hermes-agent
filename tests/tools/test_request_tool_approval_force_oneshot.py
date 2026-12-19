@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from agent.shell_hooks import _parse_pre_tool_call
+from approval import context as approval_context, gate as approval
 from hermes_cli import plugins
-from tools import approval, approval_context
 
 
 class TestShellHookParseApproveExtensions:
@@ -57,7 +57,7 @@ class TestPluginsDispatchApproveExtensions:
             return {"approved": True}
 
         monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", fake_invoke)
-        monkeypatch.setattr("tools.approval.request_tool_approval", fake_request)
+        monkeypatch.setattr("approval.gate.request_tool_approval", fake_request)
 
         block_msg, modified = plugins._dispatch_pre_tool_call_hooks(
             "mcp__gmail_selfhosted__send_draft", {"draft_id": "r-123"},

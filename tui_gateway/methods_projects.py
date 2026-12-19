@@ -63,6 +63,23 @@ def _pick(params: dict, *keys: str) -> dict:
     return {k: params.get(k) for k in keys}
 
 
+def _validated_agents(params: dict):
+    """The optional ``agents`` list, normalized/validated against live profiles."""
+    raw = params.get("agents")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("agents must be a list of profile names")
+    from hermes_cli import profiles
+    names = []
+    for agent in raw:
+        name = profiles.normalize_profile_name(agent)
+        if name != "default" and not profiles.profile_exists(name):
+            raise ValueError(f"unknown agent: {name}")
+        names.append(name)
+    return names
+
+
 def _register_project_mutator(suffix: str, fn_name: str, takes_path: bool, kwargs_of) -> None:
     """``projects.<suffix>``: resolve ``params['id']`` (5062 when missing), call
     ``pdb.<fn_name>(conn, id[, path], **kwargs_of(params))``, answer with the refreshed project."""
@@ -98,6 +115,7 @@ def _(rid, params, pdb, conn) -> dict:
 def _(rid, params, pdb, conn) -> dict:
     pid = pdb.create_project(
         conn, name=str(params.get("name") or ""), folders=params.get("folders") or [],
+        agents=_validated_agents(params),
         **_pick(params, "slug", "primary_path", "description", "icon", "color", "board_slug"))
     if params.get("use"):
         pdb.set_active(conn, pid)
@@ -105,6 +123,13 @@ def _(rid, params, pdb, conn) -> dict:
     record_feature_used("projects")
     proj = pdb.get_project(conn, pid)
     return _ok(rid, {"project": proj.to_dict() if proj else None})
+
+
+@_projects_method("projects.set_agents")
+def _(rid, params, pdb, conn) -> dict:
+    proj = _require_project(pdb, conn, params)
+    updated = pdb.set_project_agents(conn, proj.id, _validated_agents(params) or [])
+    return _ok(rid, {"project": updated.to_dict()})  # ty: ignore[unresolved-reference]
 
 
 @_projects_method("projects.archive")
@@ -134,6 +159,97 @@ def _(rid, params, pdb, conn) -> dict:
     return _ok(rid, {
         "project": proj.to_dict() if proj else None, "cwd": cwd,
         "branch": git_probe.branch(cwd)})
+
+
+# ── persistent project services ───────────────────────────────────────────────────────────────
+
+
+@_projects_method("projects.services.list")
+def _(rid, params, pdb, conn) -> dict:
+    from hermes_cli import project_services as psvc
+
+    project_key = str(params.get("project_key") or "").strip()
+    worktree_path = str(params.get("worktree_path") or "").strip() or None
+    services = psvc.list_services(conn, project_key, worktree_path=worktree_path) if project_key else []
+    running = psvc.list_running_services_for_worktree(conn, worktree_path) if worktree_path else []
+    return _ok(rid, {"services": services, "running_for_worktree": running})
+
+
+@_projects_method("projects.services.save")
+def _(rid, params, pdb, conn) -> dict:
+    from hermes_cli import project_services as psvc
+
+    svc = psvc.save_service(
+        conn,
+        project_key=str(params.get("project_key") or ""),
+        service_id=params.get("id"),
+        name=str(params.get("name") or ""),
+        command=str(params.get("command") or ""),
+        cwd_rel=str(params.get("cwd_rel") or ""),
+        port_mode=str(params.get("port_mode") or "auto"),
+        fixed_port=params.get("fixed_port"),
+        env=params.get("env"),
+        worktree_path=str(params.get("worktree_path") or "").strip() or None,
+    )
+    return _ok(rid, {"service": svc})
+
+
+@_projects_method("projects.services.delete")
+def _(rid, params, pdb, conn) -> dict:
+    from hermes_cli import project_services as psvc
+
+    service_id = str(params.get("service_id") or "").strip()
+    if not service_id:
+        raise ValueError("service_id is required")
+    return _ok(rid, psvc.delete_service(conn, service_id))
+
+
+@_projects_method("projects.services.start")
+def _(rid, params, pdb, conn) -> dict:
+    from hermes_cli import project_services as psvc
+
+    service_id = str(params.get("service_id") or "").strip()
+    worktree_path = str(params.get("worktree_path") or "").strip()
+    if not service_id or not worktree_path:
+        raise ValueError("service_id and worktree_path are required")
+    return _ok(rid, {"service": psvc.start_service(conn, service_id, worktree_path)})
+
+
+@_projects_method("projects.services.stop")
+def _(rid, params, pdb, conn) -> dict:
+    from hermes_cli import project_services as psvc
+
+    service_id = str(params.get("service_id") or "").strip()
+    worktree_path = str(params.get("worktree_path") or "").strip() or None
+    if service_id:
+        return _ok(rid, psvc.stop_service(conn, service_id, worktree_path=worktree_path))
+    if worktree_path:
+        stopped = psvc.stop_services_for_worktree(conn, worktree_path)
+        return _ok(rid, {"stopped": stopped, "service": None})
+    raise ValueError("service_id or worktree_path is required")
+
+
+@_projects_method("projects.services.restart")
+def _(rid, params, pdb, conn) -> dict:
+    from hermes_cli import project_services as psvc
+
+    service_id = str(params.get("service_id") or "").strip()
+    worktree_path = str(params.get("worktree_path") or "").strip()
+    if not service_id or not worktree_path:
+        raise ValueError("service_id and worktree_path are required")
+    return _ok(rid, {"service": psvc.restart_service(conn, service_id, worktree_path)})
+
+
+@_projects_method("projects.services.logs")
+def _(rid, params, pdb, conn) -> dict:
+    from hermes_cli import project_services as psvc
+
+    service_id = str(params.get("service_id") or "").strip()
+    if not service_id:
+        raise ValueError("service_id is required")
+    worktree_path = str(params.get("worktree_path") or "").strip() or None
+    tail_bytes = int(params.get("tail_bytes") or psvc.SERVICE_LOG_TAIL_DEFAULT)
+    return _ok(rid, psvc.read_service_logs(conn, service_id, worktree_path=worktree_path, tail_bytes=tail_bytes))
 
 
 def _non_workspace_dirs() -> set[str]:
@@ -519,91 +635,3 @@ def register(server) -> None:
 
 
 # ── persistent project services ───────────────────────────────────────────────────────────────
-
-
-@_projects_method("projects.services.list")
-def _(rid, params, pdb, conn) -> dict:
-    from hermes_cli import project_services as psvc
-
-    project_key = str(params.get("project_key") or "").strip()
-    worktree_path = str(params.get("worktree_path") or "").strip() or None
-    services = psvc.list_services(conn, project_key, worktree_path=worktree_path) if project_key else []
-    running = psvc.list_running_services_for_worktree(conn, worktree_path) if worktree_path else []
-    return _ok(rid, {"services": services, "running_for_worktree": running})
-
-
-@_projects_method("projects.services.save")
-def _(rid, params, pdb, conn) -> dict:
-    from hermes_cli import project_services as psvc
-
-    svc = psvc.save_service(
-        conn,
-        project_key=str(params.get("project_key") or ""),
-        service_id=params.get("id"),
-        name=str(params.get("name") or ""),
-        command=str(params.get("command") or ""),
-        cwd_rel=str(params.get("cwd_rel") or ""),
-        port_mode=str(params.get("port_mode") or "auto"),
-        fixed_port=params.get("fixed_port"),
-        env=params.get("env"),
-        worktree_path=str(params.get("worktree_path") or "").strip() or None,
-    )
-    return _ok(rid, {"service": svc})
-
-
-@_projects_method("projects.services.delete")
-def _(rid, params, pdb, conn) -> dict:
-    from hermes_cli import project_services as psvc
-
-    service_id = str(params.get("service_id") or "").strip()
-    if not service_id:
-        raise ValueError("service_id is required")
-    return _ok(rid, psvc.delete_service(conn, service_id))
-
-
-@_projects_method("projects.services.start")
-def _(rid, params, pdb, conn) -> dict:
-    from hermes_cli import project_services as psvc
-
-    service_id = str(params.get("service_id") or "").strip()
-    worktree_path = str(params.get("worktree_path") or "").strip()
-    if not service_id or not worktree_path:
-        raise ValueError("service_id and worktree_path are required")
-    return _ok(rid, {"service": psvc.start_service(conn, service_id, worktree_path)})
-
-
-@_projects_method("projects.services.stop")
-def _(rid, params, pdb, conn) -> dict:
-    from hermes_cli import project_services as psvc
-
-    service_id = str(params.get("service_id") or "").strip()
-    worktree_path = str(params.get("worktree_path") or "").strip() or None
-    if service_id:
-        return _ok(rid, psvc.stop_service(conn, service_id, worktree_path=worktree_path))
-    if worktree_path:
-        stopped = psvc.stop_services_for_worktree(conn, worktree_path)
-        return _ok(rid, {"stopped": stopped, "service": None})
-    raise ValueError("service_id or worktree_path is required")
-
-
-@_projects_method("projects.services.restart")
-def _(rid, params, pdb, conn) -> dict:
-    from hermes_cli import project_services as psvc
-
-    service_id = str(params.get("service_id") or "").strip()
-    worktree_path = str(params.get("worktree_path") or "").strip()
-    if not service_id or not worktree_path:
-        raise ValueError("service_id and worktree_path are required")
-    return _ok(rid, {"service": psvc.restart_service(conn, service_id, worktree_path)})
-
-
-@_projects_method("projects.services.logs")
-def _(rid, params, pdb, conn) -> dict:
-    from hermes_cli import project_services as psvc
-
-    service_id = str(params.get("service_id") or "").strip()
-    if not service_id:
-        raise ValueError("service_id is required")
-    worktree_path = str(params.get("worktree_path") or "").strip() or None
-    tail_bytes = int(params.get("tail_bytes") or psvc.SERVICE_LOG_TAIL_DEFAULT)
-    return _ok(rid, psvc.read_service_logs(conn, service_id, worktree_path=worktree_path, tail_bytes=tail_bytes))

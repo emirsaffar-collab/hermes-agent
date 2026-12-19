@@ -340,14 +340,21 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
         return [SessionId(key[len(RECEIPT_PREFIX):]) for key in self._committed()[0] if isinstance(key, str) and key.startswith(RECEIPT_PREFIX)]
 
     def acp_session_ids(self) -> list[SessionId]:
-        sessions = self._committed()[1]
+        meta, sessions = self._committed()[0], self._committed()[1]
         seen: list[SessionId] = []
         seen_set: set[str] = set()
         for sid, row in sessions.items():
             if row.get("ended_at") is not None:
                 continue
             source = row.get("source")
-            if source == "acp" or (source == "local" and row.get("created_source") == "acp"):
+            is_acp = source == "acp" or (
+                source == "local"
+                and (
+                    row.get("created_source") == "acp"
+                    or (row.get("created_source") is None and _RECEIPT_PREFIX + sid in meta)
+                )
+            )
+            if is_acp:
                 owner = row.get("chat_id") or sid
                 if owner not in seen_set:
                     seen_set.add(owner)

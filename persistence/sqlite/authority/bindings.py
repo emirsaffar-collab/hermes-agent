@@ -103,7 +103,26 @@ class SQLiteSessionBindingRepository:
 
     def acp_session_ids(self) -> list[SessionId]:
         with refused():
-            return [SessionId(sid) for sid in _local.acp_session_ids(self._store.holder())]
+            seen: list[SessionId] = []
+            seen_set: set[str] = set()
+            for sid in _local.acp_session_ids(self._store.holder()):
+                if sid not in seen_set:
+                    seen_set.add(sid)
+                    seen.append(SessionId(sid))
+            from ..conversation._store.local import POLICY_PREFIX
+            with self._store.holder()._read_ctx() as conn:
+                legacy_rows = conn.execute(
+                    "SELECT DISTINCT COALESCE(NULLIF(chat_id, ''), id) AS session_id "
+                    "FROM sessions "
+                    "WHERE source = 'local' AND created_source IS NULL AND ended_at IS NULL "
+                    "AND EXISTS (SELECT 1 FROM state_meta WHERE key = ? || sessions.id)",
+                    (POLICY_PREFIX,),
+                ).fetchall()
+            for (sid,) in legacy_rows:
+                if sid not in seen_set:
+                    seen_set.add(sid)
+                    seen.append(SessionId(sid))
+            return seen
 
     def list_lineages(self) -> list[LocalLineage]:
         with refused():
