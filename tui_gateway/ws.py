@@ -12,6 +12,7 @@ import concurrent.futures
 import itertools
 import json
 import logging
+import os
 import socket
 import threading
 import time
@@ -544,6 +545,25 @@ async def _settle(tasks: set[asyncio.Task], *, cancel: bool, bounded: bool) -> N
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _ws_unblock_reader_enabled() -> bool:
+    """Opt-in P50-A switch: decouple concurrent reads from the serial queue and fail-fast (-32029)
+    on lane saturation so the WS reader never parks and gateway.ping stays live."""
+    return os.environ.get("HERMES_WS_UNBLOCK_READER", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _ws_busy_error(req: Any, reason: str) -> dict:
+    req_id = req.get("id") if isinstance(req, dict) else None
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": -32029,
+            "message": f"{reason.replace('_', ' ')}",
+            "data": {"reason": reason, "retryable": True},
+        },
+    }
+
+
 class _WSDispatchLanes:
     """One connection's dispatch lanes and their teardown.
 
@@ -749,8 +769,11 @@ class _WSDispatchLanes:
         params = self._params(req)
         if self._any_socket_read(method, params):
             return True
-        return (self.authority_connection is not None and method in _WS_OWNER_READ_METHODS
-                and params.get("refresh") is not True)
+        if self.authority_connection is None or params.get("refresh") is True:
+            return False
+        if method in _WS_OWNER_READ_METHODS:
+            return True
+        return _ws_unblock_reader_enabled() and method == "complete.slash"
 
     def _runs_beside(self, req: Any, method: Any) -> bool:
         """At the queue head: an owner projection runs beside the lane only for a session already live
@@ -823,8 +846,20 @@ class _WSDispatchLanes:
         if recorded_at:
             seq = getattr(self, "_receipt_seq", None)
             received[id(req)] = (received_at, next(seq) if seq is not None else 0)
+        unblock = _ws_unblock_reader_enabled()
         try:
             if method in _WS_CONTROL_METHODS:
+                if unblock and self.control_pending.full():
+                    if recorded_at:
+                        received.pop(id(req), None)
+                    if isinstance(req, dict) and "id" in req:
+                        await self.reply(
+                            _ws_busy_error(req, "control_lane_busy"),
+                            "send_failed",
+                            "ws busy reply failed peer=%s method=%s",
+                            self.peer, method,
+                        )
+                    return
                 # Sorted onto the control lane by the READER, before the serial queue: a frame parked
                 # in ``pending`` behind the handler the serial lane is inside is exactly what the
                 # caller's request deadline kills. Past the control bound the reader parks on
@@ -833,9 +868,55 @@ class _WSDispatchLanes:
                 await self.bounded_park(self.control_pending.put(req), "control_pending.put")
                 return
             if self._concurrent_read(req, method):
+                if unblock:
+                    # Never park the reader behind read_admission or behind a slow serial RPC:
+                    # shed excess concurrent reads with retryable -32029 so gateway.ping stays live,
+                    # and launch admitted reads that can run beside the lane directly instead of queuing behind pending.
+                    if self.read_admission.locked():
+                        if recorded_at:
+                            received.pop(id(req), None)
+                        if isinstance(req, dict) and "id" in req:
+                            await self.reply(
+                                _ws_busy_error(req, "read_lane_busy"),
+                                "send_failed",
+                                "ws busy reply failed peer=%s method=%s",
+                                self.peer, method,
+                            )
+                        return
+                    await self.read_admission.acquire()
+                    if self._runs_beside(req, method):
+                        task = asyncio.create_task(self._dispatch_concurrent_read(req))
+                        self.concurrent_reads.add(task)
+                        task.add_done_callback(self._finish_concurrent_read)
+                        return
+                    if self.pending.full():
+                        self.read_admission.release()
+                        if recorded_at:
+                            received.pop(id(req), None)
+                        if isinstance(req, dict) and "id" in req:
+                            await self.reply(
+                                _ws_busy_error(req, "serial_lane_busy"),
+                                "send_failed",
+                                "ws busy reply failed peer=%s method=%s",
+                                self.peer, method,
+                            )
+                        return
+                    self.pending.put_nowait(req)
+                    return
                 # A read past the waiting cap parks the reader, as the serial lane did; released
                 # when its task ends (a read cancelled before it ran releases it too).
                 await self.bounded_park(self.read_admission.acquire(), "read_admission.acquire")
+            if unblock and self.pending.full():
+                if recorded_at:
+                    received.pop(id(req), None)
+                if isinstance(req, dict) and "id" in req:
+                    await self.reply(
+                        _ws_busy_error(req, "serial_lane_busy"),
+                        "send_failed",
+                        "ws busy reply failed peer=%s method=%s",
+                        self.peer, method,
+                    )
+                return
             await self.bounded_park(self.pending.put(req), "pending.put")
         except BaseException:
             if recorded_at:
