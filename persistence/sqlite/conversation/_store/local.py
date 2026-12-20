@@ -2,6 +2,7 @@
 
 
 import json
+import os
 import threading
 from collections import OrderedDict
 
@@ -14,6 +15,22 @@ API_BINDING_PREFIX = 'gateway.api.binding.v1.'
 
 
 API_DECLARED_PREFIX = 'gateway.api.conversation.v1.'
+
+
+LOCAL_LINEAGE_VERSION_KEY = 'gateway.local_lineage_version.v1'
+
+
+def bump_local_lineage_version(conn) -> None:
+    """Atomically advance the semantic lineage version inside the writer's transaction."""
+    conn.execute(
+        "INSERT INTO state_meta(key, value) VALUES(?, '1') "
+        "ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+        (LOCAL_LINEAGE_VERSION_KEY,),
+    )
+
+
+def _lineage_version_cache_enabled() -> bool:
+    return os.environ.get("HERMES_LINEAGE_VERSION_CACHE", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _policy_target(raw):
@@ -49,6 +66,8 @@ def retire_local_receipts(conn, session_ids):
                                                 (API_DECLARED_PREFIX + '*',)) if value in targets]
     gone += [API_BINDING_PREFIX + sid for sid in targets]
     conn.executemany('DELETE FROM state_meta WHERE key=?', [(key,) for key in gone])
+    if any(key.startswith(POLICY_PREFIX) for key in gone):
+        bump_local_lineage_version(conn)
 
 
 def local_lineage_owner(conn, session_id):
@@ -120,6 +139,22 @@ def _lineage_version(conn):
     return conn.total_changes, conn.execute('PRAGMA main.data_version').fetchone()[0]
 
 
+def _lineage_semantic_version(conn):
+    """Lineage-scoped version token immune to unrelated message/heartbeat/cron commits.
+    Uses a PK lookup on LOCAL_LINEAGE_VERSION_KEY plus a covering-index-only scan on
+    idx_state_meta_local_lineage (zero blob reads)."""
+    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (LOCAL_LINEAGE_VERSION_KEY,)).fetchone()
+    ver = int(row[0]) if row and str(row[0]).isdigit() else 0
+    cnt, total_len = conn.execute(
+        f'SELECT COUNT(*), COALESCE(SUM({LOCAL_LINEAGE_LEN_EXPR}), 0) '
+        f'FROM state_meta WHERE {LOCAL_LINEAGE_LEN_EXPR} > 1'
+    ).fetchone()
+    return ver, cnt, total_len
+
+
+_SHARED_LINEAGE_CACHE_KEY = '_shared_lineage'
+
+
 def _copy_lineage_index(value):
     superseded, heads = value
     return set(superseded), {key: (owner, list(lineage)) for key, (owner, lineage) in heads.items()}
@@ -129,24 +164,27 @@ def _cached_local_lineage_index(db, conn):
     # Owned by this SessionDB, not a process-global path/id cache. Bound retained connections
     # across read-pool churn and close/reopen; a closed/replaced connection cannot match a new one.
     cache, lock = db.__dict__.setdefault('_local_lineage_cache', (OrderedDict(), threading.Lock()))
+    semantic = _lineage_version_cache_enabled()
+    cache_key = _SHARED_LINEAGE_CACHE_KEY if semantic else conn
     if conn.in_transaction:
         # A snapshot or uncommitted answer must never outlive its transaction (including rollback).
         with lock:
-            cache.pop(conn, None)
+            cache.pop(cache_key, None)
         return local_lineage_index(conn)
-    version = _lineage_version(conn)
+    version_fn = _lineage_semantic_version if semantic else _lineage_version
+    version = version_fn(conn)
     with lock:
-        saved = cache.get(conn)
+        saved = cache.get(cache_key)
         if saved is not None and saved[0] == version:
-            cache.move_to_end(conn)
+            cache.move_to_end(cache_key)
             return _copy_lineage_index(saved[1])
     value = local_lineage_index(conn)
     # A concurrent writer may commit between the receipt scan and the end_reason reads. Never
     # publish that in-flight projection as a stable cache entry; the next call must rebuild it.
-    if not conn.in_transaction and _lineage_version(conn) == version:
+    if not conn.in_transaction and version_fn(conn) == version:
         with lock:
-            cache[conn] = (version, value)
-            cache.move_to_end(conn)
+            cache[cache_key] = (version, value)
+            cache.move_to_end(cache_key)
             if len(cache) > 8:
                 cache.popitem(last=False)
     return _copy_lineage_index(value)

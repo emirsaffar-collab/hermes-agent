@@ -597,9 +597,21 @@ def _finish_tree_build(key: tuple, slot: dict, future) -> None:
 _TREE_RPC_METHODS = frozenset({"projects.tree", "projects.project_sessions"})
 _tree_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="tui-tree")
 atexit.register(lambda: _tree_pool.shutdown(wait=False, cancel_futures=True))
+def _resolve_tree_build_cap() -> int:
+    """Resolve concurrent projects.tree build slot cap from HERMES_TREE_BUILD_CAP (default 2, clamp 1..8)."""
+    raw = os.environ.get("HERMES_TREE_BUILD_CAP", "").strip()
+    if not raw:
+        return 2
+    try:
+        val = int(raw)
+    except ValueError:
+        return 2
+    return max(1, min(8, val))
+
+
 _TREE_BUILD_LOCK = threading.Lock()
 _TREE_BUILDS: dict[tuple, dict] = {}
-_TREE_BUILD_CAP = 2
+_TREE_BUILD_CAP = _resolve_tree_build_cap()
 _TREE_BUILD_SLOTS = threading.BoundedSemaphore(_TREE_BUILD_CAP)
 
 

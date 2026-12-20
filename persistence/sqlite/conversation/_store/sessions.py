@@ -555,12 +555,23 @@ def promote_to_session_reset(holder: StoreHolder, session_id: str, reason: str =
     now = time.time()
     # /new and policy auto-resets promote rather than end_session, so the
     # generation advances here too — same transaction, only when written.
-    try:
-        return bool(holder._execute_write(lambda conn: _end_and_bump(holder,
-            conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND (ended_at IS NULL "
+    def _do_promote(conn):
+        changed = _end_and_bump(
+            holder,
+            conn,
+            "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND (ended_at IS NULL "
             f"OR end_reason IN ({_RECOVERABLE_END_REASONS_SQL}))",
-            (now, reason, session_id), session_id, reason,
-        )))
+            (now, reason, session_id),
+            session_id,
+            reason,
+        )
+        if changed and reason == "session_reset":
+            from persistence.sqlite.conversation._store.local import bump_local_lineage_version
+            bump_local_lineage_version(conn)
+        return changed
+
+    try:
+        return bool(holder._execute_write(_do_promote))
     except Exception:  # health: allow BLE001 -- a failed end answers False
         return False
 
