@@ -57,6 +57,8 @@ class DurableTurnLease:
         # admission, then a timestamp taken BEFORE each successful renewal (the store stamps expiry
         # before its lock wait). Only a successful renewal moves it.
         self._authority_deadline = time.time() + LEASE_TTL_SECONDS if expires_at is None else expires_at
+        self._acquired_monotonic = time.monotonic()
+        self._started_ts = time.time()
         self.stop = threading.Event()
         self.refresh_interval = float(getattr(agent, "_session_turn_lease_refresh_interval", 60.0))
         self._lock = threading.Lock()
@@ -229,6 +231,46 @@ class DurableTurnLease:
         self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
         return False
 
+    @staticmethod
+    def _progress_guard_enabled() -> bool:
+        import os as _os
+        return _os.environ.get("HERMES_TURN_LEASE_PROGRESS_GUARD", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+
+    @staticmethod
+    def _progress_guard_limits() -> tuple[float, float]:
+        """Return ``(no_progress_s, max_age_s)``; ``max_age_s <= 0`` disables the age check."""
+        import os as _os
+        try:
+            no_progress_s = max(60.0, float(_os.environ.get("HERMES_TURN_LEASE_NO_PROGRESS_S", "900")))
+        except (TypeError, ValueError):
+            no_progress_s = 900.0
+        try:
+            max_age_s = max(0.0, float(_os.environ.get("HERMES_TURN_LEASE_MAX_AGE_S", "7200")))
+        except (TypeError, ValueError):
+            max_age_s = 7200.0
+        return no_progress_s, max_age_s
+
+    def _should_release_for_no_progress(self, now_wall: float) -> tuple[bool, str]:
+        """True iff proven no forward progress warrants releasing the lease without killing the turn."""
+        if not self._progress_guard_enabled():
+            return False, ""
+        no_progress_limit_s, max_age_s = self._progress_guard_limits()
+        last_prog = getattr(self.agent, "_last_real_progress_ts", None)
+        if last_prog is None:
+            last_prog = getattr(self.agent, "_last_activity_ts", None)
+        if last_prog is None:
+            last_prog = self._started_ts
+        no_progress_s = max(0.0, now_wall - float(last_prog))
+        turn_age_s = max(0.0, time.monotonic() - self._acquired_monotonic)
+        if no_progress_s >= no_progress_limit_s:
+            return True, f"no_progress={no_progress_s:.1f}s>={no_progress_limit_s:.0f}s age={turn_age_s:.1f}s"
+        # Max turn age NEVER releases a turn that is actively making real progress (<60s since progress).
+        if max_age_s > 0.0 and turn_age_s >= max_age_s and no_progress_s >= 60.0:
+            return True, f"max_age={turn_age_s:.1f}s>={max_age_s:.0f}s no_progress={no_progress_s:.1f}s"
+        return False, ""
+
     def refresh_tick(self):
         """One periodic renewal (every ``refresh_interval`` via the shared scheduler). A real
         miss (rowcount 0) or a non-lock error interrupts the turn. A SQLite lock is a missed
@@ -252,6 +294,17 @@ class DurableTurnLease:
         if self.stop.is_set():
             return False
         started = time.time()
+        should_release, stale_reason = self._should_release_for_no_progress(started)
+        if should_release:
+            logger.warning(
+                "Session turn lease progress guard stopping renewal and releasing stale lease "
+                "(turn left untouched): session=%s %s last_desc=%r",
+                self._current_session_id(), stale_reason,
+                getattr(self.agent, "_last_activity_desc", ""),
+            )
+            self.stop_refresher()
+            self.release()
+            return False
         # The whole renewal must finish before the authority runs out: a renewal still waiting on the
         # write lock past expiry keeps this turn running while a successor reclaims the row. The
         # margin covers one BEGIN IMMEDIATE that blocks in SQLite's busy handler past the patience.

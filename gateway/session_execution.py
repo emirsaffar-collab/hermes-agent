@@ -134,6 +134,10 @@ class GatewaySessionAgentMixin:
             if cached[1] != sig:
                 # Another route (a one-turn /moa, a refreshed credential): the fresh build replaces
                 # this entry, so release the displaced agent instead of orphaning its clients.
+                logger.info(
+                    "Agent cache signature changed for session %s (cached_sig=%s new_sig=%s); evicting cached agent",
+                    ctx.session_key, cached[1], sig,
+                )
                 out.evicted = self._pop_cached_agent_for_eviction()
                 return out
             # cached[2] = message_count at cache time (stale when a second process appended rows);
@@ -146,6 +150,29 @@ class GatewaySessionAgentMixin:
             # Re-validate the outside-lock dead-session peek against the tuple read under THIS lock:
             # a stale "dead" verdict must never be applied to a different (possibly live) agent.
             if sid_mismatch and dead and cached_sid == peek_sid:
+                import os as _os
+                _rebind_ended = (
+                    _os.environ.get("HERMES_AGENT_CACHE_STABLE_SIG", "").strip().lower() in ("1", "true", "yes", "on")
+                    and str(ctx.session_key).startswith("agent:main:local:")
+                    and ctx.session_id
+                )
+                if _rebind_ended:
+                    out.agent = cached[0]
+                    out.agent.session_id = ctx.session_id
+                    if hasattr(out.agent, "_last_flushed_db_idx"):
+                        out.agent._last_flushed_db_idx = 0
+                    cache[ctx.session_key] = (out.agent, sig, msg_count, ctx.session_id)
+                    if hasattr(cache, "move_to_end"):
+                        with suppress(KeyError):
+                            cache.move_to_end(ctx.session_key)
+                    self._runner._init_cached_agent_for_turn(out.agent, ctx._interrupt_depth)
+                    out.agent.max_iterations = max_iterations
+                    logger.info(
+                        "Agent cache rebound across ended session_id for %s (%s -> %s); preserving warm client",
+                        ctx.session_key, cached_sid, ctx.session_id,
+                    )
+                    out.reused = True
+                    return out
                 logger.info(
                     "Agent cache invalidated for session %s: "
                     "cached agent's session_id %s is ended in "

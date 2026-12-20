@@ -157,8 +157,8 @@ class SessionTranscriptMixin(SessionStoreHost):
                 return entry
             if not self._heal_compression_tip_locked(entry, expected_session_id, target_session_id):
                 return None  # route moved (session_id != expected) or nothing to heal
-            save = self._routing_save_locked(session_key)  # bookkeeping: ``updated_at`` stays
-        self._persist_routing_data(*save)
+            staged = self._route_transition_locked(session_key)  # bookkeeping: ``updated_at`` stays
+        self._persist_route_transition(staged)
         return entry
 
     def _get_transcript_drain_lock(self):
@@ -275,8 +275,8 @@ class SessionTranscriptMixin(SessionStoreHost):
             repointed = [key for key, entry in self._entries.items() if entry.session_id == session_id]
             for key in repointed:
                 self._entries[key].session_id = child_id
-            save = self._routing_save_locked(*repointed)
-        self._persist_routing_data(*save)
+            staged = self._route_transition_locked(*repointed)
+        self._persist_route_transition(staged)
         self._session_owner_hints.pop(child_id, None)
 
     def _append_to_transcript_serialized(self, session_id: str, message: dict[str, Any]) -> None:

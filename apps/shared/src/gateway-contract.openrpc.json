@@ -3031,6 +3031,132 @@
       }
     },
     {
+      "name": "projects.services.delete",
+      "summary": "Stop active runs and delete a persistent project service.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectServicesDeleteParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectServicesDeleteResult"
+        }
+      }
+    },
+    {
+      "name": "projects.services.list",
+      "summary": "List configured persistent services for a project (and/or active services bound to a worktree).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectServicesListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectServicesListResult"
+        }
+      }
+    },
+    {
+      "name": "projects.services.logs",
+      "summary": "Read a bounded UTF-8 tail (<= 64 KiB) from a persistent service's latest run log.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectServicesLogsParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectServicesLogsResult"
+        }
+      }
+    },
+    {
+      "name": "projects.services.restart",
+      "summary": "Restart a persistent project service in a worktree.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectServicesControlParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectServiceResult"
+        }
+      }
+    },
+    {
+      "name": "projects.services.save",
+      "summary": "Create or update a persistent project service definition.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectServicesSaveParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectServiceResult"
+        }
+      }
+    },
+    {
+      "name": "projects.services.start",
+      "summary": "Start a persistent project service in a worktree (survives /stop and worker rollover).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectServicesControlParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectServiceResult"
+        }
+      }
+    },
+    {
+      "name": "projects.services.stop",
+      "summary": "Stop a running service (or all running services bound to worktree_path).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProjectServicesStopParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectServicesStopResult"
+        }
+      }
+    },
+    {
       "name": "projects.set_active",
       "summary": "Switch (or clear) the active project for the profile.",
       "params": [
@@ -35572,6 +35698,675 @@
         "title": "ProjectResult",
         "type": "object"
       },
+      "ProjectRunningServiceSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "project_key": {
+            "title": "Project Key",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "pid": {
+            "title": "Pid",
+            "type": "integer"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Port"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "project_key",
+          "run_id",
+          "pid"
+        ],
+        "title": "ProjectRunningServiceSummary",
+        "type": "object"
+      },
+      "ProjectServiceInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "project_key": {
+            "title": "Project Key",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "command": {
+            "title": "Command",
+            "type": "string"
+          },
+          "cwd_rel": {
+            "default": "",
+            "title": "Cwd Rel",
+            "type": "string"
+          },
+          "port_mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "fixed",
+              "none"
+            ],
+            "title": "Port Mode",
+            "type": "string"
+          },
+          "fixed_port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Fixed Port"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Env",
+            "type": "object"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "integer"
+          },
+          "status": {
+            "default": "stopped",
+            "enum": [
+              "running",
+              "stopped",
+              "exited"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Port"
+          },
+          "pid": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pid"
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectServiceRunInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "id",
+          "project_key",
+          "name",
+          "command",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ProjectServiceInfo",
+        "type": "object"
+      },
+      "ProjectServiceResult": {
+        "additionalProperties": false,
+        "properties": {
+          "service": {
+            "$ref": "#/components/schemas/ProjectServiceInfo"
+          }
+        },
+        "required": [
+          "service"
+        ],
+        "title": "ProjectServiceResult",
+        "type": "object"
+      },
+      "ProjectServiceRunInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "string"
+          },
+          "worktree_path": {
+            "title": "Worktree Path",
+            "type": "string"
+          },
+          "pid": {
+            "title": "Pid",
+            "type": "integer"
+          },
+          "pgid": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pgid"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Port"
+          },
+          "log_path": {
+            "title": "Log Path",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "stopped",
+              "exited"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "integer"
+          },
+          "stopped_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stopped At"
+          }
+        },
+        "required": [
+          "run_id",
+          "service_id",
+          "worktree_path",
+          "pid",
+          "log_path",
+          "status",
+          "started_at"
+        ],
+        "title": "ProjectServiceRunInfo",
+        "type": "object"
+      },
+      "ProjectServicesControlParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "string"
+          },
+          "worktree_path": {
+            "title": "Worktree Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "worktree_path"
+        ],
+        "title": "ProjectServicesControlParams",
+        "type": "object"
+      },
+      "ProjectServicesDeleteParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id"
+        ],
+        "title": "ProjectServicesDeleteParams",
+        "type": "object"
+      },
+      "ProjectServicesDeleteResult": {
+        "additionalProperties": false,
+        "properties": {
+          "deleted": {
+            "title": "Deleted",
+            "type": "string"
+          },
+          "project_key": {
+            "title": "Project Key",
+            "type": "string"
+          },
+          "stopped": {
+            "default": 0,
+            "title": "Stopped",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted",
+          "project_key"
+        ],
+        "title": "ProjectServicesDeleteResult",
+        "type": "object"
+      },
+      "ProjectServicesListParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "project_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Key"
+          },
+          "worktree_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Worktree Path"
+          }
+        },
+        "title": "ProjectServicesListParams",
+        "type": "object"
+      },
+      "ProjectServicesListResult": {
+        "additionalProperties": false,
+        "properties": {
+          "services": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectServiceInfo"
+            },
+            "title": "Services",
+            "type": "array"
+          },
+          "running_for_worktree": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectRunningServiceSummary"
+            },
+            "title": "Running For Worktree",
+            "type": "array"
+          }
+        },
+        "title": "ProjectServicesListResult",
+        "type": "object"
+      },
+      "ProjectServicesLogsParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "string"
+          },
+          "worktree_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Worktree Path"
+          },
+          "tail_bytes": {
+            "default": 16384,
+            "title": "Tail Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "service_id"
+        ],
+        "title": "ProjectServicesLogsParams",
+        "type": "object"
+      },
+      "ProjectServicesLogsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "service_id": {
+            "title": "Service Id",
+            "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Run Id"
+          },
+          "status": {
+            "default": "stopped",
+            "enum": [
+              "running",
+              "stopped",
+              "exited"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "content": {
+            "default": "",
+            "title": "Content",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "byte_size": {
+            "default": 0,
+            "title": "Byte Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "service_id"
+        ],
+        "title": "ProjectServicesLogsResult",
+        "type": "object"
+      },
+      "ProjectServicesSaveParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "project_key": {
+            "title": "Project Key",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "command": {
+            "title": "Command",
+            "type": "string"
+          },
+          "cwd_rel": {
+            "default": "",
+            "title": "Cwd Rel",
+            "type": "string"
+          },
+          "port_mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "fixed",
+              "none"
+            ],
+            "title": "Port Mode",
+            "type": "string"
+          },
+          "fixed_port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Fixed Port"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Env"
+          },
+          "worktree_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Worktree Path"
+          }
+        },
+        "required": [
+          "project_key",
+          "name",
+          "command"
+        ],
+        "title": "ProjectServicesSaveParams",
+        "type": "object"
+      },
+      "ProjectServicesStopParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "service_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Service Id"
+          },
+          "worktree_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Worktree Path"
+          }
+        },
+        "title": "ProjectServicesStopParams",
+        "type": "object"
+      },
+      "ProjectServicesStopResult": {
+        "additionalProperties": false,
+        "properties": {
+          "stopped": {
+            "default": 0,
+            "title": "Stopped",
+            "type": "integer"
+          },
+          "service": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectServiceInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "ProjectServicesStopResult",
+        "type": "object"
+      },
       "ProjectTreeLane": {
         "additionalProperties": false,
         "description": "One branch / worktree / kanban lane inside a repo; ``sessions`` is empty unless hydrated.",
@@ -44842,6 +45637,30 @@
             ],
             "default": null,
             "title": "Prompt Cache Warm Until"
+          },
+          "estimated_cost_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Estimated Cost Usd"
+          },
+          "cost_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cost Status"
           }
         },
         "required": [

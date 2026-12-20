@@ -40,7 +40,7 @@ class ActivityTrackingMixin:
 
     def _touch_activity(
         self, desc: str, *, provenance: Optional[ActivityProvenance] = None,
-        force_persist: bool = False, persist: bool = True,
+        force_persist: bool = False, persist: bool = True, is_progress: bool = True,
     ) -> None:
         """Update the last-activity timestamp and description (thread-safe).
 
@@ -65,7 +65,10 @@ class ActivityTrackingMixin:
             self._turn_liveness_activity_generation = (
                 getattr(self, "_turn_liveness_activity_generation", 0) + 1
             )
-            self._last_activity_ts = time.time()
+            now_ts = time.time()
+            self._last_activity_ts = now_ts
+            if is_progress:
+                self._last_real_progress_ts = now_ts
             self._last_activity_desc = bound_activity_description(desc)
             self._last_activity_provenance = resolved_provenance
             # Real progress invalidates a reserved abort claim; an in-flight watchdog interrupt must abandon

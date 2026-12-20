@@ -14,7 +14,8 @@ import itertools
 import json
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
-from functools import wraps
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial, wraps
 import logging
 import os
 import re
@@ -103,11 +104,23 @@ def _approval_request_event(run_id: str, approval_data: Optional[dict[str, Any]]
 
 
 try:
+    import aiohttp
     from aiohttp import web
     AIOHTTP_AVAILABLE = True
 except ImportError:
     AIOHTTP_AVAILABLE = False
+    aiohttp = None  # type: ignore[assignment]
     web = None  # type: ignore[assignment]
+
+_CLIENT_DISCONNECT_ERRORS: Tuple[type[BaseException], ...] = tuple(
+    exc for exc in (
+        ConnectionError,
+        getattr(aiohttp, "ClientConnectionError", None) if aiohttp is not None else None,
+        getattr(aiohttp, "ClientPayloadError", None) if aiohttp is not None else None,
+        getattr(aiohttp, "ServerDisconnectedError", None) if aiohttp is not None else None,
+        getattr(aiohttp, "ClientDisconnected", None) if aiohttp is not None else None,
+    ) if isinstance(exc, type)
+)
 
 from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
@@ -153,11 +166,41 @@ def _session_row(session, entry=None) -> dict[str, Any]:
     return row
 
 
+_VERIFIER_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_VERIFIER_EXECUTOR_LOCK = threading.Lock()
+
+
+def _use_dedicated_verifier_executor() -> bool:
+    return os.environ.get("HERMES_DEDICATED_VERIFIER_EXECUTOR", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _get_verifier_executor() -> ThreadPoolExecutor:
+    global _VERIFIER_EXECUTOR
+    if _VERIFIER_EXECUTOR is None:
+        with _VERIFIER_EXECUTOR_LOCK:
+            if _VERIFIER_EXECUTOR is None:
+                _VERIFIER_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="hermes-verifier",
+                )
+    return _VERIFIER_EXECUTOR
+
+
 async def _call_verifier(verifier, *args, **kwargs):
     """Await a sync-or-async verifier; sync ones may do blocking network I/O (signing-cert / JWKS
     fetches), so they run off the loop."""
     if asyncio.iscoroutinefunction(verifier):
         return await verifier(*args, **kwargs)
+    if _use_dedicated_verifier_executor():
+        loop = asyncio.get_running_loop()
+        ctx = copy_context()
+        return await loop.run_in_executor(
+            _get_verifier_executor(),
+            ctx.run,
+            partial(verifier, *args, **kwargs),
+        )
     return await asyncio.to_thread(verifier, *args, **kwargs)
 
 
@@ -1448,6 +1491,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "Invalid platform event authorization", 401, code=code or "invalid_platform_event_authorization")
         try:
             payload = await request.json()
+        except _CLIENT_DISCONNECT_ERRORS as exc:
+            logger.warning(
+                "Platform HTTP event client disconnected before body read for %s: %s",
+                platform_name, type(exc).__name__,
+            )
+            return _error_response(
+                "Client disconnected before event body completed", 499, code="client_disconnected"
+            )
         except Exception:
             return _error_response("Invalid JSON in platform event", 400, code="invalid_json")
         if not isinstance(payload, dict):
