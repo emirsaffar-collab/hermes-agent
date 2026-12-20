@@ -126,9 +126,9 @@ def _terminal(execution_id: str, job_id: Optional[str] = None) -> Optional[tuple
 
     row = get_status(str(execution_id))
     if row and row["status"] in _LEDGER_OUTCOME:
-        from cron.bot_chat_legacy import parked_execution
-        if row["status"] == "delivered" and parked_execution(str(execution_id)):
-            return None  # a parked Bot Chat send reached nobody yet; its hand-off settles the run
+        from cron.bot_chat_legacy import parked_outcome
+        if row["status"] == "delivered" and (parked := parked_outcome(str(execution_id))):
+            return None if parked[0] == "queued" else parked
         delivery_error = None
         if row["status"] in ("failed", "unknown"):
             delivery_error = str(row.get("error") or f"delivery {row['status']}")
@@ -245,8 +245,11 @@ def record_delivery_result(
         return
     try:
         if not delivery_error:
+            from cron.bot_chat_legacy import parked_outcome
             from cron.incidents import resolve_delivery_incidents
 
+            if job.get("_bot_chat_delivery_receipts") and parked_outcome(execution_id):
+                return  # A queue hand-off is not a recovery while parked or refused.
             resolve_delivery_incidents(job["id"])
             return
         lane, built = _notice_lane(job)

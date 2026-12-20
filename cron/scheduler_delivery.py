@@ -957,8 +957,16 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         # ``PreDialError`` is the delivery helper's own name for "nothing reached the authority":
         # the helper raises it before opening the socket, so a raise out of the helper call can
         # still be a definite non-delivery even though ``dial_started`` is already true here.
-        if collision or not dial_started or isinstance(exc, PreDialError):
+        # A ``GatewayRPCError`` without ``admitted=True`` is likewise a confirmed refusal from the
+        # authority itself, not an ambiguous transport drop.
+        from hermes_cli.gateway_client import GatewayRPCError
+        confirmed_refusal = (
+            isinstance(exc, GatewayRPCError)
+            and (not isinstance(getattr(exc, "data", None), dict) or exc.data.get("admitted") is not True)
+        )
+        if collision or not dial_started or isinstance(exc, PreDialError) or confirmed_refusal:
             why = ("a receipt for another payload owns this delivery id" if collision
+                   else "refused by authority" if confirmed_refusal
                    else "failed before the dial")
             logger.warning("Job '%s': Bot Chat %s delivery failed — %s (%s): %s",
                            job_id, profile_label, why, type(exc).__name__, detail)

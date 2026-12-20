@@ -77,10 +77,10 @@ import {
   isAdmittedSubmissionConflict,
   isForwardedReceipt,
   isGatewayTimeoutError,
+  isNoTurnReceipt,
   isProviderSetupError,
   isSessionBusyError,
   isTargetSessionBusy,
-  isVoiceStoppedReceipt,
   ownershipErrorSurface,
   refusalDroppedImages,
   releaseSubmitInFlight,
@@ -398,14 +398,19 @@ function adoptionForRetry(submissionId: string | undefined, intent: () => string
 
 // The optimistic turn on a runtime's state, its clock armed at Enter. Idempotent: the bubble is
 // appended once. `bubble` null = an off-screen send (no bubble, leftovers still settled).
-function seedSubmitTurn(
+export function seedSubmitTurn(
   state: ClientSessionState,
   enteredAt: number,
   optimisticId: string,
   bubble: (() => ChatMessage) | null
 ): ClientSessionState {
+  const reserved = state.messages.some(m => m.id === optimisticId)
   return {
     ...state,
+    // A legacy agent can fail before message.start, even before the ACK.
+    // Only a new foreground reservation opens a slot, not a queue or redirect.
+    failedTurnMessageId: reserved ? state.failedTurnMessageId : null,
+    heartbeatSettledStreamId: reserved ? state.heartbeatSettledStreamId : null,
     // A fresh user message may never land after a still-pending
     // assistant bubble — settle any leftover (drop it when empty)
     // before appending, or a stale spinner gets stranded
@@ -415,7 +420,7 @@ function seedSubmitTurn(
     // leftovers but append NO bubble: an absent row can't become a
     // dead branch sibling in the runtime repository. The durable row
     // is typed hidden by the gateway, so resume stays bubble-free.
-    messages: state.messages.some(m => m.id === optimisticId)
+    messages: reserved
       ? state.messages
       : bubble
         ? [...finalizeInterruptedMessages(state.messages, state.streamId), bubble()]
@@ -1414,6 +1419,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           // Off-screen widget intent: the gateway types the persisted user
           // row display_kind=hidden so no client renders it as a bubble.
           ...(options?.displayKind === 'hidden' && { display_kind: 'hidden' }),
+          ...(options?.goalResume && { goal_resume: options.goalResume }),
           // Typed into the floating HUD, so the user is looking at another app
           // rather than at Hermes. The gateway turns this into a per-turn hint
           // to read the window underneath and work in it.
@@ -1566,9 +1572,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               dropPendingSubmission(targetStoredSessionId ?? liveSessionId, submissionId)
             }
 
-            if (isVoiceStoppedReceipt(result)) {
-              // Settled with no turn: the stop phrase ended the voice chat another viewer runs. No
-              // turn holds the bubble, so it goes, and nothing is tracked as pending.
+            if (isNoTurnReceipt(legacyAccepted, result)) {
+              // A typed voice stop or a stale local goal resume settled without admitting a turn.
               dropOptimistic(receiptSessionId)
               releaseBusy()
 
