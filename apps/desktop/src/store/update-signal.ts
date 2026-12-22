@@ -42,6 +42,10 @@ const $windowUpdateSignal = computed(
       return { phase: 'installing', stage: apply.stage, target }
     }
 
+    if (target !== 'client' && !cloudOwns.client && (clientApply.applying || clientApply.stage === 'restart')) {
+      return { phase: 'installing', stage: clientApply.stage, target: 'client' }
+    }
+
     // An external updater (such as daytime non-disruptive swap) replaced the on-disk bundle while
     // this app stayed open: git HEAD already matches origin so behind === 0, and on remote
     // connections target === 'backend'. Surface the client restart badge unless cloud owns client.

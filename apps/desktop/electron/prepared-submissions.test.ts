@@ -64,6 +64,13 @@ test('bounds retained entries on write and auto-prunes oversized existing journa
     fs.writeFileSync(path.join(dir, files[0]!), JSON.stringify(legacy), 'utf8')
 
     expect(Object.keys(journal.read()).sort()).toEqual(['old-10', 'old-8', 'old-9'])
+
+    const lru = preparedJournal(dir, 'http://lru:5174', 2)
+    lru.update('oldest', { text: 'a' })
+    lru.update('second', { text: 'b' })
+    lru.update('oldest', { text: 'a-retried' })
+    lru.update('newest', { text: 'c' })
+    expect(Object.keys(lru.read())).toEqual(['oldest', 'newest'])
     const onDisk = JSON.parse(fs.readFileSync(path.join(dir, files[0]!), 'utf8'))
     expect(Object.keys(onDisk).sort()).toEqual(['old-10', 'old-8', 'old-9'])
   } finally {

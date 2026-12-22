@@ -68,7 +68,11 @@ export function preparedJournal(userData: string, origin: string, maxEntries = M
         const journal = parsed as Record<string, unknown>
 
         if (pruneJournal(journal, maxEntries)) {
-          persist(journal)
+          try {
+            persist(journal)
+          } catch (error) {
+            console.warn(`[prepared-submissions] skipped startup trim persist for ${path.basename(file)}`, error)
+          }
         }
 
         return journal
@@ -86,8 +90,10 @@ export function preparedJournal(userData: string, origin: string, maxEntries = M
   }
 
   const write = (journal: Record<string, unknown>, key: string, entry: unknown | null) => {
-    if (entry === null) {delete journal[key]}
-    else {Object.defineProperty(journal, key, { value: entry, enumerable: true, configurable: true })}
+    delete journal[key]
+    if (entry !== null) {
+      Object.defineProperty(journal, key, { value: entry, enumerable: true, configurable: true })
+    }
 
     pruneJournal(journal, maxEntries)
     persist(journal)

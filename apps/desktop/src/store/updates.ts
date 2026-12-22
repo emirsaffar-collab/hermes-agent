@@ -575,10 +575,16 @@ export function startActiveUpdate(target?: UpdateTarget): void {
   }
 
   // If an external swap already placed the new Desktop bundle on disk, relaunch directly when
-  // the user triggers the client update action (or default action with no pending backend update).
+  // the user triggers the client update action (or default action with no pending/in-flight backend update).
+  const canDefaultBundleSwapRelaunch =
+    !target &&
+    (!hasMultipleUpdateTargets()
+      ? activeUpdateTarget() === 'client'
+      : !backendUpdateInFlight && !$backendUpdateApply.get().applying && (!backendLegApplies() || backendKnownCurrent()))
+
   if (
     $desktopVersion.get()?.bundleSwapPending &&
-    (!target || target === 'client') &&
+    (target === 'client' || canDefaultBundleSwapRelaunch) &&
     typeof window !== 'undefined' &&
     window.hermesDesktop?.relaunchApp
   ) {

@@ -325,7 +325,7 @@ export function sweepJournalOnLoad(): void {
     })
 
     for (const doomed of retired.slice(0, retired.length - MAX_STORED_RETIRED)) {
-      window.localStorage.removeItem(doomed.key)
+      submissionJournal.write(doomed.key, null)
     }
   }
 }

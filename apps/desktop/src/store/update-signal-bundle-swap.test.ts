@@ -100,6 +100,18 @@ describe('bundleSwapPending update signal', () => {
     expect($updateSignal.get()).toBeNull()
   })
 
+  it('reports client installing state instead of ready bundleSwap when clientApply is already running on a remote connection', () => {
+    setConnectionMode('remote')
+    $desktopVersion.set(makeVersion(true))
+    $updateApply.set({ ...IDLE_APPLY, applying: true, stage: 'restart' })
+
+    expect($updateSignal.get()).toEqual({
+      phase: 'installing',
+      stage: 'restart',
+      target: 'client'
+    })
+  })
+
   it('startActiveUpdate relaunches directly when bundleSwapPending is true for client target', () => {
     const relaunchApp = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('window', { hermesDesktop: { relaunchApp } })
@@ -110,6 +122,27 @@ describe('bundleSwapPending update signal', () => {
       startActiveUpdate('client')
 
       expect(relaunchApp).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('startActiveUpdate with omitted target does not preempt remote backend updates when bundleSwapPending is true', () => {
+    const relaunchApp = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('window', { hermesDesktop: { relaunchApp } })
+
+    try {
+      setConnectionMode('remote')
+      $backendUpdateStatus.set({
+        behind: 2,
+        supported: true,
+        updateAvailable: true
+      } as unknown as ReturnType<typeof $backendUpdateStatus.get>)
+      $desktopVersion.set(makeVersion(true))
+
+      startActiveUpdate()
+
+      expect(relaunchApp).not.toHaveBeenCalled()
     } finally {
       vi.unstubAllGlobals()
     }
