@@ -54,8 +54,12 @@ interface StoredStash {
 // the cap bounds a long session's sends.
 const CLEARED_MARKER_TTL_MS = 10 * 60_000
 const MAX_CLEARED_MARKERS = 200
-const MIRROR_RECEIPT_PREFIX = 'hermes:composer-drafts:v3-mirror:'
+const LEGACY_MIRROR_RECEIPT_PREFIX = 'hermes:composer-drafts:v3-mirror:'
+const MIRROR_SLOT_PREFIX = 'hermes:composer-drafts:v3-mirror-slot:'
+const MIRROR_SLOT_COUNT = 8
 const MAX_MIRROR_RECEIPTS = 32
+let legacyMirrorReceiptsSwept = false
+let ownMirrorSlotKey: string | null = null
 
 /** a wins over b: saved later, or (same millisecond) by a fixed order so every window agrees. */
 export function newerEntry(a: StashEntry | undefined, b: StashEntry | undefined): boolean {
@@ -132,7 +136,90 @@ function hashText(text: string): string {
   return `${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}`
 }
 
-const mirrorReceiptKey = (raw: string | null) => MIRROR_RECEIPT_PREFIX + hashText(raw ?? '')
+const mirrorReceiptHash = (raw: string | null) => hashText(raw ?? '')
+const legacyMirrorReceiptKey = (raw: string | null) => LEGACY_MIRROR_RECEIPT_PREFIX + mirrorReceiptHash(raw)
+const mirrorSlotKey = (slot: number) => `${MIRROR_SLOT_PREFIX}${slot}`
+
+function readMirrorSlotMap(slotKey: string): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(slotKey)
+
+    if (!raw) {
+      return {}
+    }
+
+    const parsed: unknown = JSON.parse(raw)
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+
+    const out: Record<string, number> = {}
+
+    for (const [hash, at] of Object.entries(parsed)) {
+      if (typeof at === 'number' && Number.isFinite(at)) {
+        out[hash] = at
+      }
+    }
+
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/** Pick the least-recently-used fixed slot for this window so concurrent windows write to
+ *  disjoint keys (no cross-window lost-update race) while never creating or deleting unique
+ *  per-hash keys (zero LevelDB tombstones). */
+function resolveOwnMirrorSlotKey(): string {
+  if (ownMirrorSlotKey) {
+    return ownMirrorSlotKey
+  }
+
+  let bestSlot = 0
+  let oldestAt = Infinity
+
+  for (let slot = 0; slot < MIRROR_SLOT_COUNT; slot++) {
+    const map = readMirrorSlotMap(mirrorSlotKey(slot))
+    const latest = Object.values(map).reduce((max, at) => (at > max ? at : max), -Infinity)
+
+    if (latest < oldestAt) {
+      oldestAt = latest
+      bestSlot = slot
+    }
+  }
+
+  ownMirrorSlotKey = mirrorSlotKey(bestSlot)
+
+  return ownMirrorSlotKey
+}
+
+function sweepLegacyMirrorReceiptsOnce(): void {
+  if (legacyMirrorReceiptsSwept) {
+    return
+  }
+
+  legacyMirrorReceiptsSwept = true
+
+  try {
+    const storage = window.localStorage
+    const legacyKeys: string[] = []
+
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index)
+
+      if (key?.startsWith(LEGACY_MIRROR_RECEIPT_PREFIX)) {
+        legacyKeys.push(key)
+      }
+    }
+
+    for (const key of legacyKeys) {
+      storage.removeItem(key)
+    }
+  } catch {
+    // Best-effort cleanup of pre-consolidation per-hash mirror receipt keys.
+  }
+}
 
 function readLegacyRaw(legacyKey: string): string | null | undefined {
   try {
@@ -144,25 +231,61 @@ function readLegacyRaw(legacyKey: string): string | null | undefined {
 
 /** Record that this build is about to write `raw` as the list; drop receipts past the marker lifetime or the cap. */
 function writeMirrorReceipt(raw: string | null, now: number): void {
-  const storage = window.localStorage
+  sweepLegacyMirrorReceiptsOnce()
 
-  const receipts = Array.from({ length: storage.length }, (_, index) => storage.key(index))
-    .filter((key): key is string => key?.startsWith(MIRROR_RECEIPT_PREFIX) ?? false)
-    .map(key => [key, Number(storage.getItem(key))] as const)
+  const slotKey = resolveOwnMirrorSlotKey()
+  const map = readMirrorSlotMap(slotKey)
+  map[mirrorReceiptHash(raw)] = now
+
+  const kept = Object.entries(map)
+    .filter(([, at]) => now - at < CLEARED_MARKER_TTL_MS)
     .sort(([, a], [, b]) => b - a)
+    .slice(0, MAX_MIRROR_RECEIPTS)
 
-  receipts.forEach(([key, at], index) => {
-    if (index >= MAX_MIRROR_RECEIPTS - 1 || !(now - at < CLEARED_MARKER_TTL_MS)) {
-      storage.removeItem(key)
+  window.localStorage.setItem(slotKey, JSON.stringify(Object.fromEntries(kept)))
+}
+
+function removeMirrorReceipt(raw: string | null): void {
+  const hash = mirrorReceiptHash(raw)
+  const slotKey = ownMirrorSlotKey
+
+  if (slotKey) {
+    const map = readMirrorSlotMap(slotKey)
+
+    if (hash in map) {
+      delete map[hash]
+
+      if (Object.keys(map).length === 0) {
+        window.localStorage.removeItem(slotKey)
+      } else {
+        try {
+          window.localStorage.setItem(slotKey, JSON.stringify(map))
+        } catch {
+          // Under QuotaExceededError during stash rollback, dropping this window's
+          // slot via removeItem guarantees the failed write's receipt is cleared.
+          window.localStorage.removeItem(slotKey)
+        }
+      }
     }
-  })
-  storage.setItem(mirrorReceiptKey(raw), String(now))
+  }
+
+  window.localStorage.removeItem(legacyMirrorReceiptKey(raw))
 }
 
 /** The list as it stands is one this build wrote recently (an unfinished mirror), not an older build's. */
 function isOwnMirror(raw: string | null, now: number): boolean {
   try {
-    return now - Number(window.localStorage.getItem(mirrorReceiptKey(raw)) ?? -Infinity) < CLEARED_MARKER_TTL_MS
+    const hash = mirrorReceiptHash(raw)
+
+    for (let slot = 0; slot < MIRROR_SLOT_COUNT; slot++) {
+      const fromSlot = readMirrorSlotMap(mirrorSlotKey(slot))[hash]
+
+      if (fromSlot !== undefined && now - fromSlot < CLEARED_MARKER_TTL_MS) {
+        return true
+      }
+    }
+
+    return now - Number(window.localStorage.getItem(legacyMirrorReceiptKey(raw)) ?? -Infinity) < CLEARED_MARKER_TTL_MS
   } catch {
     return false
   }
@@ -287,7 +410,13 @@ function writeLegacyList(entries: StashEntries, legacyKey: string): boolean {
   const raw = Object.keys(texts).length === 0 ? null : JSON.stringify(texts)
 
   try {
-    writeMirrorReceipt(raw, Date.now())
+    const now = Date.now()
+
+    if (readLegacyRaw(legacyKey) === raw && isOwnMirror(raw, now)) {
+      return true
+    }
+
+    writeMirrorReceipt(raw, now)
 
     if (raw === null) {
       window.localStorage.removeItem(legacyKey)
@@ -332,7 +461,7 @@ export function writeDraftStash(entries: StashEntries, legacyKey: string): boole
     return true
   } catch {
     try {
-      window.localStorage.removeItem(mirrorReceiptKey(window.localStorage.getItem(legacyKey)))
+      removeMirrorReceipt(window.localStorage.getItem(legacyKey))
     } catch {
       // Storage refused everything: the next boot reads what is left.
     }

@@ -369,4 +369,122 @@ describe('item index writes while a chat streams', () => {
 
     expect(setItem.mock.calls.filter(([key]) => key === KEY).length).toBe(writesAfterFirst)
   })
+
+  it('encodes snapshots as pure ASCII and omits redundant href when equal to value', () => {
+    const key = chatKey('local', 'default', 'sv')
+    const raw = encodeSnapshot({
+      checkedAt: 100,
+      removed: {},
+      chats: {
+        [key]: {
+          key,
+          sessionId: 'sv',
+          profile: 'default',
+          connectionId: 'local',
+          title: 'Åhléns — översikt 🚀',
+          lastActive: 100,
+          updatedAt: 100,
+          marker: '100:2',
+          items: [
+            {
+              id: 'sv:https://example.com/åäö',
+              kind: 'link',
+              value: 'https://example.com/åäö',
+              href: 'https://example.com/åäö',
+              label: 'example.com/åäö',
+              sessionId: 'sv',
+              profile: 'default',
+              sessionTitle: 'Åhléns — översikt 🚀',
+              timestamp: 100
+            },
+            {
+              id: 'sv:/work/a.md',
+              kind: 'file',
+              value: '/work/a.md',
+              href: 'file:///work/a.md',
+              label: 'a.md',
+              sessionId: 'sv',
+              profile: 'default',
+              sessionTitle: 'Åhléns — översikt 🚀',
+              timestamp: 101
+            }
+          ]
+        }
+      }
+    })
+
+    // Pure 7-bit ASCII forces Chromium LevelDB to store 1-byte Latin-1 instead of 2-byte UTF-16LE.
+    expect(/^[\x00-\x7f]*$/.test(raw)).toBe(true)
+
+    const parsed = JSON.parse(raw) as { v: number; chats: Array<{ i: Array<{ h?: string; v: string }> }> }
+    expect(parsed.v).toBe(3)
+    expect(parsed.chats[0]!.i[0]!.h).toBeUndefined()
+    expect(parsed.chats[0]!.i[1]!.h).toBe('file:///work/a.md')
+
+    const decoded = decodeSnapshot(raw)
+    const chat = decoded.chats[key]!
+    expect(chat.title).toBe('Åhléns — översikt 🚀')
+    expect(chat.items[0]!.href).toBe('https://example.com/åäö')
+    expect(chat.items[1]!.href).toBe('file:///work/a.md')
+
+    // Legacy v2 snapshots carrying explicit h still upgrade seamlessly on read.
+    const legacyV2 = JSON.stringify({
+      v: 2,
+      checkedAt: 100,
+      removed: {},
+      chats: [
+        {
+          a: 100,
+          c: 'local',
+          i: [{ h: 'https://example.com/old', k: 'link', l: 'old', t: 100, v: 'https://example.com/old' }],
+          m: '100:1',
+          p: 'default',
+          s: 'old',
+          ti: 'Old v2',
+          u: 100
+        }
+      ]
+    })
+    const upgraded = decodeSnapshot(legacyV2)
+    expect(upgraded.chats[chatKey('local', 'default', 'old')]?.items[0]?.href).toBe('https://example.com/old')
+  })
+
+  it('falls back to raw JSON when dense non-ASCII text would expand beyond UTF-16LE cost', () => {
+    const key = chatKey('local', 'default', 'cjk')
+    const denseTitle = '日本語テスト'.repeat(500)
+    const raw = encodeSnapshot({
+      checkedAt: 100,
+      removed: {},
+      chats: {
+        [key]: {
+          key,
+          sessionId: 'cjk',
+          profile: 'default',
+          connectionId: 'local',
+          title: denseTitle,
+          lastActive: 100,
+          updatedAt: 100,
+          marker: '100:1',
+          items: []
+        }
+      }
+    })
+
+    // Dense non-ASCII (>20%) keeps raw UTF-16 JSON instead of 6x \uXXXX expansion.
+    expect(raw.includes('日本語テスト')).toBe(true)
+    expect(decodeSnapshot(raw).chats[key]?.title).toBe(denseTitle)
+  })
+
+  it('skips scheduling a localStorage rewrite on idle refresh when no chats changed', async () => {
+    serveList([row('steady', 100)])
+    await refreshItemIndex()
+    vi.advanceTimersByTime(10_000)
+
+    const setItem = vi.spyOn(window.localStorage, 'setItem')
+    setItem.mockClear()
+    await refreshItemIndex()
+    vi.advanceTimersByTime(120_000)
+
+    expect(setItem.mock.calls.filter(([key]) => key === KEY)).toHaveLength(0)
+  })
 })

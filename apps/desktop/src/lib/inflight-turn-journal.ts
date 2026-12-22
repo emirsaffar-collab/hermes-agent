@@ -338,12 +338,25 @@ function parseSnapshot(raw: string): InFlightTurnSnapshot | null {
   }
 }
 
+function compactStorageJson(json: string, maxChars: number): string {
+  // Force Chromium LevelDB LocalStorage to store snapshots as 1-byte Latin-1
+  // instead of 2-byte UTF-16LE when escaping beats UTF-16LE in bytes (<20% non-ASCII)
+  // and stays within maxChars; dense CJK/Cyrillic/Arabic payloads fall back to raw JSON.
+  if (!/[^\x00-\x7f]/.test(json)) {
+    return json
+  }
+
+  const escaped = json.replace(/[^\x00-\x7f]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
+  return escaped.length < json.length * 2 && escaped.length <= maxChars ? escaped : json
+}
+
 function serializeSnapshot(snapshot: InFlightTurnSnapshot): string | null {
   let messages = snapshot.messages
 
   while (messages.length > 0) {
     try {
-      const raw = JSON.stringify({ ...snapshot, messages })
+      const raw = compactStorageJson(JSON.stringify({ ...snapshot, messages }), MAX_ENTRY_CHARS)
 
       if (raw.length <= MAX_ENTRY_CHARS) {
         return raw
@@ -637,6 +650,7 @@ function discardSnapshot(store: Storage, key: string): void {
   // then remove the current session. This keeps every discard path from
   // resurrecting legacy state on a later read.
   migrateLegacyStore(store)
+  lastWrittenByKey.delete(key)
   removeRaw(store, key)
 }
 
@@ -1565,8 +1579,10 @@ export function mergeInFlightMessages(
   })
 }
 
+const UNCHANGED_REWRITE_MS = 10_000
 const persistTimers = new Map<string, { cancel: () => void; dueAt: number }>()
 const persistLatest = new Map<string, JournalableSessionState>()
+const lastWrittenByKey = new Map<string, { fingerprint: string; raw: string; writtenAt: number }>()
 
 /** @internal Test-only reset for module-scoped throttles and sweep state. */
 export function resetInFlightTurnJournalStateForTests(): void {
@@ -1576,6 +1592,7 @@ export function resetInFlightTurnJournalStateForTests(): void {
 
   persistTimers.clear()
   persistLatest.clear()
+  lastWrittenByKey.clear()
   sessionStoreSwept = false
 }
 
@@ -1617,12 +1634,13 @@ function journalTail(store: Storage, key: string, state: JournalableSessionState
     return
   }
 
+  const now = Date.now()
   const raw = serializeSnapshot({
     ...(state.turnAdmissionId ? { admissionId: state.turnAdmissionId } : {}),
     messages,
     streamId: state.streamId,
     turnStartedAt: state.turnStartedAt,
-    updatedAt: Date.now()
+    updatedAt: now
   })
 
   if (!raw) {
@@ -1634,10 +1652,25 @@ function journalTail(store: Storage, key: string, state: JournalableSessionState
     return
   }
 
+  const fingerprint = raw.replace(/,"updatedAt":\d+\}$/, '}')
+  const prev = lastWrittenByKey.get(key)
+
+  if (
+    prev &&
+    prev.fingerprint === fingerprint &&
+    now - prev.writtenAt < UNCHANGED_REWRITE_MS &&
+    readRaw(store, key) === prev.raw
+  ) {
+    return
+  }
+
   if (!writeRaw(store, key, raw)) {
+    lastWrittenByKey.delete(key)
     // A quota failure must not leave an older, misleading snapshot behind, or
     // let the stale v1 predecessor be resurrected on a later read.
     tombstoneUnlessRecoverable(store, key)
+  } else {
+    lastWrittenByKey.set(key, { fingerprint, raw, writtenAt: now })
   }
 }
 
@@ -1651,6 +1684,8 @@ function tombstoneUnlessRecoverable(store: Storage, key: string): void {
       return
     }
   }
+
+  lastWrittenByKey.delete(key)
 
   if (!writeRaw(store, key, DISCARDED_SNAPSHOT_RAW)) {
     removeRaw(store, key)

@@ -63,7 +63,7 @@ const OWNERS_KEY = 'hermes:item-index:owners'
  *  exceed 1.5 MB so persisting every 1-5s drives GB/day LevelDB write amplification; a hidden or
  *  closing window still flushes synchronously via pagehide/visibilitychange. */
 const PERSIST_QUIET_MS = 8_000
-const PERSIST_MAX_WAIT_MS = 30_000
+const PERSIST_MAX_WAIT_MS = 90_000
 
 export const ownerKeyOf = (connectionId: null | string | undefined) => connectionId?.trim() || 'local'
 
@@ -364,37 +364,66 @@ async function runRefresh(owner: string): Promise<void> {
     const keep = failedProfiles(list.errors)
 
     // Drop what left the window; carry each listed chat's title and activity; queue changed chats.
-    setSnapshot(owner, current => {
-      const chats: Record<string, IndexedChat> = {}
-      const removed = { ...current.removed }
-      const now = Date.now()
+    // Skip scheduling a full-blob localStorage rewrite when nothing changed — keep checkedAt fresh
+    // in memory so staleness checks still work without rewriting ~1 MB on idle refreshes.
+    const currentSnapshot = ownerIndex(owner).snapshot
+    const now = Date.now()
+    let listChanged = currentSnapshot.checkedAt === null
 
-      for (const chat of Object.values(current.chats)) {
-        if (listed.has(chat.key) || keep.has(chat.profile)) {
-          chats[chat.key] = chat
-        } else {
-          removed[chat.key] = now
-        }
+    for (const chat of Object.values(currentSnapshot.chats)) {
+      if (!listed.has(chat.key) && !keep.has(chat.profile)) {
+        listChanged = true
+        break
       }
+    }
 
+    if (!listChanged) {
       for (const row of rows) {
         const key = chatFromRow(owner, row).key
-        const held = chats[key]
+        const held = currentSnapshot.chats[key]
         const title = artifactSessionTitle(row)
 
         if (held && (held.title !== title || held.lastActive !== lastActiveMs(row))) {
-          chats[key] = {
-            ...held,
-            title,
-            lastActive: lastActiveMs(row),
-            items: held.items.map(item => ({ ...item, sessionTitle: title })),
-            updatedAt: Date.now()
-          }
+          listChanged = true
+          break
         }
       }
+    }
 
-      return { ...current, chats, removed, checkedAt: now }
-    })
+    if (listChanged) {
+      setSnapshot(owner, current => {
+        const chats: Record<string, IndexedChat> = {}
+        const removed = { ...current.removed }
+
+        for (const chat of Object.values(current.chats)) {
+          if (listed.has(chat.key) || keep.has(chat.profile)) {
+            chats[chat.key] = chat
+          } else {
+            removed[chat.key] = now
+          }
+        }
+
+        for (const row of rows) {
+          const key = chatFromRow(owner, row).key
+          const held = chats[key]
+          const title = artifactSessionTitle(row)
+
+          if (held && (held.title !== title || held.lastActive !== lastActiveMs(row))) {
+            chats[key] = {
+              ...held,
+              title,
+              lastActive: lastActiveMs(row),
+              items: held.items.map(item => ({ ...item, sessionTitle: title })),
+              updatedAt: Date.now()
+            }
+          }
+        }
+
+        return { ...current, chats, removed, checkedAt: now }
+      })
+    } else {
+      setOwner(owner, { snapshot: { ...currentSnapshot, checkedAt: now } })
+    }
 
     const stale = rows.filter(
       row => ownerIndex(owner).snapshot.chats[chatFromRow(owner, row).key]?.marker !== sessionMarker(row)
@@ -415,6 +444,17 @@ async function runRefresh(owner: string): Promise<void> {
       if (!result.failures.length) {
         setSnapshot(owner, current => {
           const chat = indexedFromRow(owner, row, result.artifacts, sessionMarker(row))
+          const existing = current.chats[chat.key]
+
+          if (
+            existing &&
+            existing.title === chat.title &&
+            existing.lastActive === chat.lastActive &&
+            existing.marker === chat.marker &&
+            sameChatItems(existing.items, chat.items)
+          ) {
+            return current
+          }
 
           return { ...current, chats: { ...current.chats, [chat.key]: chat } }
         })

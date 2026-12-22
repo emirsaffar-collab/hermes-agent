@@ -140,3 +140,47 @@ it('an unreadable legacy list leaves the stash drafts alone', async () => {
 
   expect((await reopen()).takeSessionDraft(ALPHA).text).toBe('kept')
 })
+
+it('consolidates mirror receipts into bounded per-window slot keys and sweeps legacy per-hash keys', async () => {
+  window.localStorage.clear()
+  window.localStorage.setItem('hermes:composer-drafts:v3-mirror:legacy1', '1')
+  window.localStorage.setItem('hermes:composer-drafts:v3-mirror:legacy2', '2')
+
+  const store = await reopen()
+
+  for (let i = 0; i < 40; i++) {
+    store.stashSessionDraft(ALPHA, `draft version ${i}`, [])
+  }
+
+  const keys = storageKeys()
+  expect(keys.filter(k => k.startsWith('hermes:composer-drafts:v3-mirror:'))).toEqual([])
+  const slotKeys = keys.filter(k => k.startsWith('hermes:composer-drafts:v3-mirror-slot:'))
+  expect(slotKeys).toHaveLength(1)
+
+  const receiptMap = JSON.parse(window.localStorage.getItem(slotKeys[0]!)!) as Record<string, number>
+  expect(Object.keys(receiptMap).length).toBeLessThanOrEqual(32)
+})
+
+it('rolls back the mirror slot safely when writing the stash hits QuotaExceededError', async () => {
+  window.localStorage.clear()
+  const store = await reopen()
+  store.stashSessionDraft(ALPHA, 'first', [])
+
+  const originalSetItem = window.localStorage.setItem.bind(window.localStorage)
+  const spy = vi.spyOn(window.localStorage, 'setItem').mockImplementation((key, value) => {
+    if (key === DRAFT_STASH_STORAGE_KEY || key.startsWith('hermes:composer-drafts:v3-mirror-slot:')) {
+      if (value.includes('second') || key === DRAFT_STASH_STORAGE_KEY) {
+        throw new DOMException('QuotaExceededError', 'QuotaExceededError')
+      }
+    }
+
+    originalSetItem(key, value)
+  })
+
+  // Stash write throws quota; rollback must not throw and must clear the slot via removeItem.
+  expect(() => store.stashSessionDraft(GAMMA, 'second', [])).not.toThrow()
+  spy.mockRestore()
+
+  // Subsequent boot still recovers without throwing.
+  expect((await reopen()).takeSessionDraft(ALPHA).text).toBe('first')
+})
