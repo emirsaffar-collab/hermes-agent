@@ -2872,8 +2872,15 @@ def _adopt_grown_durable_parent(agent: Any, lease: _CompressionLease, messages: 
         durable_loader = getattr(type(lease.db), "get_messages_as_conversation", None)
         if not callable(durable_loader):
             return None
-    durable_parent = durable_loader(lease.db, lease.sid)
+    from agent.conversation_compression_archive import durable_parent_has_uncovered_rows
+
+    try:
+        durable_parent = durable_loader(lease.db, lease.sid, include_row_ids=True)
+    except TypeError:
+        durable_parent = durable_loader(lease.db, lease.sid)
     if not (isinstance(durable_parent, list) and len(durable_parent) > len(messages)):
+        return None
+    if not durable_parent_has_uncovered_rows(durable_parent, messages):
         return None
     # In-memory carries this turn's un-persisted user tail; flush it via the normal
     # rotation-boundary path before adopting, else skip adoption (would drop input).
@@ -2901,6 +2908,8 @@ def _adopt_grown_durable_parent(agent: Any, lease: _CompressionLease, messages: 
     # Re-read after the flush so the adopted snapshot carries the just-persisted tail.
     durable_parent = durable_loader(lease.db, lease.sid, include_row_ids=True)
     if not (isinstance(durable_parent, list) and len(durable_parent) > len(messages)):
+        return None
+    if not durable_parent_has_uncovered_rows(durable_parent, messages):
         return None
     adopted_row_ids = [rid for m in durable_parent if isinstance(rid := m.pop("_row_id", None), int)]
     if lease.watermark is not None and adopted_row_ids:

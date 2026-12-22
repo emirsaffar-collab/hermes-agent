@@ -201,3 +201,76 @@ def coverage_for_commit(
     if not covered and not marked:
         return None, None
     return covered, unresolved
+
+
+def durable_parent_has_uncovered_rows(
+    durable_parent: Sequence[Any], messages: Sequence[Any],
+) -> bool:
+    """True when *durable_parent* carries a durable row *messages* does not already cover.
+
+    ``repair_message_sequence`` merges consecutive turns and retires orphaned tool rows in memory
+    without deleting rows from append-only ``state.db``. A pure length check
+    (``len(durable_parent) > len(messages)``) mistakes those repaired single-writer transcripts for
+    concurrent growth, overwrites the repaired in-memory list with raw un-repaired DB rows, and
+    invalidates any in-flight or completed ``prepared_compaction`` summary (``message N changed
+    shape`` / ``running pass does not fit``).
+
+    Returns ``False`` only when every row in *durable_parent* carries a positive ``_row_id`` and
+    all of them are covered by *messages* (direct ``_row_id``, ``ABSORBED_ROW_IDS``, or recursively
+    inside ``RETIRED_DURABLE_ROWS``) — or, when *messages* carries no row ids at all, every durable
+    row carries a ``message_uid`` covered by *messages*. Fails open (returns ``True``) whenever
+    provenance is missing so genuine multi-writer adoption is never skipped.
+    """
+    from agent.message_metadata import ABSORBED_MESSAGE_UIDS
+
+    covered_rids: set[int] = set()
+    covered_uids: set[str] = set()
+
+    def _collect(msg: Any) -> None:
+        if not isinstance(msg, dict):
+            return
+        rid = _positive_id(msg.get("_row_id"))
+        if rid is not None:
+            covered_rids.add(rid)
+        for absorbed in msg.get(ABSORBED_ROW_IDS) or ():
+            arid = _positive_id(absorbed)
+            if arid is not None:
+                covered_rids.add(arid)
+        uid = msg.get("message_uid")
+        if isinstance(uid, str) and uid:
+            covered_uids.add(uid)
+        for auid in msg.get(ABSORBED_MESSAGE_UIDS) or ():
+            if isinstance(auid, str) and auid:
+                covered_uids.add(auid)
+        for retired in msg.get(RETIRED_DURABLE_ROWS) or ():
+            _collect(retired)
+
+    for m in messages or ():
+        _collect(m)
+
+    if not durable_parent:
+        return False
+
+    durable_rids: set[int] = set()
+    all_have_rid = True
+    durable_uids: set[str] = set()
+    all_have_uid = True
+    for row in durable_parent:
+        if not isinstance(row, dict):
+            return True
+        rid = _positive_id(row.get("_row_id"))
+        if rid is None:
+            all_have_rid = False
+        else:
+            durable_rids.add(rid)
+        uid = row.get("message_uid")
+        if isinstance(uid, str) and uid:
+            durable_uids.add(uid)
+        else:
+            all_have_uid = False
+
+    if covered_rids and all_have_rid and durable_rids <= covered_rids:
+        return False
+    if not covered_rids and covered_uids and all_have_uid and durable_uids <= covered_uids:
+        return False
+    return True
