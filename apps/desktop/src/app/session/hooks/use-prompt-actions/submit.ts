@@ -1565,10 +1565,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           // Returns false when the receipt is not this send's admission.
           const applySubmitReceipt = (result: SubmitReceipt, receiptSessionId: string): boolean => {
             // A receipt that names no admission identity for this send — a voice
-            // stop, or a legacy `hermes serve` ACK — leaves the pre-tracked
-            // journal entry statusless forever. No card exists for it, so drop
-            // the pre-track now instead of leaking one per send (#ATLAS-125).
-            if (isVoiceStoppedReceipt(result) || legacyAccepted) {
+            // stop, a stale local goal resume, or a legacy `hermes serve` ACK —
+            // leaves the pre-tracked journal entry statusless forever. No card
+            // exists for it, so drop the pre-track now instead of leaking one
+            // per send (#ATLAS-125).
+            if (isNoTurnReceipt(legacyAccepted, result) || legacyAccepted) {
               dropPendingSubmission(targetStoredSessionId ?? liveSessionId, submissionId)
             }
 
