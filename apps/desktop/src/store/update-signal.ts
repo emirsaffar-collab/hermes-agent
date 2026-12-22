@@ -15,7 +15,7 @@ import { $activeConnectionId } from '@/store/connections'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $machinesBehind, type MachineBehind } from '@/store/machine-versions'
 import { $connection } from '@/store/session'
-import { $backendUpdateApply, $backendUpdateStatus, $updateApply, $updateStatus, type UpdateTarget } from '@/store/updates'
+import { $backendUpdateApply, $backendUpdateStatus, $desktopVersion, $updateApply, $updateStatus, type UpdateTarget } from '@/store/updates'
 
 export type UpdateSignal =
   /** An update is waiting to be installed. */
@@ -23,14 +23,14 @@ export type UpdateSignal =
   /** Nothing waits on this window's own machine, but updates wait on these other saved machines:
    *  the row leads to Settings ▸ Machines, where each one has its own Update. */
   | { phase: 'available'; target: 'machines'; news: string; machines: readonly MachineBehind[] }
-  /** It finished downloading in the background: a restart applies it. */
-  | { phase: 'ready'; target: UpdateTarget; news: string }
+  /** It finished downloading or an external updater swapped the bundle: a restart applies it. */
+  | { phase: 'ready'; target: UpdateTarget; news: string; bundleSwap?: true }
   /** It is installing now. */
   | { phase: 'installing'; target: UpdateTarget; stage: DesktopUpdateStage }
 
 const $windowUpdateSignal = computed(
-  [$connection, $cloudOwnsUpdates, $updateStatus, $backendUpdateStatus, $updateApply, $backendUpdateApply],
-  (connection, cloudOwns, client, backend, clientApply, backendApply): null | UpdateSignal => {
+  [$connection, $cloudOwnsUpdates, $updateStatus, $backendUpdateStatus, $updateApply, $backendUpdateApply, $desktopVersion],
+  (connection, cloudOwns, client, backend, clientApply, backendApply, desktopVersion): null | UpdateSignal => {
     const target = updateTargetFor(connection)
     const apply = target === 'backend' ? backendApply : clientApply
 
@@ -40,6 +40,15 @@ const $windowUpdateSignal = computed(
 
     if (apply.applying || apply.stage === 'restart') {
       return { phase: 'installing', stage: apply.stage, target }
+    }
+
+    // An external updater (such as daytime non-disruptive swap) replaced the on-disk bundle while
+    // this app stayed open: git HEAD already matches origin so behind === 0, and on remote
+    // connections target === 'backend'. Surface the client restart badge unless cloud owns client.
+    if (desktopVersion?.bundleSwapPending && !cloudOwns.client) {
+      const news = `bundle-swap:${desktopVersion.commit ?? desktopVersion.appVersion ?? 'pending'}`
+
+      return { bundleSwap: true, news, phase: 'ready', target: 'client' }
     }
 
     const status = target === 'backend' ? backend : client

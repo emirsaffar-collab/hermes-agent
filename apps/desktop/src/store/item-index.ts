@@ -59,10 +59,11 @@ const KEY_PREFIX = 'hermes:item-index:v1:'
 const OWNERS_KEY = 'hermes:item-index:owners'
 
 /** Writes coalesce: a streaming turn records many items in a burst, so a write waits for a quiet
- *  spell, but never longer than the max wait after the first unsaved change. A hidden or closing
- *  window writes at once. */
-const PERSIST_QUIET_MS = 1_000
-const PERSIST_MAX_WAIT_MS = 5_000
+ *  spell, but never longer than the max wait after the first unsaved change. Owner snapshots can
+ *  exceed 1.5 MB so persisting every 1-5s drives GB/day LevelDB write amplification; a hidden or
+ *  closing window still flushes synchronously via pagehide/visibilitychange. */
+const PERSIST_QUIET_MS = 8_000
+const PERSIST_MAX_WAIT_MS = 30_000
 
 export const ownerKeyOf = (connectionId: null | string | undefined) => connectionId?.trim() || 'local'
 
@@ -136,7 +137,12 @@ export function ownerIndex(owner: string): OwnerIndex {
 }
 
 function setSnapshot(owner: string, update: (snapshot: ItemIndexSnapshot) => ItemIndexSnapshot): void {
-  const snapshot = update(ownerIndex(owner).snapshot)
+  const previous = ownerIndex(owner).snapshot
+  const snapshot = update(previous)
+
+  if (snapshot === previous) {
+    return
+  }
 
   setOwner(owner, { snapshot })
   schedulePersist(owner)
@@ -477,6 +483,23 @@ export interface LiveChatRef {
 
 /** Records the streamed messages of a chat into its owner's index (no transcript read). The chat's
  *  entry is found by id first, so a profile the event could not name still lands on its row. */
+function sameChatItems(left: ArtifactRecord[], right: ArtifactRecord[]): boolean {
+  if (left.length !== right.length) {
+    return false
+  }
+
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index]!
+    const b = right[index]!
+
+    if (a.id !== b.id || a.value !== b.value || a.label !== b.label || a.href !== b.href) {
+      return false
+    }
+  }
+
+  return true
+}
+
 export function recordChatMessages(chat: LiveChatRef, messages: SessionMessage[]): void {
   const owner = ownerKeyOf(chat.connectionId)
   const chats = ownerIndex(owner).snapshot.chats
@@ -506,19 +529,31 @@ export function recordChatMessages(chat: LiveChatRef, messages: SessionMessage[]
     const key = held?.key ?? chatKey(owner, profile, chat.sessionId)
     const base = current.chats[key]
 
-    const next: IndexedChat = base
-      ? { ...base, items: mergeChatItems(base.items, items), lastActive: Date.now(), updatedAt: Date.now() }
-      : {
-          key,
-          sessionId: chat.sessionId,
-          profile,
-          connectionId: owner,
-          title: artifactSessionTitle(session),
-          lastActive: Date.now(),
-          marker: null,
-          updatedAt: Date.now(),
-          items: capChatItems(items)
-        }
+    if (base) {
+      const merged = mergeChatItems(base.items, items)
+
+      // Avoid rewriting the entire multi-megabyte owner index to localStorage when a streamed
+      // message only re-mentions artifacts already indexed for this chat.
+      if (sameChatItems(base.items, merged)) {
+        return current
+      }
+
+      const next: IndexedChat = { ...base, items: merged, lastActive: Date.now(), updatedAt: Date.now() }
+
+      return { ...current, chats: { ...current.chats, [key]: next } }
+    }
+
+    const next: IndexedChat = {
+      key,
+      sessionId: chat.sessionId,
+      profile,
+      connectionId: owner,
+      title: artifactSessionTitle(session),
+      lastActive: Date.now(),
+      marker: null,
+      updatedAt: Date.now(),
+      items: capChatItems(items)
+    }
 
     return { ...current, chats: { ...current.chats, [key]: next } }
   })

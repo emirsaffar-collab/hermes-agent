@@ -268,14 +268,23 @@ export function dropPendingSubmission(storedId: string, id: string): void {
   submissionJournal.write(entryKey(key, id), null)
 }
 
+// Global cap on persisted retired entries across all historical sessions. Per-session
+// RETIRED_MEMORY only bounds one session at a time, allowing thousands of retired keys from
+// finished sessions to accumulate indefinitely in localStorage LevelDB.
+const MAX_STORED_RETIRED = 200
+
 /** One-time startup sweep (#ATLAS-125): at module load no submit is in flight, so
  *  a statusless entry can only be a leftover pre-track from a previous run whose
  *  ACK never named an admission identity — its card never existed, and it can
  *  never be upgraded by this renderer's submit path. Drop it; a pending fanout
  *  that still lists the send recreates the card under its admission id. Also
- *  rewrite any oversized text a previous build stored, reclaiming the origin. */
-function sweepJournalOnLoad(): void {
+ *  rewrite any oversized text a previous build stored, and cap total retired keys
+ *  across dead sessions so localStorage does not grow without bound. */
+export function sweepJournalOnLoad(): void {
   if (typeof window === 'undefined' || !window.localStorage) { return }
+  const activeSessions = new Set<string>()
+  const retired: Array<{ key: string; session: string; sequence: number }> = []
+
   for (let index = window.localStorage.length - 1; index >= 0; index -= 1) {
     const key = window.localStorage.key(index)
 
@@ -286,8 +295,37 @@ function sweepJournalOnLoad(): void {
 
     if (!entry.status) {
       window.localStorage.removeItem(key)
-    } else if (entry.text.length > JOURNAL_TEXT_LIMIT || (typeof entry.displayText === 'string' && entry.displayText.length > JOURNAL_TEXT_LIMIT)) {
-      safeSetEntry(key, entry)
+    } else {
+      if (entry.text.length > JOURNAL_TEXT_LIMIT || (typeof entry.displayText === 'string' && entry.displayText.length > JOURNAL_TEXT_LIMIT)) {
+        safeSetEntry(key, entry)
+      }
+
+      const decoded = parse<null | [string, string]>(key.slice(ENTRY_PREFIX.length), null)
+      const session = Array.isArray(decoded) && typeof decoded[0] === 'string' ? decoded[0] : ''
+
+      if (entry.status === 'retired') {
+        retired.push({ key, session, sequence: entry.seen?.sequence ?? 0 })
+      } else if (session) {
+        activeSessions.add(session)
+      }
+    }
+  }
+
+  if (retired.length > MAX_STORED_RETIRED) {
+    // Evict retired keys from inactive sessions first, then oldest session/sequence first.
+    retired.sort((left, right) => {
+      const leftActive = activeSessions.has(left.session) ? 1 : 0
+      const rightActive = activeSessions.has(right.session) ? 1 : 0
+
+      if (leftActive !== rightActive) { return leftActive - rightActive }
+      if (left.session !== right.session) { return left.session.localeCompare(right.session) }
+      if (left.sequence !== right.sequence) { return left.sequence - right.sequence }
+
+      return left.key.localeCompare(right.key)
+    })
+
+    for (const doomed of retired.slice(0, retired.length - MAX_STORED_RETIRED)) {
+      window.localStorage.removeItem(doomed.key)
     }
   }
 }

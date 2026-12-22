@@ -353,4 +353,20 @@ describe('item index writes while a chat streams', () => {
 
     expect(storedValues()).toEqual(expect.arrayContaining(['/work/mine-1.md', '/work/mine-2.md', '/work/theirs.md']))
   })
+
+  it('skips scheduling a localStorage rewrite when a streamed message only re-mentions already-indexed files', () => {
+    const setItem = vi.spyOn(window.localStorage, 'setItem')
+
+    streamFile('already-indexed.md')
+    vi.advanceTimersByTime(10_000)
+
+    const writesAfterFirst = setItem.mock.calls.filter(([key]) => key === KEY).length
+    expect(writesAfterFirst).toBe(1)
+
+    // Repeat identical file mention in a later streamed turn — must NOT trigger another full-blob write.
+    streamFile('already-indexed.md')
+    vi.advanceTimersByTime(60_000)
+
+    expect(setItem.mock.calls.filter(([key]) => key === KEY).length).toBe(writesAfterFirst)
+  })
 })

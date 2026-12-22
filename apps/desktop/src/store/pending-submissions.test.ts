@@ -467,3 +467,50 @@ it('projects the owner queue even when its receipt cannot be persisted', () => {
   const key = 'hermes.desktop.pendingSubmissions.v2:' + JSON.stringify(['quota-chat', 'served'])
   expect(JSON.parse(window.localStorage.getItem(key) ?? '{}').status).toBe('retired')
 })
+
+it('caps global retired entries across dead sessions while preserving active sessions and newest retired keys', async () => {
+  const prefix = 'hermes.desktop.pendingSubmissions.v2:'
+  for (let i = 0; i < 230; i += 1) {
+    const sess = `202610${String(10 + Math.floor(i / 10)).padStart(2, '0')}_000000_old`
+    window.localStorage.setItem(
+      `${prefix}${JSON.stringify([sess, `adm-old-${i}`])}`,
+      JSON.stringify({ id: `adm-old-${i}`, seen: { epoch: 'e1', sequence: i }, status: 'retired', text: 'old' })
+    )
+  }
+
+  for (let i = 0; i < 5; i += 1) {
+    window.localStorage.setItem(
+      `${prefix}${JSON.stringify(['20261001_active', `adm-act-ret-${i}`])}`,
+      JSON.stringify({ id: `adm-act-ret-${i}`, seen: { epoch: 'e1', sequence: i }, status: 'retired', text: 'active retired' })
+    )
+  }
+
+  window.localStorage.setItem(
+    `${prefix}${JSON.stringify(['20261001_active', 'adm-act-queued'])}`,
+    JSON.stringify({ id: 'adm-act-queued', status: 'queued', text: 'still queued' })
+  )
+
+  const { sweepJournalOnLoad } = await import('./pending-submissions')
+  sweepJournalOnLoad()
+
+  let retiredCount = 0
+  let activeQueuedPresent = false
+  let activeRetiredCount = 0
+
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const k = window.localStorage.key(i)
+    if (!k?.startsWith(prefix)) { continue }
+    const parsed = JSON.parse(window.localStorage.getItem(k) ?? '{}')
+    if (parsed.status === 'retired') {
+      retiredCount += 1
+      if (k.includes('20261001_active')) { activeRetiredCount += 1 }
+    }
+    if (parsed.id === 'adm-act-queued' && parsed.status === 'queued') {
+      activeQueuedPresent = true
+    }
+  }
+
+  expect(retiredCount).toBe(200)
+  expect(activeQueuedPresent).toBe(true)
+  expect(activeRetiredCount).toBe(5)
+})

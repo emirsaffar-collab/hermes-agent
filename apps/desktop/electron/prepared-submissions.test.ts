@@ -42,3 +42,31 @@ test('a corrupt journal is quarantined with its bytes kept, and the origin can s
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('bounds retained entries on write and auto-prunes oversized existing journals on read', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prepared-journal-cap-'))
+
+  try {
+    const origin = 'http://localhost:5174'
+    const journal = preparedJournal(dir, origin, 3)
+
+    for (let i = 1; i <= 5; i += 1) {
+      journal.update(`k${i}`, { createdAt: i * 1000, text: `msg-${i}` })
+    }
+
+    expect(Object.keys(journal.read()).sort()).toEqual(['k3', 'k4', 'k5'])
+
+    const files = fs.readdirSync(dir).filter(name => name.startsWith('prepared-submissions-'))
+    const legacy: Record<string, unknown> = {}
+    for (let i = 1; i <= 10; i += 1) {
+      legacy[`old-${i}`] = { createdAt: i * 100, text: `legacy-${i}` }
+    }
+    fs.writeFileSync(path.join(dir, files[0]!), JSON.stringify(legacy), 'utf8')
+
+    expect(Object.keys(journal.read()).sort()).toEqual(['old-10', 'old-8', 'old-9'])
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, files[0]!), 'utf8'))
+    expect(Object.keys(onDisk).sort()).toEqual(['old-10', 'old-8', 'old-9'])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -6,10 +6,50 @@ import { app, ipcMain } from 'electron'
 
 import { writeSecretFileAtomic } from './hardening'
 
+// Bound the prepared-submissions journal so orphaned retries from old sessions or deleted
+// connections cannot accumulate indefinitely and force multi-megabyte full-file rewrites on
+// every prompt send.
+export const MAX_PREPARED_ENTRIES = 64
+
+function entryTimestamp(value: unknown): number {
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+
+    if (typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt)) {return record.updatedAt}
+    if (typeof record.createdAt === 'number' && Number.isFinite(record.createdAt)) {return record.createdAt}
+  }
+
+  return 0
+}
+
+function pruneJournal(journal: Record<string, unknown>, maxEntries: number): boolean {
+  const keys = Object.keys(journal)
+
+  if (keys.length <= maxEntries) {return false}
+
+  const ordered = keys
+    .map((key, index) => ({ index, key, ts: entryTimestamp(journal[key]) }))
+    .sort((left, right) => (left.ts !== right.ts ? left.ts - right.ts : left.index - right.index))
+
+  for (const doomed of ordered.slice(0, keys.length - maxEntries)) {
+    delete journal[doomed.key]
+  }
+
+  return true
+}
+
 // Match localStorage's origin isolation; destination keys additionally carry
 // connection/profile/session authority. No renderer-provided filesystem paths.
-export function preparedJournal(userData: string, origin: string) {
+export function preparedJournal(userData: string, origin: string, maxEntries = MAX_PREPARED_ENTRIES) {
   const file = path.join(userData, `prepared-submissions-${createHash('sha256').update(origin).digest('hex')}.json`)
+
+  const persist = (journal: Record<string, unknown>) => {
+    fs.mkdirSync(userData, { recursive: true })
+    // Same private atomic replacement used for native connection settings.
+    // Return only after write+rename: process termination cannot lose an ACKed
+    // entry to Chromium's deferred localStorage commit. Not a power-loss promise.
+    writeSecretFileAtomic(file, JSON.stringify(journal), { encoding: 'utf8' })
+  }
 
   const read = (): Record<string, unknown> => {
     let raw: string
@@ -24,7 +64,15 @@ export function preparedJournal(userData: string, origin: string) {
     try {
       const parsed: unknown = JSON.parse(raw)
 
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {return parsed as Record<string, unknown>}
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const journal = parsed as Record<string, unknown>
+
+        if (pruneJournal(journal, maxEntries)) {
+          persist(journal)
+        }
+
+        return journal
+      }
     } catch { /* quarantined below */ }
 
     // A torn/garbled journal (crash mid-write on a filesystem without atomic rename, disk
@@ -41,11 +89,8 @@ export function preparedJournal(userData: string, origin: string) {
     if (entry === null) {delete journal[key]}
     else {Object.defineProperty(journal, key, { value: entry, enumerable: true, configurable: true })}
 
-    fs.mkdirSync(userData, { recursive: true })
-    // Same private atomic replacement used for native connection settings.
-    // Return only after write+rename: process termination cannot lose an ACKed
-    // entry to Chromium's deferred localStorage commit. Not a power-loss promise.
-    writeSecretFileAtomic(file, JSON.stringify(journal), { encoding: 'utf8' })
+    pruneJournal(journal, maxEntries)
+    persist(journal)
   }
 
   return {

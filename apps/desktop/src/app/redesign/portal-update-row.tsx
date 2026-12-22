@@ -69,7 +69,19 @@ export function PortalUpdateRow() {
         data-phase={signal.phase}
         data-slot="global-nav-update"
         data-target={signal.target}
-        onClick={() => (signal.target === 'machines' ? openMachinesSettings() : openUpdateOverlayFor(signal.target))}
+        onClick={() => {
+        if (signal.phase === 'ready' && signal.bundleSwap && window.hermesDesktop?.relaunchApp) {
+          void window.hermesDesktop.relaunchApp()
+
+          return
+        }
+
+        if (signal.target === 'machines') {
+          openMachinesSettings()
+        } else {
+          openUpdateOverlayFor(signal.target)
+        }
+      }}
         type="button"
       >
         <span aria-hidden className="portal-nav-row-icon">
