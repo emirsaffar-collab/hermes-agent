@@ -1027,11 +1027,11 @@ class Searcher:
             return None
         path = self.shell.expand_path(path)  # the same backend root the primary search used (~ included)
         glob_expr = f" --glob {self.shell.quote(file_glob)}" if file_glob else ""
-        words = [self._quote_executable(rg_executable), "--hidden --no-ignore --count --with-filename",
+        words = [self._quote_executable(rg_executable), "--hidden --no-ignore-vcs --count --with-filename",
                  f"{glob_expr} {self._search_prune_glob_args()}",
                  "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
         bound = 1000
-        probe = self._run_rg_bounded(words, bound, timeout=30, shell_prefix="set -o pipefail; ")
+        probe = self._run_rg_bounded(words, bound, timeout=5, shell_prefix="set -o pipefail; ")
         lines = (probe.stdout or "").splitlines()  # no strip: a name may begin with a space
         if probe.exit_code not in (0, 1) or len(lines) >= bound:
             return None
