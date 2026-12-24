@@ -28,6 +28,7 @@ export interface PreparedSubmission {
   displayText?: string
   params: Record<string, unknown>
   legacyAttempted?: boolean
+  createdAt?: number
 }
 
 // Admitted entries whose durable removal failed (ENOSPC/EIO): journal key -> spent submission id.

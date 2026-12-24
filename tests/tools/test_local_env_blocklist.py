@@ -1634,3 +1634,58 @@ def test_deleted_memory_provider_keys_stay_out_of_children(monkeypatch, builder)
         monkeypatch.setenv(name, "fake-" + name)
     env = local._make_run_env({}) if builder == "foreground" else local.hermes_subprocess_env()
     assert observe_child(env, names) == dict.fromkeys(names)
+
+
+def test_rotated_pm_generation_pythonpath_is_stripped_while_user_and_descendant_paths_survive(
+    tmp_path, monkeypatch,
+):
+    """When PM rotates facts.json from generation A to B while a bare-store-Python daemon
+    (_in_venv=False) stays running with generation A on PYTHONPATH, build_subprocess_env must
+    strip BOTH stale generation A (existing or already GC'd) and active generation B, while
+    preserving unrelated user venvs and descendants byte-for-byte."""
+    import json
+    from terminal_backends import local as local_mod
+    from terminal_backends import local_pythonpath as lp
+
+    repo_root = tmp_path / "release-sha"
+    repo_root.mkdir()
+    state_dir = tmp_path / "installs" / "4ac2797403d39e15"
+    old_sp = state_dir / "environments" / "272a39b8b8f3414da43417764386e995" / "venv" / "lib" / "python3.14" / "site-packages"
+    new_venv = state_dir / "environments" / "266c68b2d74c42909c06a5a458c16d13" / "venv"
+    new_sp = new_venv / "lib" / "python3.14" / "site-packages"
+    old_sp.mkdir(parents=True)
+    new_sp.mkdir(parents=True)
+    (new_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (new_venv / "bin").mkdir(parents=True, exist_ok=True)
+    (new_venv / "bin" / "python").write_text("", encoding="utf-8")
+    # Also simulate a pruned/GC'd earlier generation that no longer exists on disk.
+    pruned_sp = state_dir / "environments" / "deadbeef00000000" / "venv" / "lib" / "python3.14" / "site-packages"
+    descendant = old_sp / "user_plugin"
+    user_venv_sp = tmp_path / "user-project" / "venv" / "lib" / "python3.14" / "site-packages"
+    (state_dir / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(new_venv)}}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("hermes_cli._startup_fast.project_root_str", lambda: str(repo_root))
+    monkeypatch.setattr("pm.environments.install_state_dir", lambda _root: state_dir)
+    monkeypatch.setattr("pm.environments.owning_home_root", lambda _root: None)
+    monkeypatch.setattr(local_mod, "_in_venv", False)
+    monkeypatch.setattr(local_mod, "_hermes_site_packages", None)
+    monkeypatch.setattr(local_mod, "_hermes_repo_root_aliases", (repo_root,))
+
+    env = {
+        "PYTHONPATH": os.pathsep.join([
+            str(old_sp),
+            str(new_sp),
+            str(pruned_sp),
+            str(descendant),
+            str(user_venv_sp),
+        ])
+    }
+    lp._strip_hermes_owned_pythonpath(env)
+    kept = env["PYTHONPATH"].split(os.pathsep)
+    assert str(old_sp) not in kept
+    assert str(new_sp) not in kept
+    assert str(pruned_sp) not in kept
+    assert kept == [str(descendant), str(user_venv_sp)]

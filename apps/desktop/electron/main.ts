@@ -16322,6 +16322,18 @@ ipcMain.handle('hermes:version', async (_event, scope?: { connectionId?: string;
   }
 })
 
+// Lightweight client-only version read for per-connection WebSocket hello attribution.
+// Never invokes resolveHermesVersion() or forced-local backend startup so remote-primary
+// windows do not stall 20s on an unstarted local daemon or drop client.version.
+ipcMain.handle('hermes:client-version', async () => {
+  const client = await resolveDesktopClientVersion(INSTALL_STAMP, resolveUpdateRoot(), HERMES_HOME, app.getVersion())
+
+  return {
+    ...appVersionInfo(INSTALL_STAMP, client, app.getVersion()),
+    clientVersion: client
+  }
+})
+
 // The About page's "Restart Hermes" button (shown when bundleSwapPending):
 // load the already-swapped bundle without asking the user to quit manually.
 // The relaunch re-executes by path, so the fresh process loads the bundle now there.

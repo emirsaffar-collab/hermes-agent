@@ -43,6 +43,7 @@ import { composerPlainText } from '../rich-editor'
 import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
+import { DuplicatePromptGuard } from './duplicate-prompt-guard'
 import { returnSlashFiles } from './return-slash-files'
 import { freezeQueuedDraftText } from './use-composer-queue'
 
@@ -171,6 +172,8 @@ export function useComposerSubmit({
   const paneVisible = usePaneVisible()
   const scope = useComposerScope()
   const surfaceId = useComposerSurfaceId()
+  const duplicateGuardRef = useRef<DuplicatePromptGuard | null>(null)
+  const duplicateGuard = (duplicateGuardRef.current ??= new DuplicatePromptGuard())
   const { t } = useI18n()
   const replyPaused = queueableReplyPause(useReplyPaused(activeQueueSessionKey, sessionId), connectionUnusable, backendTransition)
 
@@ -328,6 +331,10 @@ export function useComposerSubmit({
       .then(accepted => {
         if (accepted === false) {
           rejected()
+        } else if (!displayKind) {
+          duplicateGuard.record(draftKey(submittedScope), text, {
+            hasAttachments: Boolean(attachments?.length)
+          })
         }
       })
       .catch(rejected)
@@ -755,6 +762,24 @@ export function useComposerSubmit({
     // setup card that just closed for this message ends its turn the same way.
     const blockingPrompt = !queueEdit && (parked === 'yielded' || hasBlockingPromptRequest(sessionId))
 
+    if (
+      !queueEdit &&
+      payloadPresent &&
+      duplicateGuard.check(draftKey(draftScopeRef.current), text, {
+        hasAttachments: attachments.length > 0
+      }) === 'warn'
+    ) {
+      notify({
+        id: 'composer-duplicate-prompt',
+        kind: 'info',
+        title: 'Same prompt just sent',
+        message: 'Press Enter again within 25s to send anyway.'
+      })
+      refocusAfterSend(editorHadFocus)
+
+      return
+    }
+
     if (queueEdit) {
       exitQueuedEdit('save')
     } else if (busy) {
@@ -901,6 +926,8 @@ export function useComposerSubmit({
       .then(accepted => {
         if (!accepted) {
           keep()
+        } else {
+          duplicateGuard.record(draftKey(draftScopeRef.current), text, { hasAttachments: false })
         }
       })
       .catch(keep)

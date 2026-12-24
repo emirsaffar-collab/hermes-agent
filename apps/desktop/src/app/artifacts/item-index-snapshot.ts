@@ -9,9 +9,10 @@
  */
 import { artifactIdentity, type ArtifactKind, type ArtifactRecord } from './artifact-utils'
 
-/** v2: only what the agent made is indexed (#164214); a v1 snapshot holds read paths, so it is
- *  discarded once and rebuilt. */
-export const ITEM_INDEX_VERSION = 2
+/** v3: omits redundant href when equal to value and stores ASCII-compact JSON for Latin-1
+ *  LevelDB encoding. Upgrades from v2 seamlessly on read; downgrades to older v2 builds
+ *  cleanly discard and rebuild rather than silently dropping items without `h`. */
+export const ITEM_INDEX_VERSION = 3
 
 /** Most chats one owner's snapshot keeps: the Library's 30-chat window plus chats the items panel
  *  indexed on demand or that streamed in this window. */
@@ -69,7 +70,7 @@ export const sessionMarker = (row: { last_active?: number; message_count?: numbe
 const KINDS: readonly ArtifactKind[] = ['image', 'file', 'link']
 
 interface StoredItem {
-  h: string
+  h?: string
   k: ArtifactKind
   l: string
   t: number
@@ -100,7 +101,14 @@ const isNumber = (value: unknown): value is number => typeof value === 'number' 
 function decodeItem(raw: unknown, chat: { profile: string; sessionId: string; title: string }): ArtifactRecord | null {
   const item = raw as Partial<StoredItem> | null
 
-  if (!item || !isString(item.v) || !item.v || !isString(item.h) || !isString(item.l) || !isNumber(item.t)) {
+  if (
+    !item ||
+    !isString(item.v) ||
+    !item.v ||
+    (item.h !== undefined && !isString(item.h)) ||
+    !isString(item.l) ||
+    !isNumber(item.t)
+  ) {
     return null
   }
 
@@ -112,7 +120,7 @@ function decodeItem(raw: unknown, chat: { profile: string; sessionId: string; ti
     id: `${chat.sessionId}:${artifactIdentity(item.v)}`,
     kind: item.k as ArtifactKind,
     value: item.v,
-    href: item.h,
+    href: item.h ?? item.v,
     label: item.l,
     sessionId: chat.sessionId,
     profile: chat.profile,
@@ -168,7 +176,7 @@ export function decodeSnapshot(raw: null | string): ItemIndexSnapshot {
     return emptySnapshot()
   }
 
-  if (!parsed || parsed.v !== ITEM_INDEX_VERSION || !Array.isArray(parsed.chats)) {
+  if (!parsed || (parsed.v !== ITEM_INDEX_VERSION && parsed.v !== 2) || !Array.isArray(parsed.chats)) {
     return emptySnapshot()
   }
 
@@ -195,13 +203,34 @@ export function decodeSnapshot(raw: null | string): ItemIndexSnapshot {
   return { checkedAt: isNumber(parsed.checkedAt) ? parsed.checkedAt : null, chats, removed }
 }
 
+function compactStorageJson(json: string, maxChars: number): string {
+  // Chromium LevelDB LocalStorage encodes any value containing code units > 0xFF
+  // as 2-byte UTF-16LE instead of 1-byte Latin-1, doubling snapshot size on disk.
+  // Escaping non-ASCII code units as RFC 8259 \uXXXX forces 1-byte Latin-1 whenever
+  // that beats UTF-16LE in bytes (<20% non-ASCII) and stays within maxChars; dense
+  // CJK/Cyrillic/Arabic payloads fall back to raw JSON so budgets never regress.
+  if (!/[^\x00-\x7f]/.test(json)) {
+    return json
+  }
+
+  const escaped = json.replace(/[^\x00-\x7f]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
+  return escaped.length < json.length * 2 && escaped.length <= maxChars ? escaped : json
+}
+
 function encodeChat(chat: IndexedChat): StoredChat {
   const items = chat.items.filter(item => item.value.length <= MAX_STORED_VALUE_CHARS)
 
   return {
     a: chat.lastActive,
     c: chat.connectionId,
-    i: items.map(item => ({ h: item.href, k: item.kind, l: item.label, t: item.timestamp, v: item.value })),
+    i: items.map(item => ({
+      ...(item.href !== item.value ? { h: item.href } : {}),
+      k: item.kind,
+      l: item.label,
+      t: item.timestamp,
+      v: item.value
+    })),
     // A chat that lost records on the way to storage must be read again after a restart.
     m: items.length === chat.items.length ? chat.marker : null,
     p: chat.profile,
@@ -219,7 +248,10 @@ export function encodeSnapshot(snapshot: ItemIndexSnapshot): string {
   let chats = Object.values(snapshot.chats).sort(byActivity).slice(0, MAX_INDEXED_CHATS).map(encodeChat)
 
   const encode = () =>
-    JSON.stringify({ v: ITEM_INDEX_VERSION, checkedAt: snapshot.checkedAt, removed: snapshot.removed, chats })
+    compactStorageJson(
+      JSON.stringify({ v: ITEM_INDEX_VERSION, checkedAt: snapshot.checkedAt, removed: snapshot.removed, chats }),
+      MAX_SNAPSHOT_CHARS
+    )
 
   let text = encode()
 

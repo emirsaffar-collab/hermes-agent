@@ -119,4 +119,5 @@ it.each([{ voice_stopped: true }, { status: 'cancelled' }])('settles the legacy 
   expect(state.messages.some(message => message.error)).toBe(false)
   expect(state.busy).toBe(false)
   expect(state.awaitingResponse).toBe(false)
+  expect(storedJournal()).toEqual({})
 })

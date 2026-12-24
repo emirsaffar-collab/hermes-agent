@@ -870,6 +870,7 @@ declare global {
       cancelBootstrap: () => Promise<{ ok: boolean; cancelled: boolean }>
       onBootstrapEvent: (callback: (payload: DesktopBootstrapEvent) => void) => () => void
       getVersion: (scope?: { connectionId?: string; profile?: string }) => Promise<DesktopVersionInfo>
+      getClientVersion?: () => Promise<Pick<DesktopVersionInfo, 'appVersion' | 'baseVersion' | 'clientVersion'>>
       getMachineProfile?: () => Promise<DesktopMachineProfile>
       /** The latest pm/venv/plugin-operation receipt (machine-readable):
        *  bisect disables, failed rebuilds, update-check results. null when

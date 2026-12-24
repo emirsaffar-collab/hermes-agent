@@ -9,6 +9,7 @@ so tests monkeypatching it there keep working."""
 import logging
 import os
 import platform
+import re
 import sys
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from hermes_constants import profile_layout_root
 from terminal_backends.local_env_policy import _ACTIVE_VENV_MARKER_VARS
 
 _IS_WINDOWS = platform.system() == "Windows"
+_POSIX_PYVER_DIR_RE = re.compile(r"^python\d+\.\d+$")
 
 logger = logging.getLogger("terminal_backends.local")
 
@@ -139,9 +141,87 @@ def _strip_hermes_owned_pythonpath_and_runtime_markers(env: dict) -> None:
         env.pop(_marker, None)
 
 
+def _pm_environments_roots() -> tuple[Path, ...]:
+    """Hermes-owned PM dependency-generation parent dirs (``<install_state>/environments``).
+
+    When PM rotates ``facts.json`` to a new generation while a long-lived bare-store-Python
+    daemon (gateway / serve) stays running, the daemon's own ``os.environ['PYTHONPATH']``
+    still carries the PREVIOUS generation's ``site-packages``. Matching only ``selected_venv``
+    leaves that stale generation unstripped and leaks Hermes's Python 3.14 C-extensions into
+    child Python 3.11 processes. Checking the install's ``environments`` root preserves strict
+    path provenance (never user paths, never descendants) across generation rotations and GC.
+    """
+    from pm.environments import (
+        install_key,
+        install_state_dir,
+        owning_home_root,
+        runtime_facts_path,
+    )
+    from hermes_cli._startup_fast import project_root_str
+
+    root = Path(project_root_str())
+    candidates: list[Path] = []
+    if runtime_facts_path(root).is_file():
+        candidates.append(install_state_dir(root) / "environments")
+    try:
+        owner = owning_home_root(root)
+    except Exception:
+        owner = None
+    if owner is not None:
+        owner_state = owner / "installs" / install_key(root)
+        if (owner_state / "facts.json").is_file():
+            candidates.append(owner_state / "environments")
+
+    roots: list[Path] = []
+    for cand in candidates:
+        if not any(_same_path(cand, existing) for existing in roots):
+            roots.append(cand)
+        try:
+            resolved = cand.resolve()
+            if not any(_same_path(resolved, existing) for existing in roots):
+                roots.append(resolved)
+        except OSError:
+            pass
+    return tuple(roots)
+
+
+def _is_pm_generation_site_packages(candidate: Path, env_roots: tuple[Path, ...]) -> bool:
+    """True iff *candidate* is an exact PM generation ``site-packages`` dir beneath *env_roots*."""
+    if not env_roots:
+        return False
+    variants = [candidate]
+    try:
+        resolved = candidate.resolve()
+        if resolved != candidate:
+            variants.append(resolved)
+    except OSError:
+        pass
+    for var in variants:
+        cand_parts = [os.path.normcase(p) for p in var.parts]
+        for root in env_roots:
+            root_parts = [os.path.normcase(p) for p in root.parts]
+            if len(cand_parts) <= len(root_parts) or cand_parts[:len(root_parts)] != root_parts:
+                continue
+            rel = cand_parts[len(root_parts):]
+            # Windows: <gen>/venv/Lib/site-packages ; POSIX: <gen>/venv/lib/pythonX.Y/site-packages
+            if len(rel) == 4 and rel[0] and rel[1] == "venv" and rel[2].lower() == "lib" and rel[3] == "site-packages":
+                return True
+            if (
+                len(rel) == 5
+                and rel[0]
+                and rel[1] == "venv"
+                and rel[2] == "lib"
+                and _POSIX_PYVER_DIR_RE.match(rel[3])
+                and rel[4] == "site-packages"
+            ):
+                return True
+    return False
+
+
 def _strip_hermes_owned_pythonpath(env: dict) -> None:
     """Remove Hermes-owned PYTHONPATH entries: only exact matches of the repo root
-    (any launcher spelling) and runtime site-packages — never descendants, which are
+    (any launcher spelling) and runtime site-packages (including prior PM dependency
+    generations under this install's ``environments/`` root) — never descendants, which are
     user paths. Empty components (= cwd) and everything else are preserved.
 
     Everything else -- user libs, Nix plugin paths, a pythonX.Y/site-packages entry meant for a DIFFERENT
@@ -152,8 +232,15 @@ def _strip_hermes_owned_pythonpath(env: dict) -> None:
     if not pp:
         return
     owned_paths = [*_get_hermes_site_packages(env), *_state()._hermes_repo_root_aliases]
+    env_roots = _pm_environments_roots()
     entries = pp.split(os.pathsep)
-    stripped = [e for e in entries if e and any(_same_path(Path(e), p) for p in owned_paths)]
+    stripped = [
+        e for e in entries
+        if e and (
+            any(_same_path(Path(e), p) for p in owned_paths)
+            or _is_pm_generation_site_packages(Path(e), env_roots)
+        )
+    ]
     kept = [e for e in entries if e not in stripped]
     if kept:
         env["PYTHONPATH"] = os.pathsep.join(kept)

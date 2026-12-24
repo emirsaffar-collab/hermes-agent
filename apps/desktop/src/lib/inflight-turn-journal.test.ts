@@ -1298,4 +1298,71 @@ describe('purgeInFlightTurnJournals', () => {
     expect(window.localStorage.getItem(sessionStorageKey('stored-1'))).toBeNull()
     expect(readInFlightTurnJournal('stored-1')).toBeNull()
   })
+
+  it('writes pure-ASCII JSON and skips redundant rewrites when the tail is unchanged within 10s', () => {
+    const state = journalState({
+      storedSessionId: 'stored-ascii',
+      messages: [
+        { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Översikt för Åhléns 🚀' }] },
+        { id: 'stream-1', role: 'assistant', pending: true, parts: [{ type: 'text', text: 'Jobbar på återkoppling…' }] }
+      ]
+    })
+
+    const setItem = vi.spyOn(window.localStorage, 'setItem')
+    persistInFlightTurnState(state)
+    vi.advanceTimersByTime(400)
+
+    const key = sessionStorageKey('stored-ascii')
+    const raw = window.localStorage.getItem(key)
+    expect(raw).not.toBeNull()
+    expect(/^[\x00-\x7f]*$/.test(raw!)).toBe(true)
+    expect(readInFlightTurnJournal('stored-ascii')?.messages[1]?.parts[0]).toMatchObject({
+      text: 'Jobbar på återkoppling…'
+    })
+
+    const writesAfterFirst = setItem.mock.calls.filter(([k]) => k === key).length
+    expect(writesAfterFirst).toBe(1)
+
+    // Re-committing identical tail within 10s must not trigger another localStorage rewrite.
+    persistInFlightTurnState(state)
+    vi.advanceTimersByTime(400)
+    expect(setItem.mock.calls.filter(([k]) => k === key).length).toBe(writesAfterFirst)
+
+    // A changed tail within 10s MUST rewrite immediately after debounce.
+    const changed = journalState({
+      storedSessionId: 'stored-ascii',
+      messages: [
+        { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Översikt för Åhléns 🚀' }] },
+        { id: 'stream-1', role: 'assistant', pending: true, parts: [{ type: 'text', text: 'Uppdaterat svar…' }] }
+      ]
+    })
+    persistInFlightTurnState(changed)
+    vi.advanceTimersByTime(400)
+    const writesAfterChange = setItem.mock.calls.filter(([k]) => k === key).length
+    expect(writesAfterChange).toBe(writesAfterFirst + 1)
+
+    // After >= 10s, even an identical tail refreshes updatedAt so TTL stays live.
+    vi.advanceTimersByTime(10_500)
+    persistInFlightTurnState(changed)
+    vi.advanceTimersByTime(400)
+    expect(setItem.mock.calls.filter(([k]) => k === key).length).toBe(writesAfterChange + 1)
+  })
+
+  it('keeps dense non-ASCII messages journalable without 6x escape overflow', () => {
+    const denseCjk = '漢'.repeat(35_000)
+    const state = journalState({
+      storedSessionId: 'stored-cjk',
+      messages: [
+        { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'hi' }] },
+        { id: 'stream-1', role: 'assistant', pending: true, parts: [{ type: 'text', text: denseCjk }] }
+      ]
+    })
+
+    persistInFlightTurnState(state)
+    vi.advanceTimersByTime(400)
+
+    const entry = readInFlightTurnJournal('stored-cjk')
+    expect(entry).not.toBeNull()
+    expect(entry?.messages[1]?.parts[0]).toMatchObject({ text: denseCjk })
+  })
 })

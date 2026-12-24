@@ -110,4 +110,48 @@ describe('desktopClientIdentity', () => {
     document.documentElement.dataset.hermesDesktopHost = 'browser'
     expect(mod.desktopClientIdentitySync()).toEqual({ kind: 'webapp', name: 'hermes-webapp', version: '0.25.0' })
   })
+
+  it('prefers getClientVersion over getVersion when available', async () => {
+    vi.resetModules()
+    const getClientVersion = vi.fn(async () => ({ clientVersion: '1.0.8+675.gfb2f818' }))
+    const getVersion = vi.fn(async () => ({ clientVersion: '9.9.9' }))
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = { getClientVersion, getVersion }
+
+    const { desktopClientIdentity } = await import('./client-identity')
+    await expect(desktopClientIdentity()).resolves.toEqual({ ...DESKTOP, version: '1.0.8+675.gfb2f818' })
+    expect(getClientVersion).toHaveBeenCalledOnce()
+    expect(getVersion).not.toHaveBeenCalled()
+  })
+
+  it('retries after cooldown when an initial version read fails or returns empty', async () => {
+    vi.useFakeTimers()
+    vi.resetModules()
+
+    let attempt = 0
+    const getClientVersion = vi.fn(async () => {
+      attempt += 1
+      if (attempt === 1) {
+        throw new Error('boot ipc busy')
+      }
+
+      return { clientVersion: '1.0.8+676.gabc1234' }
+    })
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = { getClientVersion }
+
+    const { desktopClientIdentity } = await import('./client-identity')
+
+    // First call fails and does not permanently latch ''
+    await expect(desktopClientIdentity()).resolves.toEqual(DESKTOP)
+    expect(getClientVersion).toHaveBeenCalledTimes(1)
+
+    // Within 5s cooldown, does not hammer IPC
+    await vi.advanceTimersByTimeAsync(2000)
+    await expect(desktopClientIdentity()).resolves.toEqual(DESKTOP)
+    expect(getClientVersion).toHaveBeenCalledTimes(1)
+
+    // Past 5s cooldown, retries and caches the real version
+    await vi.advanceTimersByTimeAsync(3500)
+    await expect(desktopClientIdentity()).resolves.toEqual({ ...DESKTOP, version: '1.0.8+676.gabc1234' })
+    expect(getClientVersion).toHaveBeenCalledTimes(2)
+  })
 })

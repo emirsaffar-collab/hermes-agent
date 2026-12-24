@@ -8,12 +8,16 @@ const VERSION = /^[!-~]{1,64}$/
 // What the version readers answer when they know nothing.
 const NO_VERSION = new Set(['0.0.0', 'unknown', 'v0.0.0'])
 
-// How long the hello waits for the version. Reading it asks the backend and this machine's install, which
-// takes many seconds on a cold start, and until the hello lands this connection's turns carry no client.
+// How long the hello waits for the version. Reading it asks this machine's install, and until the hello
+// lands this connection's turns carry no client.
 const VERSION_WAIT_MS = 1000
+// Cooldown before retrying a failed or empty version read so transient boot/IPC errors never latch '' for
+// the entire lifetime of the window.
+const RETRY_COOLDOWN_MS = 5000
 
 let reading: Promise<string> | null = null
 let cachedVersion = ''
+let retryAfter = 0
 
 function usable(candidate: unknown): candidate is string {
   return typeof candidate === 'string' && VERSION.test(candidate) && !NO_VERSION.has(candidate)
@@ -26,19 +30,60 @@ function baseClientIdentity(): CanonicalClientIdentity {
 }
 
 function readVersion(): Promise<string> {
-  // Read once per window. This machine's own build comes first: `appVersion` is a display string that can
-  // hold spaces a label may not, and on a source install it names the backend. Behind the browser bridge it
-  // is the only one, and it is the serving checkout's version.
-  reading ??= Promise.resolve(window.hermesDesktop?.getVersion?.())
+  if (cachedVersion) {
+    return Promise.resolve(cachedVersion)
+  }
+
+  if (reading) {
+    return reading
+  }
+
+  if (Date.now() < retryAfter) {
+    return Promise.resolve('')
+  }
+
+  const desktop = window.hermesDesktop
+  const reader = desktop?.getClientVersion ?? desktop?.getVersion
+
+  if (!reader) {
+    return Promise.resolve('')
+  }
+
+  // Prefer the dedicated client-only IPC (`getClientVersion`) so remote-primary windows never stall on
+  // backend/forced-local resolution. Fall back to `getVersion` on the browser bridge or older preloads.
+  let raw: Promise<unknown> | unknown
+
+  try {
+    raw = reader()
+  } catch {
+    retryAfter = Date.now() + RETRY_COOLDOWN_MS
+
+    return Promise.resolve('')
+  }
+
+  const inflight = Promise.resolve(raw as Promise<{ appVersion?: unknown; baseVersion?: unknown; clientVersion?: unknown } | undefined>)
     .then(info => {
       const version = [info?.clientVersion, info?.baseVersion, info?.appVersion].find(usable) ?? ''
-      cachedVersion = version
+
+      if (version) {
+        cachedVersion = version
+      } else {
+        reading = null
+        retryAfter = Date.now() + RETRY_COOLDOWN_MS
+      }
 
       return version
     })
-    .catch(() => '')
+    .catch(() => {
+      reading = null
+      retryAfter = Date.now() + RETRY_COOLDOWN_MS
 
-  return reading
+      return ''
+    })
+
+  reading = inflight
+
+  return inflight
 }
 
 /** The version when it is known within `ms`, else none: the label matters more than its version. */
