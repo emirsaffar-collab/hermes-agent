@@ -14,7 +14,10 @@ vi.mock('electron', () => ({
   webUtils: {}
 }))
 
-type VersionBridge = { getVersion: (scope?: { connectionId?: string; profile?: string }) => Promise<unknown> }
+type VersionBridge = {
+  getClientVersion: () => Promise<unknown>
+  getVersion: (scope?: { connectionId?: string; profile?: string }) => Promise<unknown>
+}
 
 async function bridge(): Promise<VersionBridge> {
   await import('./preload')
@@ -32,4 +35,13 @@ it('forwards the connection/profile scope to hermes:version', async (): Promise<
   await exposed.getVersion({ connectionId: 'remote-box', profile: 'work' })
 
   expect(host.invoke).toHaveBeenCalledExactlyOnceWith('hermes:version', { connectionId: 'remote-box', profile: 'work' })
+})
+
+it('routes getClientVersion to the dedicated hermes:client-version channel', async (): Promise<void> => {
+  const exposed = await bridge()
+  host.invoke.mockClear()
+
+  await exposed.getClientVersion()
+
+  expect(host.invoke).toHaveBeenCalledExactlyOnceWith('hermes:client-version')
 })
