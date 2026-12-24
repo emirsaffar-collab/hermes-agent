@@ -10,6 +10,21 @@ import { writeSecretFileAtomic } from './hardening'
 // connections cannot accumulate indefinitely and force multi-megabyte full-file rewrites on
 // every prompt send.
 export const MAX_PREPARED_ENTRIES = 64
+export const MAX_ENTRY_AGE_MS = 7 * 24 * 60 * 60 * 1000
+// Real epoch-ms floor (~2001-09-09) so synthetic low numeric timestamps (e.g. 1970-epoch test
+// fixtures) and legacy timestamp-less entries (ts === 0) are never swept by TTL unexpectedly.
+export const MIN_REAL_EPOCH_MS = 1_000_000_000_000
+export const MAX_JOURNAL_BYTES = 512 * 1024
+// Protect recently journaled entries (e.g. an in-flight screenshot in another window) from
+// byte-cap eviction while their send is still active.
+export const ACTIVE_BYTE_GRACE_MS = 15 * 60 * 1000
+
+export interface PreparedJournalLimits {
+  activeGraceMs?: number
+  maxAgeMs?: number
+  maxBytes?: number
+  now?: () => number
+}
 
 function entryTimestamp(value: unknown): number {
   if (value && typeof value === 'object') {
@@ -22,26 +37,88 @@ function entryTimestamp(value: unknown): number {
   return 0
 }
 
-function pruneJournal(journal: Record<string, unknown>, maxEntries: number): boolean {
-  const keys = Object.keys(journal)
+function pruneJournal(
+  journal: Record<string, unknown>,
+  maxEntries: number,
+  limits: { activeGraceMs: number; maxAgeMs: number; maxBytes: number; now: number }
+): boolean {
+  let changed = false
 
-  if (keys.length <= maxEntries) {return false}
+  // 1. TTL eviction — only for real millisecond epoch timestamps.
+  if (limits.maxAgeMs > 0) {
+    for (const key of Object.keys(journal)) {
+      const ts = entryTimestamp(journal[key])
 
-  const ordered = keys
-    .map((key, index) => ({ index, key, ts: entryTimestamp(journal[key]) }))
-    .sort((left, right) => (left.ts !== right.ts ? left.ts - right.ts : left.index - right.index))
-
-  for (const doomed of ordered.slice(0, keys.length - maxEntries)) {
-    delete journal[doomed.key]
+      if (ts >= MIN_REAL_EPOCH_MS && limits.now - ts > limits.maxAgeMs) {
+        delete journal[key]
+        changed = true
+      }
+    }
   }
 
-  return true
+  // 2. Entry-count LRU eviction.
+  const keys = Object.keys(journal)
+
+  if (keys.length > maxEntries) {
+    const ordered = keys
+      .map((key, index) => ({ index, key, ts: entryTimestamp(journal[key]) }))
+      .sort((left, right) => (left.ts !== right.ts ? left.ts - right.ts : left.index - right.index))
+
+    for (const doomed of ordered.slice(0, keys.length - maxEntries)) {
+      delete journal[doomed.key]
+      changed = true
+    }
+  }
+
+  // 3. Byte-size eviction — drop oldest non-grace entries (including legacy ts === 0 orphans)
+  //    while always preserving at least the newest entry and any active < 15m entry.
+  if (limits.maxBytes > 0) {
+    const remainingKeys = Object.keys(journal)
+
+    if (remainingKeys.length > 1 && Buffer.byteLength(JSON.stringify(journal), 'utf8') > limits.maxBytes) {
+      const ordered = remainingKeys
+        .map((key, index) => ({ index, key, ts: entryTimestamp(journal[key]) }))
+        .sort((left, right) => (left.ts !== right.ts ? left.ts - right.ts : left.index - right.index))
+
+      const newestKey = ordered[ordered.length - 1]!.key
+      let retainedCount = remainingKeys.length
+
+      for (const candidate of ordered) {
+        if (retainedCount <= 1 || candidate.key === newestKey) {break}
+
+        const inActiveGrace =
+          candidate.ts >= MIN_REAL_EPOCH_MS &&
+          limits.now - candidate.ts < limits.activeGraceMs
+
+        if (inActiveGrace) {continue}
+
+        delete journal[candidate.key]
+        retainedCount -= 1
+        changed = true
+
+        if (Buffer.byteLength(JSON.stringify(journal), 'utf8') <= limits.maxBytes) {break}
+      }
+    }
+  }
+
+  return changed
 }
 
 // Match localStorage's origin isolation; destination keys additionally carry
 // connection/profile/session authority. No renderer-provided filesystem paths.
-export function preparedJournal(userData: string, origin: string, maxEntries = MAX_PREPARED_ENTRIES) {
+export function preparedJournal(
+  userData: string,
+  origin: string,
+  maxEntries = MAX_PREPARED_ENTRIES,
+  options?: PreparedJournalLimits
+) {
   const file = path.join(userData, `prepared-submissions-${createHash('sha256').update(origin).digest('hex')}.json`)
+  const currentLimits = () => ({
+    activeGraceMs: options?.activeGraceMs ?? ACTIVE_BYTE_GRACE_MS,
+    maxAgeMs: options?.maxAgeMs ?? MAX_ENTRY_AGE_MS,
+    maxBytes: options?.maxBytes ?? MAX_JOURNAL_BYTES,
+    now: (options?.now ?? Date.now)()
+  })
 
   const persist = (journal: Record<string, unknown>) => {
     fs.mkdirSync(userData, { recursive: true })
@@ -67,7 +144,7 @@ export function preparedJournal(userData: string, origin: string, maxEntries = M
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const journal = parsed as Record<string, unknown>
 
-        if (pruneJournal(journal, maxEntries)) {
+        if (pruneJournal(journal, maxEntries, currentLimits())) {
           try {
             persist(journal)
           } catch (error) {
@@ -95,7 +172,7 @@ export function preparedJournal(userData: string, origin: string, maxEntries = M
       Object.defineProperty(journal, key, { value: entry, enumerable: true, configurable: true })
     }
 
-    pruneJournal(journal, maxEntries)
+    pruneJournal(journal, maxEntries, currentLimits())
     persist(journal)
   }
 

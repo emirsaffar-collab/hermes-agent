@@ -1446,7 +1446,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           displayText: options?.displayText,
           attachments: syncedAttachments,
           text,
-          params: submitParams(liveSessionId)
+          params: submitParams(liveSessionId),
+          createdAt: Date.now()
         }
 
         // The journal write rides beside the send instead of ahead of it (journalPreparedSubmission),
