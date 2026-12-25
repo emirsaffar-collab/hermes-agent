@@ -790,6 +790,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             logger.warning("gateway.session: failed to load legacy sessions.json: %s", e, exc_info=True)
         return retired
 
+    _STARTUP_REPOINT_WARN_SAMPLE_LIMIT = 5
+
     def _prune_stale_entries_dict(
         self, entries: dict[str, Any], held: dict[str, Any],
         *, defer_reopens: Optional[list[tuple[str, str]]] = None,
@@ -799,6 +801,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             return [], 0
         stale_keys: list[str] = []
         recovered_keys = 0
+        repoint_warn_state: list[int] = [0]  # [total_repoint_warnings_seen]
+        suppressed_repoint_keys: list[str] = []
         try:
             for key, entry in list(entries.items()):
                 # Ask the store that owns the key, not the ambient handle, or a live
@@ -809,7 +813,12 @@ class SessionPersistenceMixin(SessionStoreHost):
                 row = store.sessions.get(entry.session_id)
                 if row is None or row.end_reason is None:
                     continue
-                verdict = self._stale_entry_verdict(key, entry, row, defer_reopens=defer_reopens)
+                verdict = self._stale_entry_verdict(
+                    key, entry, row,
+                    defer_reopens=defer_reopens,
+                    repoint_warn_state=repoint_warn_state,
+                    suppressed_repoint_keys=suppressed_repoint_keys,
+                )
                 if verdict == "prune":
                     stale_keys.append(key)
                 elif verdict is not None:
@@ -818,10 +827,38 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:
             logger.warning("gateway.session: stale-entry pruning skipped due to DB error: %s", exc, exc_info=True)
             return [], 0
+        if suppressed_repoint_keys:
+            sample = ", ".join(repr(k) for k in suppressed_repoint_keys[:3])
+            logger.warning(
+                "gateway.session: repointed %d stale sessions.json entries during startup prune "
+                "(%d logged individually above, %d summarized; sample suppressed keys: %s)",
+                repoint_warn_state[0],
+                self._STARTUP_REPOINT_WARN_SAMPLE_LIMIT,
+                len(suppressed_repoint_keys),
+                sample,
+            )
         for key in stale_keys:
             entries.pop(key, None)
             held.pop(key, None)
         return stale_keys, recovered_keys
+
+    def _log_stale_repoint(
+        self,
+        key: str,
+        msg: str,
+        *args: Any,
+        repoint_warn_state: Optional[list[int]] = None,
+        suppressed_repoint_keys: Optional[list[str]] = None,
+    ) -> None:
+        if repoint_warn_state is None or suppressed_repoint_keys is None:
+            logger.warning(msg, *args)
+            return
+        repoint_warn_state[0] += 1
+        if repoint_warn_state[0] <= self._STARTUP_REPOINT_WARN_SAMPLE_LIMIT:
+            logger.warning(msg, *args)
+        else:
+            suppressed_repoint_keys.append(key)
+            logger.debug(msg, *args)
 
     def _prune_stale_sessions_locked(self) -> None:
         """Remove routing entries whose session has ended in state.db (startup, lock held). Stale ==
@@ -832,7 +869,16 @@ class SessionPersistenceMixin(SessionStoreHost):
         if stale_keys or recovered_keys:
             self._save()
 
-    def _stale_entry_verdict(self, key: str, entry, row, *, defer_reopens: Optional[list[tuple[str, str]]] = None):
+    def _stale_entry_verdict(
+        self,
+        key: str,
+        entry,
+        row,
+        *,
+        defer_reopens: Optional[list[tuple[str, str]]] = None,
+        repoint_warn_state: Optional[list[int]] = None,
+        suppressed_repoint_keys: Optional[list[str]] = None,
+    ):
         """For a routing entry whose row has ended: ``"prune"``, a replacement entry (repoint), or
         None (keep as-is)."""
         from gateway.session_lifecycle import _now
@@ -846,10 +892,14 @@ class SessionPersistenceMixin(SessionStoreHost):
             import copy
             repointed = copy.copy(entry)
             repointed.session_id = local_target
-            logger.warning(
+            self._log_stale_repoint(
+                key,
                 "gateway.session: repointing stale sessions.json entry %r from ended %s "
-                "(end_reason=%r) to its local receipt target %s", key, entry.session_id,
-                row.end_reason, local_target)
+                "(end_reason=%r) to its local receipt target %s",
+                key, entry.session_id, row.end_reason, local_target,
+                repoint_warn_state=repoint_warn_state,
+                suppressed_repoint_keys=suppressed_repoint_keys,
+            )
             return repointed
         recovered_entry = None
         from gateway.session_lifecycle import is_delegate_child_row
@@ -881,10 +931,14 @@ class SessionPersistenceMixin(SessionStoreHost):
         # Compression-ended parent with a newer live child for the same peer: repoint instead of
         # dropping, or queued/resume-pending work vanishes until the next message.
         if recovered_entry is not None and recovered_entry.session_id != entry.session_id:
-            logger.warning(
+            self._log_stale_repoint(
+                key,
                 "gateway.session: repointing stale sessions.json entry %r from ended %s "
-                "(end_reason=%r) to recovered %s", key, entry.session_id, row.end_reason,
-                recovered_entry.session_id)
+                "(end_reason=%r) to recovered %s",
+                key, entry.session_id, row.end_reason, recovered_entry.session_id,
+                repoint_warn_state=repoint_warn_state,
+                suppressed_repoint_keys=suppressed_repoint_keys,
+            )
             if entry.prompt_pin and (
                 self._compression_tip_for_session_id(entry.session_id, session_key=key) == recovered_entry.session_id
             ):
