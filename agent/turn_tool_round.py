@@ -282,6 +282,7 @@ def run_tool_round(
     # Refund the iteration when the ONLY tool was execute_code (programmatic tool
     # calling) — cheap RPC-style calls shouldn't eat the budget, up to 20 per turn.
     _turn_rotations = int(getattr(agent, "_turn_compaction_rotations", 0) or 0)
+    _rot_clamped = bool(getattr(agent, "_compaction_rotation_clamped", False))
     from agent.turn_preflight_gate import (
         _apply_compaction_rotation_cap,
         _effective_turn_rotation_cap,
@@ -290,13 +291,14 @@ def run_tool_round(
         agent, max_compression_attempts
     )
     if {tc.function.name for tc in assistant_message.tool_calls} == {"execute_code"}:
-        if _turn_rotations < _max_turn_rotations:
+        if not _rot_clamped and _turn_rotations < _max_turn_rotations:
             try:
                 agent.iteration_budget.refund(capped=True, max_refunds=20)
             except TypeError:
                 agent.iteration_budget.refund()
     elif (
-        _turn_rotations < _max_turn_rotations
+        not _rot_clamped
+        and _turn_rotations < _max_turn_rotations
         and getattr(agent, "_tool_guardrails", None) is not None
         and hasattr(agent._tool_guardrails, "is_making_productive_progress")
         and hasattr(agent.iteration_budget, "extend_on_progress")

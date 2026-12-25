@@ -357,4 +357,69 @@ class TestPostToolCompressionAttemptCap:
         assert should_now is False
         assert reason == "ineffective"
 
+    def test_clamped_turn_cannot_bypass_wrapup_budget_via_progress_or_execute_code(self, agent):
+        """Regression (2026-12-25 RCA): once _compaction_rotation_clamped is True (e.g. 3/3
+        with productive=False clamping iteration_budget.max_total to used+4), a later distinct
+        tool call flipping is_making_productive_progress() back to True — or an execute_code
+        call — must NOT extend or refund iteration_budget past the +4 wrap-up clamp while
+        compression remains disabled."""
+        agent.max_iterations = 40
+
+        def _distinct_tool_response(idx: int, name: str = "web_search"):
+            args = {"code": f"print({idx})"} if name == "execute_code" else {"query": f"distinct_post_clamp_{idx}"}
+            msg = SimpleNamespace(
+                content=f"step {idx}",
+                reasoning_content=None,
+                reasoning=None,
+                tool_calls=[
+                    SimpleNamespace(
+                        id=f"call_clamp_{idx}",
+                        type="function",
+                        function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+                    )
+                ],
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")],
+                model="test/model",
+                usage=None,
+            )
+
+        # First 3 identical tool calls trigger productive=False rotation clamp (3/3 -> used+4 = 7).
+        # Next 15 distinct tool calls (plus 5 execute_code calls) flip is_making_productive_progress()
+        # back to True so _effective_turn_rotation_cap returns 9 > 3.
+        responses = (
+            [_tool_response(i) for i in range(3)]
+            + [_distinct_tool_response(i, "web_search") for i in range(15)]
+            + [_distinct_tool_response(i, "execute_code") for i in range(5)]
+            + [_stop_response()]
+        )
+        agent.client.chat.completions.create.side_effect = responses
+        rotated_sids = []
+
+        def _fake_rotating_compress(messages, system_message, **_kwargs):
+            new_sid = f"clamp_bypass_seg_{len(rotated_sids) + 1}"
+            agent.session_id = new_sid
+            rotated_sids.append(new_sid)
+            return messages, "compressed prompt"
+
+        with (
+            patch.object(agent, "_compress_context", side_effect=_fake_rotating_compress),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch(
+                "tools.calls.handle_function_call",
+                lambda name, args, task_id=None, **kwargs: json.dumps({"ok": True, "a": args}),
+            ),
+        ):
+            agent.run_conversation("stalled then distinct tool calls after rotation clamp")
+
+        assert len(rotated_sids) == agent.max_compression_attempts
+        assert agent._compaction_rotation_clamped is True
+        # 3 calls to reach clamp + at most 4 wrap-up calls = 7 total calls (never 20+)
+        assert agent.iteration_budget.used <= agent.max_compression_attempts + 4
+        assert agent.iteration_budget.max_total <= agent.max_compression_attempts + 4
+
+
 
