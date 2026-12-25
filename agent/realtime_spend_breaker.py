@@ -56,8 +56,8 @@ _EU_WEST2_MACRO_CLUSTERS: frozenset[str] = frozenset(
         "0L8P", "9_oP", "6-wP", "6_gP", "08QP", "4ATb", "l-oP", "9wMP",
         # asia-southeast1 regional macro clusters (enabled 2026-11-18 00:00 CET)
         "k7QP", "z7sP", "i9sP", "7PkP", "3LUP", "4vEP", "4t4P", "tOkP",
-        # eu multi-region (aiplatform.eu.rep.googleapis.com) macro clusters (verified 2026-11-24)
-        "2s4P", "ndYP", "wdYP",
+        # eu multi-region (aiplatform.eu.rep.googleapis.com) macro clusters (verified 2026-11-24 / 2026-12-25)
+        "2s4P", "ndYP", "wdYP", "ssgP",
     }
 )
 

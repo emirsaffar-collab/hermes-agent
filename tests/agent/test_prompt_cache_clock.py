@@ -284,3 +284,29 @@ def test_the_live_cold_indicator_ends_with_the_window_and_reads_cold_once_the_pr
     agent.context_compressor.compression_count = 0
     agent.base_url = "https://proxy.example/v1"  # another endpoint has never seen this prefix
     assert prompt_cache_warm_until(agent) == 0.0
+
+
+def test_response_upstream_detects_vertex_shard_switches_without_breaking_gateway_prefixes():
+    """Vertex AI multi-region response IDs embed the serving shard; cross-shard hops must be
+    classified as upstream switches so they never poison prompt_cache_routes.json as TTL expiries,
+    while same-shard misses still count as real TTL observations."""
+    from agent.prompt_cache_clock import response_upstream, upstream_switched
+
+    same_a = response_upstream(SimpleNamespace(id="o-4ta42JGruNssgP9c--uQY"))
+    same_b = response_upstream(SimpleNamespace(id="oe4ta-viKruNssgP9c--uQY"))
+    diff_subshard = response_upstream(SimpleNamespace(id="ou4ta5vuI62NssgPg4CHgAs"))
+    diff_macro = response_upstream(SimpleNamespace(id="rO4ta_maM4yendYP1O3VoAk"))
+    assert same_a == "vertex:uNssgP"
+    assert same_b == "vertex:uNssgP"
+    assert diff_subshard == "vertex:2NssgP"
+    assert diff_macro == "vertex:yendYP"
+    assert not upstream_switched(same_a, same_b)
+    assert upstream_switched(same_a, diff_subshard)
+    assert upstream_switched(same_a, diff_macro)
+
+    # Gateway / OpenRouter / Nous prefixes remain unchanged
+    assert response_upstream(SimpleNamespace(provider="Google", id="rO4ta_maM4yendYP1O3VoAk")) == "Google"
+    assert response_upstream(SimpleNamespace(id="chatcmpl-1234567890abcdef")) == "chatcmpl"
+    assert response_upstream(SimpleNamespace(id="gen-1700000000-ABCDEF")) == "gen"
+    assert response_upstream(SimpleNamespace(id="msg_01ABC1234567890XYZ")) == "msg"
+    assert response_upstream(SimpleNamespace(id="plain")) is None

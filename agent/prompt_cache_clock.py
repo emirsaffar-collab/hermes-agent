@@ -370,18 +370,33 @@ def _route_key(provider: Any, base_url: Any, model: Any) -> tuple[str, str, str]
 #: Reply fields that name the upstream a gateway routed the request to (OpenRouter's ``provider``).
 _UPSTREAM_FIELDS = ("provider",)
 _ID_FAMILY = re.compile(r"^([a-z]{3,16})[-_]")
+_KNOWN_GATEWAY_PREFIXES = ("chatcmpl-", "gen-", "msg_", "resp_", "cmpl-", "req_", "call_")
+_VERTEX_B64_ID = re.compile(r"^[A-Za-z0-9_-]{20,24}$")
 
 
 def response_upstream(response: Any) -> Optional[str]:
     """Which upstream served ``response``, as far as the wire tells: a field the gateway names it in,
-    else the family of the response id (Nous serves one Claude model from two upstreams, ``chatcmpl-*``
-    and ``gen-*`` ids, and each keeps its own cache). None when the reply carries neither."""
+    the Vertex AI serving shard embedded in a bare 20-24 char base64url response id (so cross-shard
+    replica hops on Vertex multi-region endpoints do not poison ``prompt_cache_routes.json`` as false
+    TTL expiries), else the family of the response id (Nous serves one Claude model from two
+    upstreams, ``chatcmpl-*`` and ``gen-*`` ids, and each keeps its own cache). None when the reply
+    carries neither."""
     for name in _UPSTREAM_FIELDS:
         value = getattr(response, name, None)
         if isinstance(value, str) and value:
             return value
     rid = getattr(response, "id", None)
-    match = _ID_FAMILY.match(rid) if isinstance(rid, str) else None
+    if not isinstance(rid, str) or not rid:
+        return None
+    if any(rid.startswith(prefix) for prefix in _KNOWN_GATEWAY_PREFIXES):
+        match = _ID_FAMILY.match(rid)
+        return match.group(1) if match else None
+    if _VERTEX_B64_ID.match(rid) and any(ch.isupper() or ch.isdigit() for ch in rid):
+        from agent.realtime_spend_breaker import extract_vertex_cluster_id
+        shard = extract_vertex_cluster_id(rid)
+        if shard:
+            return f"vertex:{shard}"
+    match = _ID_FAMILY.match(rid)
     return match.group(1) if match else None
 
 
