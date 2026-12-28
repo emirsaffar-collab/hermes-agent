@@ -194,6 +194,17 @@ try:
 except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
+try:
+    from starlette.websockets import WebSocketDisconnected as _WebSocketDisconnected
+except ImportError:  # pragma: no cover - Starlette <1.10 lacks WebSocketDisconnected
+    class _WebSocketDisconnected(Exception):  # type: ignore[no-redef]
+        pass
+
+# Starlette >=1.10 raises WebSocketDisconnected (a RuntimeError subclass, NOT a
+# WebSocketDisconnect subclass) when receive_text() hits a socket closed before
+# accept completes or after peer teardown; treat both as normal client disconnects.
+_WS_DISCONNECT_ERRORS = (_WebSocketDisconnect, _WebSocketDisconnected)
+
 
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
@@ -1117,7 +1128,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 _note_dashboard_client_activity()
             except _SendFailed:
                 raise
-            except _WebSocketDisconnect as exc:
+            except _WS_DISCONNECT_ERRORS as exc:
                 lanes.disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
                 break
             except Exception:

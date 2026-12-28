@@ -711,3 +711,43 @@ def test_reload_split_modules_preserves_turn_scopes_contextvars_and_pollers(monk
             srv._connector_rpc_origin.reset(token)
 
 
+def test_ws_starlette_websocket_disconnected_is_clean_client_disconnect(monkeypatch, caplog):
+    """Starlette >=1.10 raises WebSocketDisconnected (a RuntimeError subclass, not
+    WebSocketDisconnect) when receive_text() hits an already-closed socket; treat it as a
+    normal client_disconnect without logging a traceback ERROR, while preserving ERROR
+    logging for unrelated RuntimeErrors (2-way polarity)."""
+    import logging
+
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0)
+
+    def _run_with_exc(exc):
+        class FakeWS:
+            async def accept(self):
+                pass
+
+            async def send_text(self, line):
+                pass
+
+            async def receive_text(self):
+                raise exc
+
+            async def close(self):
+                pass
+
+        with caplog.at_level(logging.ERROR, logger="tui_gateway.ws"):
+            caplog.clear()
+            asyncio.run(ws_mod.handle_ws(FakeWS()))
+            return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+    # Positive control: Starlette WebSocketDisconnected must NOT log "ws receive failed" ERROR.
+    disconnected_errors = _run_with_exc(
+        ws_mod._WebSocketDisconnected('WebSocket is not connected. Need to call "accept" first.')
+    )
+    assert not any("ws receive failed" in m for m in disconnected_errors), disconnected_errors
+
+    # Negative control: an unrelated RuntimeError MUST still log "ws receive failed" ERROR.
+    runtime_errors = _run_with_exc(RuntimeError("unrelated transport boom"))
+    assert any("ws receive failed" in m for m in runtime_errors), runtime_errors
+
+
+
