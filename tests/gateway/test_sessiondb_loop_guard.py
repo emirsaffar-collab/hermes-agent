@@ -225,3 +225,117 @@ async def test_cron_run_and_inbound_turn_touch_sessiondb_on_the_loop_only_where_
     assert not regressed, f'a cron poll or FIFO claim read SessionDB on the owner loop again from {regressed}'
     unexpected = sorted(sites - KEPT_ON_LOOP)
     assert not unexpected, f'new SessionDB call sites on the owner loop: {unexpected}'
+
+
+@pytest.mark.asyncio
+async def test_warn_mode_skips_extract_stack_on_repeat_site(tmp_path, monkeypatch, caplog):
+    """Positive + negative polarity: repeat warn hits must skip traceback.extract_stack/linecache I/O,
+    while a brand-new unwarned call site still captures its full warning stack once."""
+    import logging
+    import traceback as tb_mod
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / 'state.db')
+    guard.install('warn')
+    try:
+        def _repeat_reader():
+            return db.get_session('missing-repeat')
+
+        with caplog.at_level(logging.WARNING, logger='hermes_state_loop_guard'):
+            _repeat_reader()
+        first_warn_count = len([r for r in caplog.records if 'SessionDB read on the event-loop thread' in r.message])
+        assert first_warn_count == 1
+
+        # Positive control: repeat hits from the already-warned site must NOT invoke extract_stack()
+        extract_calls = []
+        orig_extract = tb_mod.extract_stack
+
+        def _counting_extract(*args, **kwargs):
+            extract_calls.append(1)
+            return orig_extract(*args, **kwargs)
+
+        monkeypatch.setattr(tb_mod, 'extract_stack', _counting_extract)
+        for _ in range(10):
+            _repeat_reader()
+        assert extract_calls == [], f'repeat warn hits still called traceback.extract_stack ({len(extract_calls)}x)'
+
+        # Negative control: a new distinct unwarned line MUST still call extract_stack and emit one warning
+        with caplog.at_level(logging.WARNING, logger='hermes_state_loop_guard'):
+            db.get_session('missing-second-site')
+        assert len(extract_calls) == 1, f'expected 1 extract_stack call for new site, got {len(extract_calls)}'
+        second_warn_count = len([r for r in caplog.records if 'SessionDB read on the event-loop thread' in r.message])
+        assert second_warn_count == 2
+    finally:
+        guard.uninstall()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_completion_admission_offloaded_off_event_loop(monkeypatch):
+    """Positive + negative polarity: run_notifications completion_admission calls execute in a worker
+    thread (via asyncio.to_thread), never blocking the asyncio event-loop thread."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    import gateway.run_notifications as rn
+    import gateway.session_automation as sa
+    from gateway.run_notifications import GatewayNotificationsMixin
+
+    loop_thread = threading.current_thread()
+    observed_threads: list[threading.Thread] = []
+
+    def _spy_completion_admission(runner, evt, route=None):
+        observed_threads.append(threading.current_thread())
+        return 'admitted-id'
+
+    monkeypatch.setattr(sa, 'completion_admission', _spy_completion_admission)
+
+    @asynccontextmanager
+    async def _noop_scope():
+        yield
+
+    async def _fake_scope_or_refuse(runner, evt, label):
+        return _noop_scope()
+
+    async def _fake_batch_route(runner, evt, n):
+        return ('owner-1', None)
+
+    monkeypatch.setattr(rn, 'completion_event_scope_or_refuse', _fake_scope_or_refuse)
+    monkeypatch.setattr(rn, 'batch_admission_route', _fake_batch_route)
+
+    class _StubRunner(GatewayNotificationsMixin):
+        def __init__(self):
+            self.session_authority = object()
+            self._completion_notification_batch_window = 0
+            self._completion_notification_batches = {}
+            self._completion_notification_batch_tasks = {}
+
+        def _completion_delivery_identity(self, evt):
+            return 'id-1'
+
+        async def _preflight_completion_delivery(self, evt, claim):
+            return SimpleNamespace(proceed=True, early_result=None, owner_session_id=None,
+                                   proven_session_id=None, delegation_id=None, claim_id=None)
+
+        @asynccontextmanager
+        async def _completion_event_scope(self, evt):
+            yield
+
+    runner = _StubRunner()
+
+    # Positive control 1: _deliver_completion_notification offloads completion_admission off the loop thread
+    res = await runner._deliver_completion_notification('done', {'session_id': 's1'})
+    assert res is True
+    assert len(observed_threads) == 1
+    assert observed_threads[0] is not loop_thread, 'completion_admission ran on the asyncio event-loop thread!'
+
+    # Positive control 2: _flush_process_completion_batch (exact 2026-12-28 crash frame) offloads off loop thread
+    fut = asyncio.get_running_loop().create_future()
+    runner._completion_notification_batches['k1'] = [('text', {'session_id': 's1'}, fut)]
+    await runner._flush_process_completion_batch('k1')
+    assert fut.done() and fut.result() is True
+    assert len(observed_threads) == 2
+    assert observed_threads[1] is not loop_thread, 'batch completion_admission ran on the asyncio event-loop thread!'
+
+    # Negative control: direct synchronous call runs on loop_thread (proves the assertion catches regressions)
+    _spy_completion_admission(runner, {'session_id': 's1'})
+    assert observed_threads[-1] is loop_thread

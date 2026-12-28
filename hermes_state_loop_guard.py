@@ -29,6 +29,8 @@ _state = {'mode': None}
 _records: list = []
 _warned: set = set()
 _lock = threading.Lock()
+_folder_internal_cache: dict[str, bool] = {}
+_root_cache: dict[str, str] = {}
 
 
 class LoopSessionDBCall(RuntimeError):
@@ -43,28 +45,76 @@ def _on_event_loop():
     return True
 
 
+def _is_internal_frame(filename: str) -> bool:
+    """Return True if ``filename`` belongs to the store, contextlib, or this guard.
+
+    Caches ``os.path.realpath`` per directory so hot paths avoid repeated lstat walks.
+    """
+    name = os.path.basename(filename)
+    if name == 'contextlib.py':
+        return True
+    dirname = os.path.dirname(filename)
+    here = _root_cache.get('here')
+    if here is None:
+        from hermes_cli._startup_fast import project_root_str
+        here = os.path.normcase(project_root_str())
+        _root_cache['here'] = here
+        _root_cache['backend'] = os.path.join(here, 'persistence', 'sqlite')
+    backend = _root_cache['backend']
+    cache_key = f'{dirname}\0{name.startswith("hermes_state")}'
+    cached = _folder_internal_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    folder = os.path.normcase(os.path.realpath(dirname))
+    is_internal = (
+        (folder == here and name.startswith('hermes_state'))
+        or folder == backend
+        or folder.startswith(backend + os.sep)
+    )
+    if len(_folder_internal_cache) < 4096:
+        _folder_internal_cache[cache_key] = is_internal
+    return is_internal
+
+
 def _caller(stack):
     """The innermost frame outside the store and this guard: the code that made the call."""
-    from hermes_cli._startup_fast import project_root_str
-    here = os.path.normcase(project_root_str())
-    backend = os.path.join(here, 'persistence', 'sqlite')
     for frame in reversed(stack):
-        name = os.path.basename(frame.filename)
-        folder = os.path.normcase(os.path.realpath(os.path.dirname(frame.filename)))
-        if folder == here and (name.startswith('hermes_state') or name == 'contextlib.py'):
-            continue
-        if folder == backend or folder.startswith(backend + os.sep):
-            continue
-        if name == 'contextlib.py':
+        if _is_internal_frame(frame.filename):
             continue
         return frame
     return stack[-1]
+
+
+def _caller_site_fast():
+    """Resolve ``filename:lineno`` from live C frames without ``traceback.extract_stack``/``linecache`` I/O."""
+    try:
+        frame = sys._getframe(2)
+    except (AttributeError, ValueError):
+        return None
+    last = frame
+    while frame is not None:
+        fn = frame.f_code.co_filename
+        if not _is_internal_frame(fn):
+            return f'{fn}:{frame.f_lineno}'
+        last = frame
+        frame = frame.f_back
+    if last is None:
+        return None
+    return f'{last.f_code.co_filename}:{last.f_lineno}'
 
 
 def _check(kind):
     mode = _state['mode']
     if mode is None or not _on_event_loop():
         return
+    if mode == 'warn':
+        # Fast path: skip traceback.extract_stack() (and its linecache.checkcache() stat storm)
+        # whenever this call site has already been logged once.
+        fast_site = _caller_site_fast()
+        if fast_site is not None:
+            with _lock:
+                if fast_site in _warned:
+                    return
     stack = traceback.extract_stack()[:-2]
     caller = _caller(stack)
     site = f'{caller.filename}:{caller.lineno}'
