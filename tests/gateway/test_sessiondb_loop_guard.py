@@ -339,3 +339,125 @@ async def test_completion_admission_offloaded_off_event_loop(monkeypatch):
     # Negative control: direct synchronous call runs on loop_thread (proves the assertion catches regressions)
     _spy_completion_admission(runner, {'session_id': 's1'})
     assert observed_threads[-1] is loop_thread
+
+
+@pytest.mark.asyncio
+async def test_session_automation_async_reads_offloaded_off_event_loop(monkeypatch):
+    """CF-124 positive + negative polarity: async session_automation entry points offload
+    synchronous route/owner/admission/envelope reads to worker threads via asyncio.to_thread."""
+    from types import SimpleNamespace
+    import gateway.run as gw_run
+    import gateway.session_authorities as sa_auth
+    import gateway.session_automation as sa
+    import gateway.session_detached as sd
+    import gateway.session_local_recovery as slr
+
+    loop_thread = threading.current_thread()
+    observed: dict[str, list[threading.Thread]] = {
+        'replaced': [],
+        'route_owner': [],
+        'list_admissions': [],
+        'logical_owner': [],
+        'route_entry': [],
+        'envelope': [],
+    }
+
+    fake_entry = SimpleNamespace(session_id='sess-1', session_key='k1', origin=None)
+
+    class _FakeAuthority:
+        profile_id = 'default'
+        sessions = {}
+
+        def logical_owner(self, sid):
+            observed['logical_owner'].append(threading.current_thread())
+            return f'root:{sid}'
+
+    authority = _FakeAuthority()
+    monkeypatch.setattr(sa_auth, 'active_authority', lambda runner: authority)
+    monkeypatch.setattr(slr, 'restore_completion_route', lambda runner, key: None)
+    monkeypatch.setattr(gw_run, '_format_gateway_process_notification', lambda evt: 'tick text')
+    async def _fake_follow_pin(runner, event):
+        return event
+    monkeypatch.setattr(sd, 'follow_detached_pin', _fake_follow_pin)
+
+    def _spy_replaced(runner, prepared):
+        observed['replaced'].append(threading.current_thread())
+        return False
+
+    def _spy_route_and_owner(auth, key):
+        observed['route_owner'].append(threading.current_thread())
+        return (None, None)
+
+    def _spy_list_admissions(auth, key):
+        observed['list_admissions'].append(threading.current_thread())
+        return (None, ())
+
+    def _spy_route_entry(auth, key):
+        observed['route_entry'].append(threading.current_thread())
+        return fake_entry
+
+    def _spy_envelope(auth, entry):
+        observed['envelope'].append(threading.current_thread())
+        return None
+
+    monkeypatch.setattr(sa, '_replaced_tick_claimed', _spy_replaced)
+    monkeypatch.setattr(sa, '_resolve_route_and_owner', _spy_route_and_owner)
+    monkeypatch.setattr(sa, '_list_route_admissions', _spy_list_admissions)
+    monkeypatch.setattr(sd, 'route_entry', _spy_route_entry)
+    monkeypatch.setattr(sa, 'committed_route_envelope', _spy_envelope)
+
+    class _StubRunner:
+        def __init__(self):
+            self.session_store = SimpleNamespace(
+                get_entry=lambda key: fake_entry,
+                lookup_by_session_key=lambda key: fake_entry,
+            )
+            self.async_session_store = SimpleNamespace(reset_session=self._reset_session)
+
+        async def _reset_session(self, key):
+            return None
+
+        async def _inject_watch_notification(self, text, prepared):
+            return False
+
+        def _session_key_for_source(self, source):
+            return 'k1'
+
+    runner = _StubRunner()
+
+    # 1. deliver_heartbeat -> _replaced_tick_claimed offloaded
+    evt = {'session_key': 'k1', 'session_id': 'p1'}
+    assert await sa.deliver_heartbeat(runner, evt) is False
+    assert observed['replaced'] and observed['replaced'][-1] is not loop_thread
+
+    # 2. prepare_heartbeat -> _resolve_route_and_owner offloaded
+    assert await sa.prepare_heartbeat(runner, evt) is evt
+    assert observed['route_owner'] and observed['route_owner'][-1] is not loop_thread
+
+    # 3. withdraw_process_ticks -> _list_route_admissions offloaded
+    await sa.withdraw_process_ticks(runner, evt)
+    assert observed['list_admissions'] and observed['list_admissions'][-1] is not loop_thread
+
+    # 4. move_route_wakes -> _resolve_logical_owners (logical_owner x2) offloaded
+    await sa.move_route_wakes(runner, 'k1', 'old-sess')
+    assert len(observed['logical_owner']) == 2
+    assert all(t is not loop_thread for t in observed['logical_owner'])
+
+    # 5. reset_and_rehome_messages -> logical_owner offloaded
+    await sa.reset_and_rehome_messages(runner, 'k1', 'old-sess')
+    assert len(observed['logical_owner']) == 3
+    assert observed['logical_owner'][-1] is not loop_thread
+
+    # 6. admit_route_wake -> route_entry + committed_route_envelope offloaded
+    src = SimpleNamespace(platform=SimpleNamespace(value='google_chat'), chat_id='c1', user_id='u1')
+    assert await sa.admit_route_wake(runner, object(), src, 'wake', 'test') is False
+    assert observed['route_entry'] and observed['route_entry'][-1] is not loop_thread
+    assert observed['envelope'] and observed['envelope'][-1] is not loop_thread
+
+    # Negative control: direct synchronous calls run on loop_thread
+    _spy_replaced(runner, evt)
+    _spy_route_and_owner(authority, 'k1')
+    _spy_envelope(authority, fake_entry)
+    assert observed['replaced'][-1] is loop_thread
+    assert observed['route_owner'][-1] is loop_thread
+    assert observed['envelope'][-1] is loop_thread
