@@ -632,7 +632,10 @@ def _run_tool_activity_heartbeat(
         while not stop_event.wait(interval):
             if is_thread_interrupted(worker_tid):
                 return
-            agent._touch_activity(label)
+            try:
+                agent._touch_activity(label, is_progress=False)
+            except TypeError:
+                agent._touch_activity(label)
     except Exception:
         pass  # a heartbeat must never break the agent loop
 

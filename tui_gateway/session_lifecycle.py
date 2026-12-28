@@ -1407,11 +1407,92 @@ def _close_sessions_for_transport(transport, *, end_reason: str = "ws_disconnect
                     # must not arm its first timer over a reconnect's newer detachment.
                     with contextlib.suppress(Exception):
                         _schedule_ws_orphan_reap(sid)
+                    with contextlib.suppress(Exception):
+                        _schedule_ws_disconnect_lease_guard(sid)
         if claimed_for_teardown is not None:
             reaped += _teardown_popped_session(claimed_for_teardown, end_reason=end_reason)
         elif should_schedule_reap:
             detached += 1
     return reaped, detached
+
+
+def _ws_disconnect_lease_guard_enabled() -> bool:
+    import os as _os
+    return _os.environ.get("HERMES_WS_DISCONNECT_LEASE_GUARD", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _ws_disconnect_lease_grace_s() -> float:
+    import os as _os
+    try:
+        return max(30.0, float(_os.environ.get("HERMES_WS_DISCONNECT_REAP_GRACE_S", "300")))
+    except (TypeError, ValueError):
+        return 300.0
+
+
+def _release_session_turn_lease_if_proven_idle(sid: str, grace_s: float) -> str:
+    """Release an orphaned detached session's turn lease ONLY after proven no progress.
+
+    Returns one of: ``'reattached'``, ``'missing'``, ``'active_progress'``, ``'released'``, ``'no_lease'``.
+    Never calls ``agent.interrupt()`` so a genuinely live turn is never killed.
+    """
+    import time as _time
+    with _sessions_lock:  # ty: ignore[unresolved-reference]
+        current = _sessions.get(sid)  # ty: ignore[unresolved-reference]
+        if current is None:
+            return "missing"
+        if not _ws_session_is_detached(current):
+            return "reattached"
+        agent = current.get("agent")
+        running = bool(current.get("running"))
+    if agent is None:
+        return "no_lease"
+    holder = getattr(agent, "_active_session_turn_lease_holder", None)
+    if not holder:
+        return "no_lease"
+    now_wall = _time.time()
+    last_prog = getattr(agent, "_last_real_progress_ts", None)
+    if last_prog is None:
+        last_prog = getattr(agent, "_last_activity_ts", None)
+    if running and last_prog is not None and (now_wall - float(last_prog)) < grace_s:
+        return "active_progress"
+    session_id = getattr(agent, "session_id", None) or sid
+    db = getattr(agent, "_session_db", None)
+    if db is None:
+        return "no_lease"
+    release_fn = getattr(db, "release_session_turn_lease", None)
+    if not callable(release_fn):
+        return "no_lease"
+    release_fn(session_id, holder)
+    if getattr(agent, "_active_session_turn_lease_holder", None) == holder:
+        agent._active_session_turn_lease_holder = None
+        agent._active_session_turn_lease_ttl_seconds = None
+    logger.warning(  # ty: ignore[unresolved-reference]
+        "WS disconnect lease guard released idle detached turn lease (turn untouched): session=%s grace_s=%.0f",
+        session_id, grace_s,
+    )
+    return "released"
+
+
+def _schedule_ws_disconnect_lease_guard(sid: str) -> None:
+    """Schedule a non-destructive disconnected-session lease check when flag-enabled."""
+    if not _ws_disconnect_lease_guard_enabled():
+        return
+    import threading as _threading
+    grace_s = _ws_disconnect_lease_grace_s()
+
+    def _on_timer() -> None:
+        outcome = _release_session_turn_lease_if_proven_idle(sid, grace_s)
+        if outcome == "active_progress":
+            # Detached session is still actively making real progress — re-check later without interrupting.
+            t = _threading.Timer(max(30.0, grace_s * 0.5), _on_timer)
+            t.daemon = True
+            t.start()
+
+    timer = _threading.Timer(grace_s, _on_timer)
+    timer.daemon = True
+    timer.start()
 
 
 def register(server) -> None:

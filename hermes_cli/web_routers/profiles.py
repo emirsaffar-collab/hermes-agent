@@ -292,6 +292,19 @@ def _managed_config_fingerprint():
     return (str(managed_dir), _stat_fingerprint(managed_dir / "config.yaml"))
 
 
+def _projects_db_fingerprint(home_path: Path) -> tuple[Any, ...]:
+    """Track both the canonical shared projects.db and any legacy per-profile file."""
+    from hermes_cli import projects_db
+    shared_projects = projects_db.projects_db_path(home_path)
+    legacy_projects = home_path / "projects.db"
+    projects_paths = [shared_projects]
+    if legacy_projects != shared_projects:
+        projects_paths.append(legacy_projects)
+    return tuple(
+        (str(path), _sidebar_db_fingerprint(path)) for path in projects_paths
+    )
+
+
 def _sidebar_targets_fingerprint(
     log_label: str,
     profile: Optional[str],
@@ -300,26 +313,13 @@ def _sidebar_targets_fingerprint(
     include_storage_state: bool = False,
 ) -> tuple[Any, ...]:
     targets = _scoped_profile_targets(log_label, profile)
-    projects_db_path = None
-    if include_projects_db:
-        from hermes_cli import projects_db
-        projects_db_path = projects_db.projects_db_path
     entries = []
     for name, home in targets:
         home_path = Path(home)
         scope = profile_scope(home=home_path)
         db_path = store_location(scope)
         db_fp = (str(db_path), _sidebar_db_fingerprint(db_path)) if db_path is not None else None
-        projects_fp = None
-        if projects_db_path:
-            shared_projects = projects_db_path(home_path)
-            legacy_projects = home_path / "projects.db"
-            projects_paths = [shared_projects]
-            if legacy_projects != shared_projects:
-                projects_paths.append(legacy_projects)
-            projects_fp = tuple(
-                (str(path), _sidebar_db_fingerprint(path)) for path in projects_paths
-            )
+        projects_fp = _projects_db_fingerprint(home_path) if include_projects_db else None
         storage_fp = storage_health(scope).storage_state().value if include_storage_state else None
         entries.append((
             name, str(home_path), db_fp, _stat_fingerprint(home_path / "config.yaml"),
@@ -497,7 +497,50 @@ def _sidebar_singleflight_cache(
                     cache.popitem(last=False)
             return result
 
+    def _cache_lookup(*args, **kwargs):
+        if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+            return False, None
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        key = tuple(bound.arguments.items())
+        current_fp = fingerprint(bound.arguments) if fingerprint is not None else None
+        cached = _lookup(key, current_fp)
+        if cached is not miss:
+            return True, cached
+        return False, None
+
+    def _cache_clear():
+        with cache_lock:
+            cache.clear()
+
+    wrapped._cache_lookup = _cache_lookup  # type: ignore[attr-defined]
+    wrapped._cache_clear = _cache_clear  # type: ignore[attr-defined]
     return wrapped
+
+
+def _async_profile_read(func):
+    """Serve a sync multi-profile scan without blocking AnyIO's threadpool.
+
+    Warm TTL hits return directly on the asyncio event loop (0 worker threads)
+    while honoring live fingerprint invalidation. Cold bursts coalesce on the
+    loop via ``coalesced_read`` so at most one worker thread runs per route,
+    preventing sync locks from starving unrelated routes like ``/api/cron/jobs``
+    or ``/api/status`` when a profile DB errors or slows.
+    """
+    coalesced = coalesced_read(func, thread_runner=lambda f: run_in_threadpool(f))
+    cache_lookup = getattr(func, "_cache_lookup", None)
+
+    @functools.wraps(func)
+    async def endpoint(*args, **kwargs):
+        if cache_lookup is not None:
+            hit, value = cache_lookup(*args, **kwargs)
+            if hit:
+                return value
+        return await coalesced(*args, **kwargs)
+
+    endpoint.__signature__ = coalesced.__signature__  # type: ignore[attr-defined]
+    endpoint.__annotations__ = coalesced.__annotations__
+    return endpoint
 
 
 def _csv_list(value: Optional[str]) -> list[str]:
@@ -602,26 +645,12 @@ class _ListRowFilter:
                 and not (pinned is not None and pinned(row)))
 
 
-@sessions_router.get("/api/profiles/sessions")
-def get_profiles_sessions(
-    request: Request,
-    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
-    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
-    # over-fetches ``limit + offset``.
-    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+def _profiles_sessions_payload(
+    limit: int = 20, offset: int = 0, min_messages: int = 0,
     archived: str = "exclude", order: str = "recent", profile: str = "all",
     source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
-    search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
-    exclude_pinned: bool = False):
-    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
-    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
-    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
-    projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
-    ``exclude_pinned`` filter rows server-side (:class:`_ListRowFilter`); the answer echoes the applied ``search``.
-
-    Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
-    treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
-    validator answered 304 with zero bytes."""
+    search: str | None = None, active_before: float | None = None, max_messages: int | None = None,
+    exclude_pinned: bool = False) -> dict[str, Any]:
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
     if order not in ("created", "recent"):
@@ -737,16 +766,65 @@ def get_profiles_sessions(
         window = _pinned_window(merged, offset, limit)
     if not full:
         _strip_session_list_rows(window)
+    return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
+            "limit": limit, "offset": offset, "errors": errors,
+            "storage": _corrupt_profile_stores(targets),
+            **({"search": row_filter.search} if row_filter.search else {})}
+
+
+_coalesced_profiles_sessions = _async_profile_read(_profiles_sessions_payload)
+
+
+def get_profiles_sessions(
+    request: Request,
+    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
+    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
+    # over-fetches ``limit + offset``.
+    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
+    search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
+    exclude_pinned: bool = False):
+    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
+    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
+    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
+    projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
+    ``exclude_pinned`` filter rows server-side (:class:`_ListRowFilter`); the answer echoes the applied ``search``.
+
+    Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
+    treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
+    validator answered 304 with zero bytes."""
+    body = _profiles_sessions_payload(
+        limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+        profile=profile, source=source, sources=sources, exclude_sources=exclude_sources, full=full,
+        search=search, active_before=active_before, max_messages=max_messages,
+        exclude_pinned=exclude_pinned)
     # Function-level import: the same sibling-router pattern files.py uses for
     # sessions.py (no module-level edge between the two routers).
     from hermes_cli.web_routers.sessions import _conditional_list_response
 
-    return _conditional_list_response(
-        request,
-        {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
-         "limit": limit, "offset": offset, "errors": errors,
-         "storage": _corrupt_profile_stores(targets),
-         **({"search": row_filter.search} if row_filter.search else {})})
+    return _conditional_list_response(request, body)
+
+
+@functools.wraps(get_profiles_sessions)
+async def _get_profiles_sessions_async(
+    request: Request,
+    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
+    search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
+    exclude_pinned: bool = False):
+    body = await _coalesced_profiles_sessions(
+        limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+        profile=profile, source=source, sources=sources, exclude_sources=exclude_sources, full=full,
+        search=search, active_before=active_before, max_messages=max_messages,
+        exclude_pinned=exclude_pinned)
+    from hermes_cli.web_routers.sessions import _conditional_list_response
+
+    return _conditional_list_response(request, body)
+
+
+sessions_router.get("/api/profiles/sessions")(_get_profiles_sessions_async)
 
 
 @_sidebar_singleflight_cache(fingerprint=_sidebar_sessions_fingerprint)
@@ -891,7 +969,9 @@ def _sidebar_sessions_payload(
     return body
 
 
-@sessions_router.get("/api/profiles/sessions/sidebar")
+_coalesced_sidebar_sessions = _async_profile_read(_sidebar_sessions_payload)
+
+
 def get_profiles_sessions_sidebar(
     request: Request = None,
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
@@ -914,6 +994,28 @@ def get_profiles_sessions_sidebar(
     from hermes_cli.web_routers.sessions import _conditional_list_response
 
     return _conditional_list_response(request, body)
+
+
+get_profiles_sessions_sidebar._cache_clear = _sidebar_sessions_payload._cache_clear  # type: ignore[attr-defined]
+
+
+@functools.wraps(get_profiles_sessions_sidebar)
+async def _get_profiles_sessions_sidebar_async(
+    request: Request = None,
+    recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
+    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
+    body = await _coalesced_sidebar_sessions(
+        recents_profile=recents_profile, recents_limit=recents_limit,
+        recents_exclude=recents_exclude, cron_limit=cron_limit,
+        messaging_limit=messaging_limit, messaging_exclude=messaging_exclude)
+    if request is None:
+        return body
+    from hermes_cli.web_routers.sessions import _conditional_list_response
+
+    return _conditional_list_response(request, body)
+
+
+sessions_router.get("/api/profiles/sessions/sidebar")(_get_profiles_sessions_sidebar_async)
 
 
 def _merge_by_id(into: dict[str, dict[str, Any]], entries: list[dict[str, Any]], child_key: str) -> None:
@@ -979,7 +1081,6 @@ def _merge_profile_tree(
         existing["previewSessions"] = previews[:preview_limit]
 
 
-@sessions_router.get("/api/profiles/projects/tree")
 @_sidebar_singleflight_cache(fingerprint=_sidebar_projects_tree_fingerprint)
 def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
@@ -1001,12 +1102,20 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
 
     for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
         db_path = _profile_state_db(home)
-        proj_db_path = home / "projects.db"
+        use_cache = (
+            _SIDEBAR_CACHE_TTL_SECONDS > 0
+            and db_path is not None
+            and db_path.exists()
+            and storage_health(profile_scope(home=Path(home))).storage_state() is not StorageState.CORRUPT
+        )
+        home_path = Path(home)
         tree_cache_key = (
             (f"projects_tree:{db_path}",
-             (_sidebar_db_fingerprint(db_path), _sidebar_db_fingerprint(proj_db_path)),
+             (_sidebar_db_fingerprint(db_path),
+              _projects_db_fingerprint(home_path),
+              _stat_fingerprint(home_path / "config.yaml")),
              preview_limit, session_limit)
-            if db_path is not None and db_path.exists()
+            if use_cache and db_path is not None
             else None
         )
         cached_tree = _sidebar_profile_cache_get(tree_cache_key) if tree_cache_key is not None else None
@@ -1030,6 +1139,9 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)
     return {"projects": projects, "active_id": None, "scoped_session_ids": scoped_session_ids,
             "errors": errors}
+
+
+sessions_router.get("/api/profiles/projects/tree")(_async_profile_read(get_profiles_projects_tree))
 
 
 # `gh pr create` prints the PR url and nothing else, so a tool result whose whole output IS a

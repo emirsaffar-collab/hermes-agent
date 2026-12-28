@@ -118,13 +118,21 @@ _opened: OrderedDict[str, tuple[str, LiveCredential]] = OrderedDict()
 _opened_lock = threading.Lock()
 
 
+def _quiet_status_probe_enabled() -> bool:
+    import os
+    return os.environ.get("HERMES_VOICE_LIVE_QUIET_STATUS_PROBE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _chatgpt_sign_in(read_only: bool) -> Optional[LiveCredential]:
     """The profile's ``openai-codex`` sign-in (bearer + Codex base URL), or None."""
     try:
         creds = auth_codex.resolve_codex_runtime_credentials(read_only=read_only)
     except (AuthError, httpx.HTTPError, OSError) as exc:
         # A refresh the login server cannot answer must not block a working API key (auto).
-        logger.warning("GPT-Live: the ChatGPT sign-in is unavailable (%s)", type(exc).__name__)
+        if read_only and _quiet_status_probe_enabled():
+            logger.debug("GPT-Live: the ChatGPT sign-in is unavailable (%s)", type(exc).__name__)
+        else:
+            logger.warning("GPT-Live: the ChatGPT sign-in is unavailable (%s)", type(exc).__name__)
         return None
     token = str(creds.get("api_key") or "").strip()
     base = str(creds.get("base_url") or "").strip().rstrip("/")

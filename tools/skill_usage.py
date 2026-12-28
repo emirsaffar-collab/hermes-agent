@@ -7,6 +7,7 @@ out of auto transitions, orthogonal to state."""
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -460,6 +461,8 @@ def _mutate(skill_name: str, mutator, *, require_curation_eligible: bool = False
     recorded for ANY skill; lifecycle mutators pass ``require_curation_eligible=True`` (never write onto unmanaged)."""
     if not skill_name:
         return None
+    if _wb_pending and skill_name in _wb_pending:  # buffered views/uses land before this write, in order
+        flush_write_behind(skill_name)
     return _locked_update(skill_name, lambda data: (mutator(data.setdefault(skill_name, _empty_record())), True),
                           "skill_usage._mutate(%s) failed: %s",
                           (lambda: is_curation_eligible(skill_name)) if require_curation_eligible else None)
@@ -515,22 +518,189 @@ def _mutate_and_emit(skill_name: str, action: str, mutator: Callable[[dict[str, 
 
 
 # --- Counter bumps — telemetry for ALL skills regardless of provenance (observability only) ---
+def _use_mutator(rec: dict[str, Any]) -> dict[str, Any]:
+    uses = _non_negative_int(rec.get("use_count"))
+    gen = _non_negative_int(rec.get("patch_generation"))
+    last_reused = min(_non_negative_int(rec.get("last_reused_patch_generation")), gen)
+    reuse_after_patch = uses > 0 and gen > last_reused
+    rec.update(use_count=uses + 1, last_used_at=_now_iso(), patch_generation=gen,
+               last_reused_patch_generation=gen if reuse_after_patch else last_reused)
+    return {"created_by": rec.get("created_by"), "use_count": uses + 1, "reused": uses > 0,
+            "reuse_after_patch": reuse_after_patch}
+
+
+# --- Write-behind for the per-view counters: HERMES_SKILL_USAGE_WRITE_BEHIND_S=<seconds> (5..600; unset = off) ---
+# Every skill_view otherwise takes the cross-process lock and rewrites the whole sidecar twice (view, use). With the
+# flag set both land in memory and one locked merge per window applies them in order, under the same strict load and
+# atomic save as any other write. Counters lag by at most the window; a crash loses at most the window's counts.
+# Lifecycle/curation writes stay synchronous and first flush the skill's buffered counts, so patch generations order.
+_WB_MAX_USE_EVENTS = 500
+_wb_lock = threading.Lock()
+_wb_flush_lock = threading.Lock()  # one flush at a time: forget() waits for an in-flight one, so it cannot be undone
+_wb_pending: dict[str, dict[str, Any]] = {}
+_wb_timer: Optional[threading.Timer] = None
+_wb_atexit_registered = False
+
+
+def _write_behind_s() -> float:
+    raw = os.environ.get("HERMES_SKILL_USAGE_WRITE_BEHIND_S")  # health: allow HX002 -- staged rollout flag in ~/.hermes/.env like the p47/p48 flags; revert = strip the line
+    if raw is None or not raw.strip():
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    if not value > 0.0:  # also False for NaN
+        return 0.0
+    return min(max(value, 5.0), 600.0)
+
+
+def _wb_start_timer_locked(delay: float) -> Optional[threading.Timer]:
+    """Arm the flush timer (caller holds _wb_lock); the returned timer is started by the caller AFTER releasing it."""
+    global _wb_timer, _wb_atexit_registered
+    timer = None
+    if _wb_timer is None:
+        timer = _wb_timer = threading.Timer(delay, _wb_timer_fire)
+        timer.daemon = True
+        timer.name = "skill-usage-flush"
+    if not _wb_atexit_registered:
+        atexit.register(_wb_flush_at_exit)
+        _wb_atexit_registered = True
+    return timer
+
+
+def _wb_launch(timer: Optional[threading.Timer]) -> None:
+    """Start an armed timer outside _wb_lock; if the thread cannot start, disarm so the next buffered event retries."""
+    global _wb_timer
+    if timer is None:
+        return
+    try:
+        timer.start()
+    except RuntimeError as e:  # "can't start new thread": the counts stay buffered (atexit / next event)
+        logger.debug("skill_usage write-behind timer did not start: %s", e)
+        with _wb_lock:
+            if _wb_timer is timer:
+                _wb_timer = None
+
+
+def _wb_add(skill_name: str, delay: float, *, view_at: Optional[str] = None,
+            use: Optional[Tuple[Optional[str], Optional[str], str]] = None) -> None:
+    with _wb_lock:
+        pend = _wb_pending.setdefault(skill_name, {"views": 0, "view_at": None, "uses": [], "uses_extra": 0,
+                                                   "use_at": None})
+        if view_at is not None:
+            pend["views"] += 1
+            pend["view_at"] = view_at
+        if use is not None:
+            pend["use_at"] = use[2]
+            if len(pend["uses"]) < _WB_MAX_USE_EVENTS:
+                pend["uses"].append(use)
+            else:
+                pend["uses_extra"] += 1
+        timer = _wb_start_timer_locked(delay)
+    _wb_launch(timer)
+
+
+def _wb_requeue(batch: dict[str, dict[str, Any]]) -> None:
+    """Put a batch whose write did not land back in front of whatever arrived meanwhile."""
+    with _wb_lock:
+        for name, old in batch.items():
+            pend = _wb_pending.get(name)
+            if pend is None:
+                _wb_pending[name] = old
+                continue
+            pend["views"] += old["views"]
+            pend["view_at"] = pend["view_at"] or old["view_at"]
+            combined = old["uses"] + pend["uses"]
+            pend["uses"] = combined[:_WB_MAX_USE_EVENTS]
+            pend["uses_extra"] += old["uses_extra"] + max(0, len(combined) - _WB_MAX_USE_EVENTS)
+            pend["use_at"] = pend["use_at"] or old["use_at"]
+        timer = _wb_start_timer_locked(max(_write_behind_s(), 5.0))
+    _wb_launch(timer)
+
+
+def _wb_timer_fire() -> None:
+    global _wb_timer
+    with _wb_lock:
+        _wb_timer = None
+    flush_write_behind()
+
+
+def _wb_flush_at_exit() -> None:
+    with suppress(Exception):
+        flush_write_behind(lock_timeout_s=3.0)
+
+
+def write_behind_pending() -> bool:
+    """True when buffered counts exist (always False while the flag is off)."""
+    return bool(_wb_pending)
+
+
+def flush_write_behind(skill_name: Optional[str] = None, *, lock_timeout_s: float = 15.0) -> int:
+    """Apply the buffered view/use counts under one lock and one atomic save; the number of skills written.
+    A failed write keeps the counts for the next flush. Lifecycle hooks fire after the save, once per buffered use."""
+    if not _wb_flush_lock.acquire(timeout=lock_timeout_s):
+        return 0  # another flush is stuck: the counts stay buffered
+    try:
+        with _wb_lock:
+            if skill_name is None:
+                batch = dict(_wb_pending)
+                _wb_pending.clear()
+            else:
+                one = _wb_pending.pop(skill_name, None)
+                batch = {skill_name: one} if one else {}
+        if not batch:
+            return 0
+        events: list[tuple[str, dict[str, Any], Optional[str], Optional[str]]] = []
+        try:
+            with skill_file_lock(_usage_file().with_suffix(".json.lock"), timeout_sec=lock_timeout_s):
+                data = _load_usage_strict()
+                for name, pend in batch.items():
+                    rec = data.setdefault(name, _empty_record())
+                    if pend["views"]:
+                        rec["view_count"] = _non_negative_int(rec.get("view_count")) + pend["views"]
+                        rec["last_viewed_at"] = pend["view_at"]
+                    for task_id, session_id, _at in pend["uses"]:
+                        events.append((name, _use_mutator(rec), task_id, session_id))
+                    for _ in range(pend["uses_extra"]):
+                        _use_mutator(rec)
+                    if pend["use_at"]:
+                        rec["last_used_at"] = pend["use_at"]
+                if not save_usage(data):
+                    raise OSError("usage sidecar save failed")
+        except Exception as e:
+            logger.debug("skill_usage write-behind flush failed: %s", e, exc_info=True)
+            _wb_requeue(batch)
+            return 0
+    finally:
+        _wb_flush_lock.release()
+    for name, facts, task_id, session_id in events:  # hooks run outside the flush lock: they may call back in
+        _emit_skill_lifecycle(name, "loaded", record=facts, task_id=task_id, session_id=session_id)
+    return len(batch)
+
+
+def _reset_write_behind_for_tests() -> None:
+    global _wb_timer
+    with _wb_lock:
+        if _wb_timer is not None:
+            _wb_timer.cancel()
+        _wb_timer = None
+        _wb_pending.clear()
+
+
 def bump_view(skill_name: str) -> None:
+    if skill_name and (delay := _write_behind_s()):
+        _wb_add(skill_name, delay, view_at=_now_iso())
+        return
     _mutate(skill_name, lambda rec: _bump(rec, "view_count", "last_viewed_at"))
 
 
 def bump_use(skill_name: str, *, task_id: Optional[str] = None, session_id: Optional[str] = None) -> None:
     """Skill actively used (loaded into the prompt path / referenced from an assistant turn)."""
-    def _apply(rec: dict[str, Any]) -> dict[str, Any]:
-        uses = _non_negative_int(rec.get("use_count"))
-        gen = _non_negative_int(rec.get("patch_generation"))
-        last_reused = min(_non_negative_int(rec.get("last_reused_patch_generation")), gen)
-        reuse_after_patch = uses > 0 and gen > last_reused
-        rec.update(use_count=uses + 1, last_used_at=_now_iso(), patch_generation=gen,
-                   last_reused_patch_generation=gen if reuse_after_patch else last_reused)
-        return {"created_by": rec.get("created_by"), "use_count": uses + 1, "reused": uses > 0,
-                "reuse_after_patch": reuse_after_patch}
-    _mutate_and_emit(skill_name, "loaded", _apply, task_id=task_id, session_id=session_id)
+    if skill_name and (delay := _write_behind_s()):
+        _wb_add(skill_name, delay, use=(task_id, session_id, _now_iso()))
+        return
+    _mutate_and_emit(skill_name, "loaded", _use_mutator, task_id=task_id, session_id=session_id)
 
 
 def bump_patch(skill_name: str, *, action: str = "patch", task_id: Optional[str] = None,
@@ -627,7 +797,15 @@ def locked_skill_names(strict: bool = False) -> list[str]:
 
 def forget(skill_name: str) -> None:
     if skill_name:
-        _locked_update(skill_name, lambda d: (None, d.pop(skill_name, None) is not None), "skill_usage.forget(%s) failed: %s")
+        # an in-flight write-behind flush finishes first and buffered counts are dropped, or the next flush would resurrect the row
+        got = _wb_flush_lock.acquire(timeout=15.0)
+        try:
+            with _wb_lock:
+                _wb_pending.pop(skill_name, None)
+            _locked_update(skill_name, lambda d: (None, d.pop(skill_name, None) is not None), "skill_usage.forget(%s) failed: %s")
+        finally:
+            if got:
+                _wb_flush_lock.release()
 
 
 # --- Archive / restore ---

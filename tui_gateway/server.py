@@ -213,9 +213,60 @@ _LONG_HANDLERS = frozenset({
     "shared_metrics.set",  # consent reconcile waits on the metrics store's write lock
 })
 
+_SLOW_RPC_METHODS = frozenset({
+    "bot_relay.deliver", "bot_relay.reply", "bot_relay.roster.sync", "bot_relay.outbox.drain",
+    "browser.manage", "cli.exec", "free_tier.provision", "image.generate", "image.render",
+    "learning.frames", "llm.oneshot", "mcp.servers.oauth.start", "mcp.servers.test",
+    "onboarding.start", "onboarding.state", "onboarding.set_run",
+    "pet.cells", "pet.gallery", "pet.generate", "pet.hatch", "pet.info", "pet.select", "pet.thumb",
+    "plugins.catalog.lookup", "plugins.manage", "profiles.configure", "profiles.create",
+    "profiles.describe", "profiles.get_asset", "profiles.set_asset",
+    "projects.discover_repos", "projects.for_cwd", "projects.project_sessions",
+    "projects.record_repos", "projects.services.delete", "projects.services.list",
+    "projects.services.logs", "projects.services.restart", "projects.services.save",
+    "projects.services.start", "projects.services.stop",
+    "reload.mcp", "session.branch", "session.compress", "session.foreign.import",
+    "session.foreign.list", "session.foreign.preview", "session.resume", "session.save",
+    "session.workspace.move", "setup.runtime_check", "setup.status",
+    "shared_metrics.set", "shell.exec", "skills.manage", "slash.exec",
+    "voice.record", "voice.toggle", "voice.tts", "wake.start", "wake.status",
+})
+
+
+def _rpc_split_pools_enabled() -> bool:
+    return os.environ.get("HERMES_TUI_RPC_SPLIT_POOLS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _rpc_queue_warn_ms() -> float:
+    try:
+        return max(0.0, float(os.environ.get("HERMES_TUI_RPC_QUEUE_WARN_MS", "250")))
+    except (TypeError, ValueError):
+        return 250.0
+
+
+def _select_rpc_pool(method: str, params: dict | None = None):
+    """Route RPC work to the split fast/slow pool when HERMES_TUI_RPC_SPLIT_POOLS=1, else legacy _pool."""
+    if not _rpc_split_pools_enabled():
+        return _pool, "default"
+    if method == "command.dispatch":
+        cmd = str((params or {}).get("command") or "").strip().lower()
+        if cmd.startswith("/goal"):
+            return _slow_pool, "slow"
+        return _fast_pool, "fast"
+    if method in _SLOW_RPC_METHODS or method.startswith("connectors."):
+        return _slow_pool, "slow"
+    return _fast_pool, "fast"
+
+
 _rpc_pool_workers = max(2, env_int("HERMES_TUI_RPC_POOL_WORKERS", 8))
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=_rpc_pool_workers, thread_name_prefix="tui-rpc")
+_rpc_fast_workers = max(2, env_int("HERMES_TUI_RPC_FAST_WORKERS", 16))
+_rpc_slow_workers = max(2, env_int("HERMES_TUI_RPC_SLOW_WORKERS", 6))
+_fast_pool = concurrent.futures.ThreadPoolExecutor(max_workers=_rpc_fast_workers, thread_name_prefix="tui-rpc-fast")
+_slow_pool = concurrent.futures.ThreadPoolExecutor(max_workers=_rpc_slow_workers, thread_name_prefix="tui-rpc-slow")
 atexit.register(lambda: _pool.shutdown(wait=False, cancel_futures=True))
+atexit.register(lambda: _fast_pool.shutdown(wait=False, cancel_futures=True))
+atexit.register(lambda: _slow_pool.shutdown(wait=False, cancel_futures=True))
 
 # Exact in-memory session record executing on the current turn thread — unlike a public session id,
 # this object identity cannot be supplied by RPC.

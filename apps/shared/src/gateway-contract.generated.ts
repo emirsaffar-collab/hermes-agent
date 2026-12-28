@@ -2999,6 +2999,103 @@ export interface ProjectsProjectSessionsParams {
 export interface ProjectsProjectSessionsResult {
   project?: ProjectTreeNode | null
 }
+export interface ProjectServicesListParams {
+  profile?: string | null
+  project_key?: string | null
+  worktree_path?: string | null
+}
+export interface ProjectServicesListResult {
+  services?: ProjectServiceInfo[]
+  running_for_worktree?: ProjectRunningServiceSummary[]
+}
+export interface ProjectServiceInfo {
+  id: string
+  project_key: string
+  name: string
+  command: string
+  cwd_rel?: string
+  port_mode?: 'auto' | 'fixed' | 'none'
+  fixed_port?: number | null
+  env?: Record<string, string>
+  created_at: number
+  updated_at: number
+  status?: 'running' | 'stopped' | 'exited'
+  port?: number | null
+  pid?: number | null
+  run?: ProjectServiceRunInfo | null
+}
+export interface ProjectServiceRunInfo {
+  run_id: string
+  service_id: string
+  worktree_path: string
+  pid: number
+  pgid?: number | null
+  port?: number | null
+  log_path: string
+  status: 'running' | 'stopped' | 'exited'
+  started_at: number
+  stopped_at?: number | null
+}
+export interface ProjectRunningServiceSummary {
+  id: string
+  name: string
+  project_key: string
+  run_id: string
+  pid: number
+  port?: number | null
+}
+export interface ProjectServicesSaveParams {
+  profile?: string | null
+  project_key: string
+  id?: string | null
+  name: string
+  command: string
+  cwd_rel?: string
+  port_mode?: 'auto' | 'fixed' | 'none'
+  fixed_port?: number | null
+  env?: Record<string, string> | null
+  worktree_path?: string | null
+}
+export interface ProjectServiceResult {
+  service: ProjectServiceInfo
+}
+export interface ProjectServicesDeleteParams {
+  profile?: string | null
+  service_id: string
+}
+export interface ProjectServicesDeleteResult {
+  deleted: string
+  project_key: string
+  stopped?: number
+}
+export interface ProjectServicesControlParams {
+  profile?: string | null
+  service_id: string
+  worktree_path: string
+}
+export interface ProjectServicesStopParams {
+  profile?: string | null
+  service_id?: string | null
+  worktree_path?: string | null
+}
+export interface ProjectServicesStopResult {
+  stopped?: number
+  service?: ProjectServiceInfo | null
+}
+export interface ProjectServicesLogsParams {
+  profile?: string | null
+  service_id: string
+  worktree_path?: string | null
+  tail_bytes?: number
+}
+export interface ProjectServicesLogsResult {
+  service_id: string
+  run_id?: string | null
+  status?: 'running' | 'stopped' | 'exited'
+  content?: string
+  truncated?: boolean
+  byte_size?: number
+}
 /** ``knownRevision``: the spritesheet revision the caller already holds (send-once bytes). */
 export interface PetInfoParams {
   profile?: string | null
@@ -5351,6 +5448,8 @@ export interface SessionStats {
   fallback_model?: string | null
   plan_gauge?: PlanGauge | null
   prompt_cache_warm_until?: number | null
+  estimated_cost_usd?: number | null
+  cost_status?: string | null
 }
 export interface SessionAccountUsageParams {
   session_id: string
@@ -7341,6 +7440,20 @@ export interface RpcMethods {
   'projects.record_repos': { params: ProjectsRecordReposParams; result: ProjectsRecordReposResult }
   /** Detach a folder from a project. */
   'projects.remove_folder': { params: ProjectFolderParams; result: ProjectResult }
+  /** Stop active runs and delete a persistent project service. */
+  'projects.services.delete': { params: ProjectServicesDeleteParams; result: ProjectServicesDeleteResult }
+  /** List configured persistent services for a project (and/or active services bound to a worktree). */
+  'projects.services.list': { params: ProjectServicesListParams; result: ProjectServicesListResult }
+  /** Read a bounded UTF-8 tail (<= 64 KiB) from a persistent service's latest run log. */
+  'projects.services.logs': { params: ProjectServicesLogsParams; result: ProjectServicesLogsResult }
+  /** Restart a persistent project service in a worktree. */
+  'projects.services.restart': { params: ProjectServicesControlParams; result: ProjectServiceResult }
+  /** Create or update a persistent project service definition. */
+  'projects.services.save': { params: ProjectServicesSaveParams; result: ProjectServiceResult }
+  /** Start a persistent project service in a worktree (survives /stop and worker rollover). */
+  'projects.services.start': { params: ProjectServicesControlParams; result: ProjectServiceResult }
+  /** Stop a running service (or all running services bound to worktree_path). */
+  'projects.services.stop': { params: ProjectServicesStopParams; result: ProjectServicesStopResult }
   /** Switch (or clear) the active project for the profile. */
   'projects.set_active': { params: ProjectsSetActiveParams; result: ActiveIdResult }
   /** Share a project with exactly these agents, or unshare it from the omitted ones. */
@@ -7720,6 +7833,13 @@ export const RPC_METHODS = [
   'projects.project_sessions',
   'projects.record_repos',
   'projects.remove_folder',
+  'projects.services.delete',
+  'projects.services.list',
+  'projects.services.logs',
+  'projects.services.restart',
+  'projects.services.save',
+  'projects.services.start',
+  'projects.services.stop',
   'projects.set_active',
   'projects.set_agents',
   'projects.set_primary',

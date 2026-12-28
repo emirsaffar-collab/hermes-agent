@@ -8,9 +8,12 @@ import contextlib
 import functools
 import logging
 import json
+import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 from utils import atomic_json_write
+from persistence.core import diag as _diag
 
 from gateway.session_routing_state import SessionStoreHost
 
@@ -19,6 +22,12 @@ if TYPE_CHECKING:
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.session")
+
+
+def _targeted_routing_save_enabled() -> bool:
+    """``HERMES_ROUTING_TARGETED_SAVE``: a single-route transition persists that route's row, not the whole index."""
+    value = os.environ.get("HERMES_ROUTING_TARGETED_SAVE")  # health: allow HX002 -- staged rollout flag in ~/.hermes/.env like the p47/p48 flags; revert = strip the line
+    return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
 
 # "Nothing pinned" sentinel: lets the resolvers tell "resolve from the active scope" from a deliberate
 # ``store._db = x`` (a store handle the readers use as is, or None for the JSONL fallback).
@@ -994,6 +1003,31 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._state.bump_key_revision_locked(key)
         return self._routing_data_locked(), self._state.next_full_snapshot_generation_locked()
 
+    def _route_transition_locked(self, *keys: str) -> tuple[str, Any]:
+        """Stage persistence for routes whose ``session_id`` just moved in memory. Lock held. Flag off, or a key whose
+        entry is gone: the whole-index snapshot ``_routing_save_locked`` takes. Flag on: each key's row and its new
+        revision (taken here, so a ``_save_entry`` still running for the old route is superseded), O(len(keys))."""
+        if _targeted_routing_save_enabled():
+            staged = []
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is None:
+                    break
+                staged.append((key, entry.to_dict(), self._state.bump_key_revision_locked(key)))
+            else:
+                return "keys", staged
+        return "full", self._routing_save_locked(*keys)
+
+    def _persist_route_transition(self, staged: tuple[str, Any]) -> None:
+        """Write what ``_route_transition_locked`` staged, ``_lock`` released. A key write that fails or has no
+        routing store falls back to the whole-index write inside ``_save_entry``."""
+        kind, payload = staged
+        if kind == "full":
+            self._persist_routing_data(*payload)
+            return
+        for key, entry_data, revision in payload:
+            self._save_entry(key, entry_data=entry_data, revision=revision)
+
     def _routing_data_locked(self) -> dict[str, Any]:
         """Every row a full write persists: held unparsed rows, then live entries (a live entry under the
         same key wins). Lock held."""
@@ -1023,8 +1057,10 @@ class SessionPersistenceMixin(SessionStoreHost):
             store = self._routing_persistence if db_due else None
             if store is not None:
                 try:
+                    _t0 = time.monotonic()
                     retired = store.routing.replace_routing_entries(
                         {k: json.dumps(v) for k, v in data.items()}, routing_scope=self._routing_scope())
+                    _diag.note_routing_save("full", len(data), time.monotonic() - _t0)
                     db_saved = True
                     # A retired route the save skipped stays out of the mirror too: its fence may
                     # age out (a prune's), and the next start's legacy import would restore it.
@@ -1131,7 +1167,9 @@ class SessionPersistenceMixin(SessionStoreHost):
                     if fence is not None and fence[0] > revision:
                         return False
                     scope = self._routing_scope()
+                    _t0 = time.monotonic()
                     store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=scope)
+                    _diag.note_routing_save("upsert", 1, time.monotonic() - _t0)
                     fast_persisted[session_key] = (revision, entry_json)
                     written_rev = revision
                     repaired = False

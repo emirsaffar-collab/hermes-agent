@@ -165,6 +165,17 @@ def read_launchd_exit_timeout_s(
     return parse_launchd_exit_timeout(proc.stdout)
 
 
+def _shutdown_drain_watchdog_margin_enabled() -> bool:
+    return os.environ.get("HERMES_SHUTDOWN_DRAIN_WATCHDOG_MARGIN", "").strip().lower() in _TRUTHY
+
+
+def _shutdown_watchdog_margin_s() -> float:
+    try:
+        return max(LAUNCHD_STOP_CLEANUP_RESERVE_S, float(os.environ.get("HERMES_SHUTDOWN_WATCHDOG_MARGIN_S", "22.0")))
+    except (TypeError, ValueError):
+        return 22.0
+
+
 def resolve_launchd_capped_drain(
     drain_timeout: float,
     launchd_exit_timeout_s: float | None,
@@ -187,7 +198,13 @@ def resolve_launchd_capped_drain(
     budget = _seconds(launchd_exit_timeout_s)  # None / non-numeric → 0.0 → no budget applies
     if budget <= 0.0:
         return drain
-    return min(drain, max(budget - _seconds(cleanup_reserve_s), 0.0))
+    effective_reserve = _seconds(cleanup_reserve_s)
+    if (
+        _shutdown_drain_watchdog_margin_enabled()
+        and cleanup_reserve_s == LAUNCHD_STOP_CLEANUP_RESERVE_S
+    ):
+        effective_reserve = max(effective_reserve, _shutdown_watchdog_margin_s() + LAUNCHD_WATCHDOG_DUMP_MARGIN_S)
+    return min(drain, max(budget - effective_reserve, 0.0))
 
 
 def effective_stop_drain_timeout(runner: object) -> float:

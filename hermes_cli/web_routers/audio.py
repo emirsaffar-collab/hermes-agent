@@ -294,13 +294,13 @@ async def gemini_live_ws(ws: WebSocket) -> None:
 
 
 @router.get("/api/audio/voice-live/status")
-async def get_voice_live_status(profile: Optional[str] = None):
+async def get_voice_live_status(profile: Optional[str] = None, probe: bool = False):
     """The profile's voice chat mode (``selected``; ``auto`` resolved into ``mode``) and every
     live engine's readiness under that profile's keys. Non-secret: the desktop decides which
     conversation engine to mount, and which engine rows to enable, from this."""
     from speech.voice.live_engines import resolve_voice_live_status
     with http_failure("Voice live status resolution failed", 500, "Voice live status failed"):
-        result = await _run_config_scoped(profile, resolve_voice_live_status)
+        result = await _run_config_scoped(profile, lambda: resolve_voice_live_status(force_probe=bool(probe)))
     return {"ok": True, **result}
 
 

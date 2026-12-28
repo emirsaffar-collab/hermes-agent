@@ -100,6 +100,172 @@ def _darwin_shebang_argv(argv: list[str], env: dict[str, str]) -> list[str]:
     return [resolved, *extra, *argv]
 
 
+def _posix_spawn_enabled() -> bool:
+    """True when HERMES_POSIX_SPAWN_HOOKS is explicitly enabled on a POSIX host with os.posix_spawn."""
+    if IS_WINDOWS or not hasattr(os, "posix_spawn"):
+        return False
+    return os.environ.get("HERMES_POSIX_SPAWN_HOOKS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _spawn_via_posix_spawn(
+    argv: list[str], stdin_json: str, sub_env: dict[str, str], timeout: float, t0: float,
+) -> tuple[int, str, str, bool]:
+    """Run ``argv`` via ``os.posix_spawn`` (no Python fork/GIL hold) with its own process group.
+
+    Returns ``(returncode, stdout, stderr, timed_out)``. Raises OSError subclasses matching
+    ``subprocess.Popen`` on executable lookup / spawn failures so callers map ``_POPEN_ERRORS``
+    identically.
+    """
+    import errno as _errno
+    import select as _select
+    import shutil as _shutil
+    import signal as _signal
+
+    exe = argv[0]
+    if "/" not in exe:
+        resolved = _shutil.which(exe, path=sub_env.get("PATH"))
+        if not resolved:
+            raise FileNotFoundError(_errno.ENOENT, os.strerror(_errno.ENOENT), exe)
+        exe = resolved
+    elif not os.path.exists(exe):
+        raise FileNotFoundError(_errno.ENOENT, os.strerror(_errno.ENOENT), exe)
+    elif os.path.isdir(exe):
+        raise IsADirectoryError(_errno.EISDIR, os.strerror(_errno.EISDIR), exe)
+    elif not os.access(exe, os.X_OK):
+        raise PermissionError(_errno.EACCES, os.strerror(_errno.EACCES), exe)
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    child_fds = [in_r, out_w, err_w]
+    parent_fds = [in_w, out_r, err_r]
+    pid: int | None = None
+    try:
+        file_actions = [
+            (os.POSIX_SPAWN_DUP2, in_r, 0),
+            (os.POSIX_SPAWN_DUP2, out_w, 1),
+            (os.POSIX_SPAWN_DUP2, err_w, 2),
+            (os.POSIX_SPAWN_CLOSE, in_r),
+            (os.POSIX_SPAWN_CLOSE, in_w),
+            (os.POSIX_SPAWN_CLOSE, out_r),
+            (os.POSIX_SPAWN_CLOSE, out_w),
+            (os.POSIX_SPAWN_CLOSE, err_r),
+            (os.POSIX_SPAWN_CLOSE, err_w),
+        ]
+        pid = os.posix_spawn(exe, argv, sub_env, file_actions=file_actions, setpgroup=0)
+    except BaseException:
+        for fd in child_fds + parent_fds:
+            with suppress(OSError):
+                os.close(fd)
+        raise
+    for fd in child_fds:
+        with suppress(OSError):
+            os.close(fd)
+
+    in_buf = memoryview(stdin_json.encode("utf-8", errors="replace"))
+    in_off = 0
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    os.set_blocking(in_w, False)
+    os.set_blocking(out_r, False)
+    os.set_blocking(err_r, False)
+    open_w: int | None = in_w
+    open_out: int | None = out_r
+    open_err: int | None = err_r
+    if len(in_buf) == 0:
+        with suppress(OSError):
+            os.close(in_w)
+        open_w = None
+
+    def _kill_group_and_reap() -> None:
+        if pid is None:
+            return
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, _signal.SIGTERM)
+        grace_end = time.monotonic() + 0.2
+        while time.monotonic() < grace_end:
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    return
+            except ChildProcessError:
+                return
+            time.sleep(0.01)
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, _signal.SIGKILL)
+        with suppress(ChildProcessError, OSError):
+            os.waitpid(pid, 0)
+
+    deadline = t0 + max(0.0, float(timeout))
+    try:
+        while open_w is not None or open_out is not None or open_err is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                _kill_group_and_reap()
+                return (0, "", "", True)
+            rlist = [fd for fd in (open_out, open_err) if fd is not None]
+            wlist = [open_w] if open_w is not None else []
+            try:
+                rready, wready, _ = _select.select(rlist, wlist, [], min(remaining, 0.25))
+            except InterruptedError:
+                continue
+            if open_w is not None and open_w in wready:
+                try:
+                    written = os.write(open_w, in_buf[in_off:])
+                    in_off += written
+                    if in_off >= len(in_buf):
+                        with suppress(OSError):
+                            os.close(open_w)
+                        open_w = None
+                except (BrokenPipeError, OSError):
+                    with suppress(OSError):
+                        os.close(open_w)
+                    open_w = None
+            for fd_kind, fd in (("out", open_out), ("err", open_err)):
+                if fd is not None and fd in rready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        with suppress(OSError):
+                            os.close(fd)
+                        if fd_kind == "out":
+                            open_out = None
+                        else:
+                            open_err = None
+                    else:
+                        (out_chunks if fd_kind == "out" else err_chunks).append(chunk)
+        # Pipes closed; wait for process exit within remaining deadline.
+        while True:
+            try:
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                status = 0
+                break
+            if wpid == pid:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                _kill_group_and_reap()
+                return (0, "", "", True)
+            time.sleep(min(remaining, 0.005))
+        returncode = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+        stdout = b"".join(out_chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
+        stderr = b"".join(err_chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return (returncode, stdout, stderr, False)
+    except BaseException:
+        _kill_group_and_reap()
+        raise
+    finally:
+        for fd in (open_w, open_out, open_err):
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+
+
 def spawn_hook(spec: ShellHookSpec, stdin_json: str, on_spawn: Optional[Callable[[subprocess.Popen], None]] = None,
                output_limit: Optional[int] = None) -> dict[str, Any]:
     """The single subprocess site: run ``spec.command`` with ``stdin_json`` on stdin. Same result keys for every outcome.
@@ -131,6 +297,23 @@ def spawn_hook(spec: ShellHookSpec, stdin_json: str, on_spawn: Optional[Callable
     from agent.secret_scope import is_multiplex_active
     from terminal_backends.local import build_subprocess_env
     sub_env = build_subprocess_env(scrub_secrets=is_multiplex_active())
+    # p47-01 (flag HERMES_POSIX_SPAWN_HOOKS, default off): awaited hooks only. on_spawn needs the live Popen
+    # (async_rewake) and output_limit needs the tail readers, so those runs keep the Popen path below.
+    if on_spawn is None and output_limit is None and _posix_spawn_enabled():
+        try:
+            if sys.platform == "darwin":
+                argv = _darwin_shebang_argv(argv, sub_env)
+            rc, stdout, stderr, timed_out = _spawn_via_posix_spawn(argv, stdin_json, sub_env, spec.timeout, t0)
+        except Exception as exc:  # health: allow BLE001 -- every spawn failure becomes the run's error result
+            for cls, msg in _POPEN_ERRORS:
+                if isinstance(exc, cls):
+                    return failed(msg)
+            return failed(str(exc))
+        if timed_out:
+            result.update(timed_out=True, elapsed_seconds=round(time.monotonic() - t0, 3))
+            return result
+        result.update(returncode=rc, stdout=stdout, stderr=stderr, elapsed_seconds=round(time.monotonic() - t0, 3))
+        return result
     try:
         if IS_WINDOWS:
             argv = _windows_script_argv(argv)
