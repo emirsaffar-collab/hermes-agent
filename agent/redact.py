@@ -1302,9 +1302,39 @@ def _redact_unterminated_json_string_value(m: re.Match, *, mask=_mask_token) -> 
     return m.group(1) + masked
 
 
-def _assignment_sub(render, *, check_keyword: bool):
+_TEST_SUMMARY_SIBLING_RE = re.compile(r"\b(?:FAIL|SKIP|ERROR|ERRORS|WARN|TOTAL)=\d+\b")
+
+
+def _is_test_summary_pass_counter(m: "re.Match[str]") -> bool:
+    """Exempt unquoted bare uppercase ``PASS=<digits>`` ONLY when paired on the
+    same line with a sibling test-summary counter (``FAIL=0``, ``SKIP=2``, etc.)
+    and not prefixed with ``export ``.
+
+    Prevents CI/hook test receipts like ``destructive-guard-tests: PASS=347 FAIL=0``
+    from being mangled into ``PASS=*** FAIL=0`` while keeping redaction strict for
+    standalone ``PASS=1234``, quoted ``PASS="347"``, prefixed ``DB_PASS=347``,
+    ``PASSWORD=347``, and non-numeric ``PASS=s3cr3t``.
+    """
+    groups = m.groups()
+    if len(groups) < 3:
+        return False
+    key, quote, value = groups[0], groups[1], groups[2]
+    if key != "PASS" or quote != "" or not value.isdigit():
+        return False
+    text = m.string
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    line = text[line_start : len(text) if line_end == -1 else line_end]
+    if line.lstrip().startswith("export "):
+        return False
+    return bool(_TEST_SUMMARY_SIBLING_RE.search(line))
+
+
+def _assignment_sub(render, *, check_keyword: bool, exempt_test_pass_counter: bool = False):
     """re.sub callback: keep the match unless the key/value pair (groups[0], groups[-1]) needs redaction."""
     def _sub(m):
+        if exempt_test_pass_counter and _is_test_summary_pass_counter(m):
+            return m.group(0)
         groups = m.groups()
         if not _should_redact_assignment(groups[0], groups[-1], check_keyword=check_keyword):
             return m.group(0)
@@ -1357,8 +1387,13 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         text = redact_cookie_assignments(text, mask)
         if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
             text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
+        _redact_env_upper = _assignment_sub(
+            lambda g: f"{g[0]}={g[1]}{mask(g[2])}{g[1]}",
+            check_keyword=True,
+            exempt_test_pass_counter=True,
+        )
         _redact_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{mask(g[2])}{g[1]}", check_keyword=True)
-        text = _ENV_ASSIGN_RE.sub(_redact_env, text)
+        text = _ENV_ASSIGN_RE.sub(_redact_env_upper, text)
         if "://" not in text:  # lowercase names would match URL params
             # Skip URLs — the query string may contain ``token=``/``key=`` params that are intentionally
             # passed through (see note near the bottom of this function; _redact_strict_url_credentials
@@ -1852,6 +1887,14 @@ def _mask_env_dump_line(m: "re.Match[str]", mask_env) -> str:
     prefix, key, value = m.groups()
     quote = value[0] if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0] else ""
     inner = value[1:-1] if quote else value
+    if (
+        not prefix
+        and key == "PASS"
+        and not quote
+        and re.match(r"^\d+\s+", inner)
+        and _TEST_SUMMARY_SIBLING_RE.search(inner)
+    ):
+        return _ENV_ASSIGN_RE.sub(mask_env, m.group(0))
     if _should_redact_assignment(key, inner, check_keyword=True):
         return f"{prefix}{key}={quote}{_mask_token(inner)}{quote}"
     return _ENV_ASSIGN_RE.sub(mask_env, m.group(0))
@@ -1863,7 +1906,11 @@ def redact_code_output(output: str, *, force: bool = False) -> str:
     redacted = redact_sensitive_text(output, force=force, code_file=True)
     if not redacted or "=" not in redacted or not (force or _redact_enabled()):
         return redacted
-    mask_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{_mask_token(g[2])}{g[1]}", check_keyword=True)
+    mask_env = _assignment_sub(
+        lambda g: f"{g[0]}={g[1]}{_mask_token(g[2])}{g[1]}",
+        check_keyword=True,
+        exempt_test_pass_counter=True,
+    )
     return _ENV_DUMP_LINE_RE.sub(lambda m: _mask_env_dump_line(m, mask_env), redacted)
 
 # --- Prefix pre-screen: derived from _PREFIX_PATTERNS so a new prefix can't
