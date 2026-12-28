@@ -249,17 +249,21 @@ def physical_target(store: Any, authority: Mapping[str, Any], tables: Mapping[st
 
 
 def chain_tip(store: Any, tables: Mapping[str, Any], session_id: str) -> str:
-    """The tip of the compression continuation walk, ``admission_conflict`` on a cycle or past 100 steps."""
+    """The tip of the compression continuation walk, ``admission_conflict`` on a cycle or past ``_CHAIN_CAP`` steps."""
+    from ..conversation.lineage import _CHAIN_CAP
+
     sessions = tables.get("sessions", {})
     if session_id not in sessions:
         raise AuthorityRefusal("not_found")
     chain = [session_id]
-    for _ in range(100):
+    seen = {session_id}
+    for _ in range(_CHAIN_CAP):
         child = store.lineage._chain_step(store.scope, sessions, chain[-1])
         if child is None:
             return chain[-1]
-        if child in chain:
+        if child in seen:
             raise AuthorityRefusal("admission_conflict")
+        seen.add(child)
         chain.append(child)
     raise AuthorityRefusal("admission_conflict")
 

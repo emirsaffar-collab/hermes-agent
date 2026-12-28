@@ -283,3 +283,29 @@ def test_resolve_unknown_of_another_owner_writes_the_notice(backend, scope_a):
     assert store.admissions.settled_result(admission_id=record.admission_id) is None
     tail = store.messages.read_transcript(SESSION)[-1]
     assert (tail.content, tail.display_kind) == ("An automated delivery was interrupted.", "failed_turn")
+
+
+def test_resolve_unknown_walks_deep_compression_chain_past_100(backend, scope_a):
+    """Long-lived sessions compress >100 times (CF-113 / #125041 parity): resolve_unknown must land on the real tip."""
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    parent = SESSION
+    for i in range(1, 106):
+        child = f"{SESSION}-c{i}"
+        store.sessions.end(parent, "compression")
+        store.sessions.create(NewSession(session_id=child, source="contract", parent_session_id=parent))
+        parent = child
+    tip = parent
+    record = _admit(store, epoch, "r-deep")
+    claimed = store.admissions.claim(epoch=epoch, session_id=SESSION)
+    store.messages.append(tip, NewMessage(role="user", content="lost-deep"))
+    rotated = store.runtime.begin_epoch(instance_id="next-deep")
+    store.admissions.recover(epoch=rotated)
+    resolved = store.admissions.resolve_unknown(
+        epoch=rotated, admission_id=record.admission_id, generation=claimed.generation,
+        notice="Deep chain turn interrupted.",
+    )
+    assert (resolved.status, resolved.outcome) == ("terminal", "interrupted")
+    tail = store.messages.read_transcript(tip)[-1]
+    assert (tail.content, tail.display_kind) == ("Deep chain turn interrupted.", "failed_turn")
+    assert store.messages.read_transcript(SESSION) == ()
