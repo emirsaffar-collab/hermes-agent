@@ -3,6 +3,7 @@
 Reuse the private native route envelope and FIFO, retaining nonhuman turn semantics.
 A producer ACK means committed input, not successful inference or outbound delivery.
 """
+import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -91,7 +92,7 @@ async def deliver_heartbeat(runner, event):
                 return False
             if delivered is False and prepared is not event:
                 event['_refusal_permanent'] = prepared.get('_refusal_permanent')  # the drain requeues the original
-            if delivered is not False or not _replaced_tick_claimed(runner, prepared):
+            if delivered is not False or not await asyncio.to_thread(_replaced_tick_claimed, runner, prepared):
                 return delivered
             # The tick it replaced started first and runs with its own output: admit this one alone.
         return False
@@ -128,7 +129,6 @@ async def _admit_folded_completion(authority, adapter, event, evt, identity):
     busy session runs ONE turn for every result that piled up instead of one turn each. The waiting
     row is cancelled in this admission's own transaction (``replaces``); when it was claimed first,
     this completion queues alone."""
-    import asyncio
     waiting = await asyncio.to_thread(_waiting_completion, authority, evt, event)
     if waiting is not None:
         unfolded = event.text, dict(event.metadata)
@@ -207,14 +207,15 @@ async def prepare_heartbeat(runner, event):
     again, so a busy session gets one waiting turn holding every tick's output instead of one turn
     per tick. A queued tick that started or settled first ran with its own output, and this one
     queues behind it. A retry of a tick already admitted is dropped."""
-    import asyncio
     from gateway.session_authorities import active_authority
-    from gateway.session_detached import route_entry
     authority = active_authority(runner)
-    entry = route_entry(authority, str(event.get('session_key') or '')) if authority else None
+    entry, owner = (
+        await asyncio.to_thread(_resolve_route_and_owner, authority, str(event.get('session_key') or ''))
+        if authority else (None, None)
+    )
     if entry is None:
         return event
-    owner, process = _route_owner(authority, entry), str(event.get('session_id') or '')
+    process = str(event.get('session_id') or '')
     if await asyncio.to_thread(_process_completed, runner, authority, owner, event):
         logger.debug("Dropped heartbeat %s of process %s: its completion is already admitted",
                      event.get('event_id'), process)
@@ -249,19 +250,18 @@ async def withdraw_process_ticks(runner, event):
     A tick that already started is left alone. Never raises: the completion is already admitted, and
     a retry of it takes the lost-acknowledgement path, not this one. The caller holds the heartbeat
     lock (``admit_process_notice``)."""
-    import asyncio
     from gateway.session_authorities import active_authority
     try:
-        from gateway.session_detached import route_entry
         authority = active_authority(runner)
-        entry = route_entry(authority, str(event.get('session_key') or '')) if authority else None
+        entry, pending = (
+            await asyncio.to_thread(_list_route_admissions, authority, str(event.get('session_key') or ''))
+            if authority else (None, ())
+        )
         if entry is None:
             return
         finished = {identity[1] for identity in _identities(
             [producer_identity(runner, event), *(event.get('_automation_identities') or ())])
             if identity[0] == 'completion' and len(identity) > 1}
-        pending = await asyncio.to_thread(
-            authority_persistence(authority).admissions.list, session_id=_route_owner(authority, entry))
         for row in pending:
             if any(_queued_tick(row, process, entry.session_key) for process in finished):
                 await withdraw_queued(authority, row)
@@ -273,7 +273,6 @@ async def withdraw_process_ticks(runner, event):
 def _heartbeat_lock(runner):
     # A tick's check-and-admit and a completion's admit-and-withdraw: interleaved, a tick checked
     # before the completion landed is admitted after its withdrawal and runs as a stale turn.
-    import asyncio
     lock = runner.__dict__.get('_heartbeat_lock')
     if lock is None:
         lock = runner.__dict__['_heartbeat_lock'] = asyncio.Lock()
@@ -337,6 +336,26 @@ def _route_owner(authority, entry):
     # Compression moves the route's transcript to a child; admissions stay on the logical root.
     return (entry.origin.chat_id if entry.origin is not None and entry.origin.platform == Platform.LOCAL
             else authority.logical_owner(entry.session_id))
+
+
+def _resolve_route_and_owner(authority, session_key):
+    """Resolve route entry + logical FIFO owner off the event loop (CF-124)."""
+    from gateway.session_detached import route_entry
+    entry = route_entry(authority, session_key)
+    return (entry, _route_owner(authority, entry)) if entry is not None else (None, None)
+
+
+def _list_route_admissions(authority, session_key):
+    """Resolve route owner and list pending admissions in one worker-thread hop (CF-124)."""
+    entry, owner = _resolve_route_and_owner(authority, session_key)
+    if entry is None:
+        return None, ()
+    return entry, authority_persistence(authority).admissions.list(session_id=owner)
+
+
+def _resolve_logical_owners(authority, first_session_id, second_session_id):
+    """Resolve two logical owners off the event loop (CF-124)."""
+    return authority.logical_owner(first_session_id), authority.logical_owner(second_session_id)
 
 
 def _owned_by(store, session_id, current):
@@ -836,14 +855,16 @@ async def move_route_wakes(runner, session_key, old_session_id):
     entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
     if entry is None or not old_session_id:
         return
-    import asyncio
     from functools import partial
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_contract import SessionActor
     from gateway.session_detached import lane_source
     from gateway.session_runtime_workers import tracked_write
-    old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id))
-    new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))
+    old_owner, new_owner = await asyncio.to_thread(
+        _resolve_logical_owners, authority, old_session_id, entry.session_id
+    )
+    old = SessionRef(authority.profile_id, old_owner)
+    new = SessionRef(authority.profile_id, new_owner)
     if old.session_id not in authority.sessions or old == new:
         return
     store = authority_persistence(authority)
@@ -938,7 +959,10 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     move) starts a turn there against stale state; ``release()`` then schedules its FIFO."""
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
-    old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id)) if authority else None
+    old = (
+        SessionRef(authority.profile_id, await asyncio.to_thread(authority.logical_owner, old_session_id))
+        if authority and old_session_id else None
+    )
     live = authority.sessions.get(old.session_id) if old and old_session_id else None
     local = _local_owner(authority, session_key) if authority else None
     if local is not None:
@@ -946,7 +970,6 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     if old is None or live is None:
         return await runner.async_session_store.reset_session(session_key), lambda: None
     source_id, source_held = old.session_id, live.held_requests
-    import asyncio
     from gateway.session_authority import LiveSession
     from gateway.session_runtime_workers import tracked_write
     from persistence.conversation.sessions import NewSession
@@ -1037,7 +1060,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     authority = active_authority(runner)
     key = runner._session_key_for_source(source)
     restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
-    entry = route_entry(authority, key) if authority is not None else None
+    entry = await asyncio.to_thread(route_entry, authority, key) if authority is not None else None
     if authority is None or entry is None:
         return False
     identity = route_wake_identity(runner, source, producer, request_id)
@@ -1058,7 +1081,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
         await authority.admit_automation(adapter, event, identity, replay=replay, coalesce=coalesce)
         return True
     from gateway.session_envelope import restore_native
-    envelope = committed_route_envelope(authority, entry)
+    envelope = await asyncio.to_thread(committed_route_envelope, authority, entry)
     if envelope is None:
         return False
     # The route's committed source, which ``snapshot_automation`` re-derives and compares.
