@@ -180,3 +180,58 @@ def test_admit_takes_the_stored_intent_strings(seeded, intent):
     admitted, _ = store.admissions.admit(epoch=EPOCH, principal_id="p", session_id="1", request_id="new", payload={},
                                          intent=intent)
     assert admitted.intent == intent
+
+
+def test_resolve_unknown_refuses_compression_chain_exceeding_cap_and_rolls_back(seeded, monkeypatch):
+    """Negative polarity for CF-113: chains exceeding _CHAIN_CAP still fail closed with admission_conflict."""
+    import persistence.sqlite.conversation._store.compression as comp
+
+    def seed(db, epoch):
+        db.create_session("root", source="cli")
+        parent = "root"
+        for i in range(1, 7):
+            child = f"root-c{i}"
+            db.store.sessions.end(parent, "compression")
+            db.create_session(child, source="cli", parent_session_id=parent)
+            parent = child
+        admit(db, "root", "r-cap")
+        claimed = claim(db, "root")
+        next_epoch = begin_epoch(db, "owner-2")
+        recover(db, next_epoch)
+        return {"claimed": claimed, "epoch": next_epoch}
+
+    path, store, v = seeded(seed)
+    monkeypatch.setattr(comp, "_CHAIN_CAP", 5)
+    before = dump(path)
+    with pytest.raises(AuthorityRefusal) as refused:
+        store.admissions.resolve_unknown(
+            epoch=v["epoch"], admission_id=v["claimed"]["admission_id"],
+            generation=v["claimed"]["generation"], notice="cap-test",
+        )
+    assert refused.value.reason == "admission_conflict"
+    assert dump(path) == before
+
+
+def test_resolve_unknown_refuses_compression_cycle_and_rolls_back(seeded):
+    """Negative polarity for CF-113: a compression cycle fails closed with admission_conflict."""
+    def seed(db, epoch):
+        db.create_session("cyc-a", source="cli")
+        db.store.sessions.end("cyc-a", "compression")
+        db.create_session("cyc-b", source="cli", parent_session_id="cyc-a")
+        db.store.sessions.end("cyc-b", "compression")
+        db._execute_write(lambda conn: conn.execute("UPDATE sessions SET parent_session_id='cyc-b' WHERE id='cyc-a'"))
+        admit(db, "cyc-a", "r-cyc")
+        claimed = claim(db, "cyc-a")
+        next_epoch = begin_epoch(db, "owner-2")
+        recover(db, next_epoch)
+        return {"claimed": claimed, "epoch": next_epoch}
+
+    path, store, v = seeded(seed)
+    before = dump(path)
+    with pytest.raises(AuthorityRefusal) as refused:
+        store.admissions.resolve_unknown(
+            epoch=v["epoch"], admission_id=v["claimed"]["admission_id"],
+            generation=v["claimed"]["generation"], notice="cycle-test",
+        )
+    assert refused.value.reason == "admission_conflict"
+    assert dump(path) == before
