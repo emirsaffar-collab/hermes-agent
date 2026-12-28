@@ -268,3 +268,72 @@ class TestEnsureLoadedCallsPrune:
         store._ensure_loaded()
 
         assert "dm_key" not in store._entries
+
+
+class TestStartupRepointWarningSummary:
+    """Startup stale-entry repoints cap per-entry WARNING spam and emit one summary."""
+
+    def test_large_repoint_batch_summarized_after_sample_limit(self, tmp_path, caplog):
+        import logging
+
+        rows = {
+            f"sid_old_{i}": {"end_reason": "compression", "id": f"sid_old_{i}"}
+            for i in range(12)
+        }
+        db = _db_returning(rows)
+        store = _make_store_with_db(tmp_path, db)
+        for i in range(12):
+            key = f"agent:main:cron:job_{i}"
+            store._entries[key] = _make_entry(key, f"sid_old_{i}")
+
+        with (
+            caplog.at_level(logging.WARNING, logger="gateway.session_persistence"),
+            patch.object(
+                store,
+                "_local_receipt_target",
+                side_effect=lambda e: e.session_id.replace("old", "new"),
+            ),
+            patch.object(store, "_save"),
+        ):
+            store._prune_stale_sessions_locked()
+
+        # All 12 entries are still repointed functionally
+        for i in range(12):
+            assert store._entries[f"agent:main:cron:job_{i}"].session_id == f"sid_new_{i}"
+
+        warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        indiv = [m for m in warns if "repointing stale sessions.json entry" in m]
+        summaries = [m for m in warns if "repointed 12 stale sessions.json entries" in m]
+        assert len(indiv) == store._STARTUP_REPOINT_WARN_SAMPLE_LIMIT
+        assert len(summaries) == 1
+        assert "7 summarized" in summaries[0]
+
+    def test_small_repoint_batch_logs_individually_without_summary(self, tmp_path, caplog):
+        import logging
+
+        rows = {
+            f"sid_old_{i}": {"end_reason": "compression", "id": f"sid_old_{i}"}
+            for i in range(3)
+        }
+        db = _db_returning(rows)
+        store = _make_store_with_db(tmp_path, db)
+        for i in range(3):
+            key = f"agent:main:cron:small_{i}"
+            store._entries[key] = _make_entry(key, f"sid_old_{i}")
+
+        with (
+            caplog.at_level(logging.WARNING, logger="gateway.session_persistence"),
+            patch.object(
+                store,
+                "_local_receipt_target",
+                side_effect=lambda e: e.session_id.replace("old", "new"),
+            ),
+            patch.object(store, "_save"),
+        ):
+            store._prune_stale_sessions_locked()
+
+        warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        indiv = [m for m in warns if "repointing stale sessions.json entry" in m]
+        summaries = [m for m in warns if "during startup prune" in m]
+        assert len(indiv) == 3
+        assert len(summaries) == 0
