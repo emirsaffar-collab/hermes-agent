@@ -422,4 +422,56 @@ class TestPostToolCompressionAttemptCap:
         assert agent.iteration_budget.max_total <= agent.max_compression_attempts + 4
 
 
+class TestClampedWrapupOverflowWarningSuppression:
+    """CF-125: Suppress false 'The model may stop responding' panic during intentional
+    rotation-clamped +4 wrap-up when tokens are safely below 80% of context_length,
+    while staying fail-closed on unclamped turns, non-attempts_exhausted reasons,
+    unknown context_length, or genuine >=80% provider-window pressure."""
+
+    @staticmethod
+    def _make_agent(context_length: int, clamped: bool):
+        agent = AIAgent.__new__(AIAgent)
+        agent._compaction_rotation_clamped = clamped
+        agent._last_ctx_overflow_warn = None
+        agent.suppress_status_output = False
+        agent.platform = "google_chat"
+        agent.context_compressor = SimpleNamespace(context_length=context_length)
+        emitted = []
+        agent._emit_warning = lambda msg: emitted.append(msg)
+        agent._touch_activity = lambda *_a, **_kw: None
+        return agent, emitted
+
+    def test_clamped_attempts_exhausted_below_80pct_suppressed(self):
+        # Exact 2026-12-28 fleet-control incident numbers: 100,855 / 1,048,576 (9.6%)
+        agent, emitted = self._make_agent(context_length=1_048_576, clamped=True)
+        agent._warn_context_overflow_blocked("attempts_exhausted:3", 100_855, 99_614)
+        assert emitted == []
+        assert agent._last_ctx_overflow_warn is None
+
+    def test_unclamped_attempts_exhausted_still_warns(self):
+        agent, emitted = self._make_agent(context_length=1_048_576, clamped=False)
+        agent._warn_context_overflow_blocked("attempts_exhausted:3", 100_855, 99_614)
+        assert len(emitted) == 1
+        assert "attempts_exhausted:3" in str(emitted[0])
+
+    def test_clamped_attempts_exhausted_at_or_above_80pct_still_warns(self):
+        agent, emitted = self._make_agent(context_length=1_048_576, clamped=True)
+        agent._warn_context_overflow_blocked("attempts_exhausted:3", 840_000, 99_614)
+        assert len(emitted) == 1
+        assert "attempts_exhausted:3" in str(emitted[0])
+
+    def test_clamped_non_attempts_reason_still_warns(self):
+        agent, emitted = self._make_agent(context_length=1_048_576, clamped=True)
+        agent._warn_context_overflow_blocked("cooldown:42s", 100_855, 99_614)
+        assert len(emitted) == 1
+        assert "cooldown:42s" in str(emitted[0])
+
+    def test_clamped_unknown_context_length_fails_closed_and_warns(self):
+        agent, emitted = self._make_agent(context_length=0, clamped=True)
+        agent._warn_context_overflow_blocked("attempts_exhausted:3", 100_855, 99_614)
+        assert len(emitted) == 1
+        assert "attempts_exhausted:3" in str(emitted[0])
+
+
+
 

@@ -183,6 +183,29 @@ class StatusOutputMixin:
         _warn_key = ("ctx_overflow_blocked", _warn_kind)
         if getattr(self, "_last_ctx_overflow_warn", None) == _warn_key:
             return
+        # CF-125: when _apply_compaction_rotation_cap deliberately clamps a turn into its
+        # final +4 wrap-up calls, it sets _compaction_rotation_clamped=True and
+        # compression_attempts=max_compression_attempts solely to stop further rotations.
+        # Crossing a low pricing-cliff threshold (e.g. 0.095 = 99.6k on a 1M window) during
+        # those final wrap-up calls is NOT a real provider-overflow emergency — suppress the
+        # scary "The model may stop responding. Run /new or /compress" warning while actual
+        # tokens remain safely below 80% of context_length (still warn fail-closed >= 80% or
+        # when context_length is unknown).
+        if (
+            _warn_kind == "attempts_exhausted"
+            and getattr(self, "_compaction_rotation_clamped", False) is True
+        ):
+            _ctx_len = int(getattr(getattr(self, "context_compressor", None), "context_length", 0) or 0)
+            if _ctx_len > 0 and preflight_tokens < int(_ctx_len * 0.80):
+                logger.info(
+                    "Suppressing attempts_exhausted overflow warning during rotation-clamped "
+                    "wrap-up (~%s/%s tokens, threshold=%s, reason=%s)",
+                    f"{preflight_tokens:,}",
+                    f"{_ctx_len:,}",
+                    f"{threshold_tokens:,}",
+                    reason,
+                )
+                return
         self._last_ctx_overflow_warn = _warn_key
         from agent.conversation_compression import CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE
 
