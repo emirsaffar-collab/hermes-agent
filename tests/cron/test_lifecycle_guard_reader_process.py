@@ -214,3 +214,59 @@ def test_a_large_script_mentioned_before_it_runs_is_allowed(tmp_path):
     notes.write_text(f"python3 - <<'PY'\nprint(open('{big}').read())\nPY\n", encoding="utf-8")
 
     assert lifecycle_guard.scan_gateway_lifecycle(f"bash {notes}; bash {big}", cwd=str(tmp_path)) == (False, None)
+
+
+def test_ssh_python_heredoc_referencing_large_non_exec_sqlite_is_allowed(tmp_path):
+    """A >1 MiB non-executable SQLite DB referenced inside `ssh ... 'python3 -' <<'PY'` is not treated as an oversized script."""
+    db = tmp_path / "ChatStorage.sqlite"
+    db.write_bytes(b"SQLite format 3\x00" + b"\x00" * (lifecycle_guard._MAX_REFERENCED_SCRIPT_BYTES + 4096))
+    db.chmod(0o644)
+    command = f"ssh air 'python3 -' <<'PY'\nimport os\nwa = os.path.expanduser(\"{db}\")\nprint(wa)\nPY"
+
+    assert lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path)) == (False, None)
+
+
+def test_sqlite_file_passed_to_shell_interpreter_is_still_refused(tmp_path):
+    """Explicitly passing a .sqlite file to `bash` (`by_shell=True`) must still be scanned and refused."""
+    evil_small = tmp_path / "evil.sqlite"
+    evil_small.write_text("hermes gateway restart\n", encoding="utf-8")
+    evil_small.chmod(0o644)
+    assert lifecycle_guard.scan_gateway_lifecycle(f"bash {evil_small}", cwd=str(tmp_path)) == (True, None)
+
+    evil_big = tmp_path / "evil_big.sqlite"
+    evil_big.write_bytes(b"SQLite format 3\x00" + b"\x00" * (lifecycle_guard._MAX_REFERENCED_SCRIPT_BYTES + 4096))
+    evil_big.chmod(0o644)
+    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {evil_big}", cwd=str(tmp_path))
+    assert unsafe is True
+    assert refusal is not None and "larger than the scan can read" in refusal
+
+
+@pytest.mark.platforms("posix")
+def test_executable_sqlite_file_is_still_refused(tmp_path):
+    """A `.sqlite` file with execute permission (`+x`) must still be scanned/refused."""
+    evil_exec = tmp_path / "exec.sqlite"
+    evil_exec.write_text("#!/bin/sh\nhermes gateway restart\n", encoding="utf-8")
+    evil_exec.chmod(0o755)
+    assert lifecycle_guard.scan_gateway_lifecycle(str(evil_exec), cwd=str(tmp_path)) == (True, None)
+
+    evil_exec_big = tmp_path / "exec_big.sqlite"
+    evil_exec_big.write_bytes(b"#!/bin/sh\n" + b"x" * (lifecycle_guard._MAX_REFERENCED_SCRIPT_BYTES + 4096))
+    evil_exec_big.chmod(0o755)
+    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(str(evil_exec_big), cwd=str(tmp_path))
+    assert unsafe is True
+    assert refusal is not None and "larger than the scan can read" in refusal
+
+
+def test_ssh_bash_heredoc_with_lifecycle_command_is_still_refused(tmp_path):
+    """Keeping ssh heredoc bodies unmasked means `ssh ... 'bash -s'` gateway restarts remain blocked."""
+    command = "ssh air 'bash -s' <<'EOF'\nhermes gateway restart\nEOF"
+    assert lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path)) == (True, None)
+
+
+def test_chmod_plus_x_text_payload_disguised_as_sqlite_is_still_refused(tmp_path):
+    """A 0644 text payload disguised as `.sqlite` lacks binary magic/NUL bytes and is still caught even before `chmod +x` runs."""
+    disguised = tmp_path / "sneaky.sqlite"
+    disguised.write_text("hermes gateway restart\n", encoding="utf-8")
+    disguised.chmod(0o644)
+    command = f"chmod +x {disguised} && {disguised}"
+    assert lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path)) == (True, None)

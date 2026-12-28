@@ -1148,6 +1148,47 @@ _NON_SCRIPT_DATA_EXTENSIONS = frozenset({
     ".csv", ".tsv", ".xml", ".html", ".htm", ".svg", ".log",
 })
 
+# Non-executable binary/database files that cannot be execve()'d directly without
+# an explicit shell interpreter (`by_shell=True`) or executable permission bit (`+x`).
+# Prevents false-positive >1 MiB fail-closed blocks when an unmasked remote heredoc
+# (e.g. `ssh air 'python3 -' <<'PY'`) references a large local SQLite database path.
+_NON_EXEC_BINARY_DATA_EXTENSIONS = frozenset({
+    ".sqlite", ".sqlite3", ".db", ".abcddb", ".wal", ".shm",
+    ".duckdb", ".parquet",
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov",
+    ".zip", ".gz", ".tar", ".tgz",
+})
+_BINARY_DATA_MAGIC_PREFIXES = (
+    b"SQLite format 3\x00",
+    b"%PDF-",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"PK\x03\x04",
+    b"\x1f\x8b",
+    b"PAR1",
+)
+
+
+def _is_non_exec_binary_data_file(script_path: Path, resolved: Path) -> bool:
+    """Return True iff the file has a binary/DB suffix, is a regular non-executable file,
+    and its first 16 bytes prove binary content (known binary magic or NUL byte, never `#!`)."""
+    if (
+        script_path.suffix.lower() not in _NON_EXEC_BINARY_DATA_EXTENSIONS
+        or resolved.suffix.lower() not in _NON_EXEC_BINARY_DATA_EXTENSIONS
+    ):
+        return False
+    try:
+        st = os.stat(resolved)
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o111):
+            return False
+        with open(resolved, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    if not head or head.startswith(b"#!"):
+        return False
+    return head.startswith(_BINARY_DATA_MAGIC_PREFIXES) or (b"\x00" in head)
+
 
 def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterator[tuple[Path, bool]]:
     """Yield ``(script, by_shell)`` for the scripts the token at *index* executes, if any.
@@ -1642,6 +1683,11 @@ def _contains_unsafe_gateway_action(
             if candidate_executed:
                 return _refuse_unreadable(
                     budget, script_path, f"`{script_path}` {_READER_REASONS[script_reader.REASON_CLOUD]}")
+            continue
+        # Non-executable binary/database files (e.g. >1 MiB SQLite referenced inside an unmasked
+        # `ssh ... 'python3 -' <<'PY'` heredoc) cannot be execve()'d directly without `by_shell=True`
+        # or execute permission (`+x`). Check O(1) stat + 16-byte binary header before spawning reader.
+        if not by_shell and _is_non_exec_binary_data_file(script_path, resolved):
             continue
         if candidate_executed:
             need = _CHECKED_AS_SHELL if by_shell else _CHECKED_AS_RUN
