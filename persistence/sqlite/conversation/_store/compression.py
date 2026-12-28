@@ -61,7 +61,7 @@ def _cooldown_row(exists: bool, cooldown_until, error) -> dict[str, Any]:
             "cooldown_until": float(cooldown_until) if cooldown_until is not None else None, "error": error}
 
 
-_CHAIN_CAP = 1000
+_CHAIN_CAP = 10000
 
 
 # ``_chat_adopted`` (``gateway.session_lifecycle.CHAT_ADOPTED_MARKER``): a delegate row the user resumed a

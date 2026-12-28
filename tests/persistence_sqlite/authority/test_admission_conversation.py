@@ -182,6 +182,31 @@ def test_admit_takes_the_stored_intent_strings(seeded, intent):
     assert admitted.intent == intent
 
 
+def test_resolve_unknown_accepts_deep_compression_chain_above_1000(seeded):
+    """Long-term regression for Incident A: long-lived 24/7 sessions (>1000 compactions) must resolve cleanly."""
+    def seed(db, epoch):
+        db.create_session("deep-root", source="cli")
+        parent = "deep-root"
+        for i in range(1, 1051):
+            child = f"deep-c{i}"
+            db.store.sessions.end(parent, "compression")
+            db.create_session(child, source="cli", parent_session_id=parent)
+            parent = child
+        admit(db, "deep-root", "r-deep")
+        claimed = claim(db, "deep-root")
+        next_epoch = begin_epoch(db, "owner-2")
+        recover(db, next_epoch)
+        return {"claimed": claimed, "epoch": next_epoch}
+
+    _path, store, v = seeded(seed)
+    resolved = store.admissions.resolve_unknown(
+        epoch=v["epoch"], admission_id=v["claimed"]["admission_id"],
+        generation=v["claimed"]["generation"], notice="deep-chain-ok",
+    )
+    assert resolved.status == "terminal"
+    assert resolved.outcome == "interrupted"
+
+
 def test_resolve_unknown_refuses_compression_chain_exceeding_cap_and_rolls_back(seeded, monkeypatch):
     """Negative polarity for CF-113: chains exceeding _CHAIN_CAP still fail closed with admission_conflict."""
     import persistence.sqlite.conversation._store.compression as comp

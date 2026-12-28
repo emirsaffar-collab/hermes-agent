@@ -47,7 +47,7 @@ _FORK_KINDS = (SessionLineageKind.BRANCH, SessionLineageKind.DELEGATE)
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
 # Raw parent walks stop after this many nodes; the forward compression walk after ``_CHAIN_CAP`` steps.
 _WALK_NODES = 100
-_CHAIN_CAP = 1000
+_CHAIN_CAP = 10000
 _RESUME_DESCENT_DEPTH = 32
 _ORPHAN_FINALIZE_AGE_SECONDS = 7 * 86400.0
 # created_source values that are no creation provenance.
