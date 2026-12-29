@@ -121,13 +121,54 @@ def check_interval_hours(config_get: Callable | None = None) -> float:
 
 def auto_apply_enabled(config_get: Callable | None = None) -> bool:
     """``plugins.auto_apply``; unset means on. A config that cannot be read applies nothing: the
-    user's opt-out may be in it."""
+    user's opt-out may be in it. Suppressed while an estate freeze-until window is active."""
+    if _estate_freeze_active():
+        logging.getLogger(__name__).info("plugins.auto_apply suppressed: estate freeze-until active")
+        return False
     try:
         value = (config_get or _read_config_value)("plugins", "auto_apply")
     except (Exception, SystemExit):  # SystemExit: ConfigBackendUnavailable
         logging.getLogger(__name__).debug("plugins.auto_apply unreadable; not applying", exc_info=True)
         return False
     return is_truthy_value(value, default=True)
+
+
+def _estate_freeze_active() -> bool:
+    """Honor hermes-update-2330.freeze-until (YYYY-MM-DD, inclusive) and freeze env overrides."""
+    import datetime as _dt
+    import os as _os
+    import re as _re
+
+    from hermes_constants import get_hermes_home
+
+    today = _dt.date.today().isoformat()
+    for env_key in ("HERMES_UPDATE_FREEZE_UNTIL", "HERMES_RELEASE_FREEZE_UNTIL"):
+        raw = (_os.environ.get(env_key) or "").strip()
+        if raw:
+            return bool(_re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) and today <= raw)
+
+    candidates: list[Path] = []
+    for env_key in ("HERMES_UPDATE_FREEZE_FILE", "HERMES_RELEASE_FREEZE_FILE"):
+        p = (_os.environ.get(env_key) or "").strip()
+        if p:
+            candidates.append(Path(p))
+    if not candidates:
+        home = get_hermes_home()
+        candidates.append(home / "state" / "hermes-update-2330.freeze-until")
+        if home.parent.name == "profiles":
+            candidates.append(home.parent.parent / "state" / "hermes-update-2330.freeze-until")
+
+    for freeze_file in candidates:
+        try:
+            lines = freeze_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        if not lines:
+            continue
+        raw = lines[0].strip()
+        if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) and today <= raw:
+            return True
+    return False
 
 
 def _read_config_value(section: str, key: str):

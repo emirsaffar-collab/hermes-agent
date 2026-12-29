@@ -163,3 +163,54 @@ def test_auto_apply_reads_quoted_words_as_the_word(tmp_path, monkeypatch, raw, e
     assert cad.auto_apply_enabled() is expected
     if raw is None:  # the readers without merged defaults (gateway, TUI) land on the same answer
         assert cad.auto_apply_enabled(lambda _section, _key: None) is True
+
+
+def test_auto_apply_suppressed_by_active_freeze_file_and_allowed_when_expired(homed):
+    """CF-128: active freeze-until suppresses unattended plugin auto-apply even when config is True."""
+    import datetime as dt
+
+    state_dir = homed / "state"
+    state_dir.mkdir()
+    freeze = state_dir / "hermes-update-2330.freeze-until"
+
+    # Active today (inclusive) -> suppressed
+    freeze.write_text(dt.date.today().isoformat() + "\n", encoding="utf-8")
+    assert cad.auto_apply_enabled(lambda _s, _k: True) is False
+    assert cad.auto_apply_enabled(lambda _s, _k: None) is False
+
+    # Future date -> suppressed
+    freeze.write_text("2099-12-31\n", encoding="utf-8")
+    assert cad.auto_apply_enabled(lambda _s, _k: True) is False
+
+    # Past date -> allowed again (negative control)
+    freeze.write_text("2020-01-01\n", encoding="utf-8")
+    assert cad.auto_apply_enabled(lambda _s, _k: True) is True
+
+
+def test_auto_apply_profile_inherits_estate_root_freeze_file(tmp_path, monkeypatch):
+    """CF-128: named profile home under <root>/profiles/<name> honors <root>/state/freeze-until."""
+    import hermes_constants
+
+    root_state = tmp_path / "state"
+    root_state.mkdir()
+    (root_state / "hermes-update-2330.freeze-until").write_text("2099-12-31\n", encoding="utf-8")
+    profile_home = tmp_path / "profiles" / "fleet-worker"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: profile_home)
+
+    assert cad.auto_apply_enabled(lambda _s, _k: True) is False
+    (root_state / "hermes-update-2330.freeze-until").write_text("2020-01-01\n", encoding="utf-8")
+    assert cad.auto_apply_enabled(lambda _s, _k: True) is True
+
+
+def test_auto_apply_freeze_env_override_precedence(homed, monkeypatch):
+    """CF-128: HERMES_UPDATE_FREEZE_UNTIL overrides freeze file in both directions."""
+    state_dir = homed / "state"
+    state_dir.mkdir()
+    (state_dir / "hermes-update-2330.freeze-until").write_text("2099-12-31\n", encoding="utf-8")
+
+    monkeypatch.setenv("HERMES_UPDATE_FREEZE_UNTIL", "2020-01-01")
+    assert cad.auto_apply_enabled(lambda _s, _k: True) is True
+
+    monkeypatch.setenv("HERMES_UPDATE_FREEZE_UNTIL", "2099-12-31")
+    assert cad.auto_apply_enabled(lambda _s, _k: True) is False
