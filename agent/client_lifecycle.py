@@ -616,13 +616,16 @@ class ClientLifecycleMixin:
                 routed_base_url = build_vertex_base_url(project_id, target_region)
                 request_kwargs["base_url"] = routed_base_url
                 self._last_routed_base_url = routed_base_url
-            elif is_vertex_global_only_model(req_model) and "europe-west2-aiplatform.googleapis.com" in raw_base_url:
-                routed_base_url = (
-                    raw_base_url.replace("europe-west2-aiplatform.googleapis.com", "aiplatform.googleapis.com")
-                    .replace("/locations/europe-west2/", "/locations/global/")
-                )
-                request_kwargs["base_url"] = routed_base_url
-                self._last_routed_base_url = routed_base_url
+            elif is_vertex_global_only_model(req_model):
+                from utils.urls import is_vertex_aiplatform_host as _is_vx_host
+                if _is_vx_host(raw_base_url) and "/locations/global/" not in raw_base_url:
+                    import re as _re_cl
+                    from urllib.parse import urlsplit as _urlsplit, urlunsplit as _urlunsplit
+                    _sp = _urlsplit(raw_base_url)
+                    _new_path = _re_cl.sub(r"/locations/[^/]+/", "/locations/global/", _sp.path)
+                    routed_base_url = _urlunsplit((_sp.scheme, "aiplatform.googleapis.com", _new_path, _sp.query, _sp.fragment))
+                    request_kwargs["base_url"] = routed_base_url
+                    self._last_routed_base_url = routed_base_url
         target_slot = _OPENAI_SLOT
         if (
             getattr(self, "provider", None) == "vertex"
@@ -630,19 +633,11 @@ class ClientLifecycleMixin:
             and isinstance(routed_base_url, str)
             and "/locations/global/" in routed_base_url
         ):
+            from utils.urls import is_vertex_aiplatform_host as _is_vx_host_slot
             with self._openai_client_lock():
                 primary_key = self._request_slot(_OPENAI_SLOT).get("key")
                 primary_url = str(primary_key.get("base_url", "")) if isinstance(primary_key, dict) else ""
-                if any(
-                    h in primary_url
-                    for h in (
-                        "europe-west2-aiplatform.googleapis.com",
-                        "asia-southeast1-aiplatform.googleapis.com",
-                        "us-central1-aiplatform.googleapis.com",
-                        "aiplatform.eu.rep.googleapis.com",
-                        "aiplatform.us.rep.googleapis.com",
-                    )
-                ):
+                if _is_vx_host_slot(primary_url) and "/locations/global/" not in primary_url:
                     target_slot = _OPENAI_GLOBAL_FALLBACK_SLOT
         try:
             if self._api_kwargs_have_image_parts(api_kwargs or {}):

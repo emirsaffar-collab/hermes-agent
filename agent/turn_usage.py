@@ -162,7 +162,9 @@ def maybe_rotate_vertex_flash_keepalive_pool(
     base_url = str(getattr(agent, "base_url", "") or "")
     if "flash" not in model_low or prov_low not in ("vertex", "google", ""):
         return False
-    if base_url and "locations/global" not in base_url and "aiplatform.googleapis.com" in base_url:
+    from utils.urls import is_vertex_aiplatform_host
+
+    if base_url and "locations/global" not in base_url and is_vertex_aiplatform_host(base_url):
         return False
     last_rot = int(getattr(agent, "_vertex_flash_pool_rotated_call", 0) or 0)
     rot_count = int(getattr(agent, "_vertex_flash_pool_rotation_count", 0) or 0)

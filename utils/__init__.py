@@ -55,6 +55,7 @@ from utils.urls import (
     base_url_hostname,
     base_url_origin,
     base_url_path,
+    is_vertex_aiplatform_host,
     same_base_url_origin,
 )
 
@@ -82,6 +83,7 @@ __all__ = [
     "file_signature",
     "fsync_directory",
     "is_truthy_value",
+    "is_vertex_aiplatform_host",
     "load_yaml_file_readonly",
     "logger",
     "mkstemp_beside",

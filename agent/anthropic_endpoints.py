@@ -169,9 +169,11 @@ def _is_bedrock_runtime_endpoint(base_url: str | None) -> bool:
 
 
 def _is_vertex_ai_endpoint(base_url: str | None) -> bool:
-    """Vertex AI hosts: global ``aiplatform.googleapis.com`` and regional ``<region>-aiplatform.googleapis.com``."""
-    host = base_url_hostname(base_url or "")
-    return host == "aiplatform.googleapis.com" or host.endswith("-aiplatform.googleapis.com")
+    """Vertex AI hosts: global, single-region (``<region>-aiplatform.googleapis.com``), and
+    multi-region REP (``aiplatform.<mr>.rep.googleapis.com``)."""
+    from utils.urls import is_vertex_aiplatform_host
+
+    return is_vertex_aiplatform_host(base_url)
 
 
 def _is_claude_platform_endpoint(base_url: str | None) -> bool:

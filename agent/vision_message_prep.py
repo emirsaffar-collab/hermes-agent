@@ -319,6 +319,8 @@ class VisionMessagePrepMixin:
             "alibaba", "minimax", "minimax-cn", "opencode-go", "opencode-zen", "zai", "bedrock", "xiaomi", "vertex",
         }:
             return True
+        from utils.urls import is_vertex_aiplatform_host
+
         base = (getattr(self, "base_url", "") or "").lower()
         host = base_url_hostname(base)
         return (
@@ -330,7 +332,7 @@ class VisionMessagePrepMixin:
             or base_url_host_matches(base, "xiaomimimo.com")
             # Vertex AI OpenAI-compat endpoint — Gemini model ids keep dots
             # (e.g. google/gemini-3.5-flash); the hyphenated form is wrong.
-            or base_url_host_matches(base, "aiplatform.googleapis.com")
+            or is_vertex_aiplatform_host(base)
             # AWS Bedrock runtime endpoints — defense-in-depth when
             # ``provider`` is unset but ``base_url`` still names Bedrock.
             or host.startswith("bedrock-runtime.")

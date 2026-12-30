@@ -68,3 +68,26 @@ def base_url_host_matches(base_url: str, domain: str) -> bool:
     hostname = base_url_hostname(base_url)
     domain = (domain or "").strip().lower().rstrip(".")
     return bool(hostname and domain) and (hostname == domain or hostname.endswith("." + domain))
+
+
+def is_vertex_aiplatform_host(base_url: str | None) -> bool:
+    """True when ``base_url`` targets a Google Vertex AI ``aiplatform`` endpoint.
+
+    Matches all three official Vertex AI hostname shapes while rejecting spoofs:
+    - global: ``aiplatform.googleapis.com``
+    - single-region: ``<region>-aiplatform.googleapis.com`` (e.g. ``europe-west2-aiplatform.googleapis.com``)
+    - multi-region REP: ``aiplatform.<mr>.rep.googleapis.com`` (e.g. ``aiplatform.eu.rep.googleapis.com``,
+      ``aiplatform.us.rep.googleapis.com``)
+    """
+    host = base_url_hostname(base_url or "")
+    if not host:
+        return False
+    if host == "aiplatform.googleapis.com":
+        return True
+    if host.endswith("-aiplatform.googleapis.com"):
+        prefix = host[: -len("-aiplatform.googleapis.com")]
+        return bool(prefix) and "." not in prefix and not prefix.startswith("-") and not prefix.endswith("-")
+    if host.startswith("aiplatform.") and host.endswith(".rep.googleapis.com"):
+        middle = host[len("aiplatform.") : -len(".rep.googleapis.com")]
+        return bool(middle) and "." not in middle and not middle.startswith("-") and not middle.endswith("-")
+    return False

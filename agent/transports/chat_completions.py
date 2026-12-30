@@ -210,12 +210,14 @@ def _model_consumes_thought_signature(
     every other strict provider (Fireworks, Cerebras) rejects the key, so it is stripped there.
     """
     from utils import base_url_host_matches
+    from utils.urls import is_vertex_aiplatform_host
 
     m = str(model or "").lower()
     return (
         "gemini" in m or "gemma" in m
         or (provider or "").strip().lower() in _GEMINI_SIGNATURE_PROVIDERS
         or (tool_call and _profile_replays_tool_call_signatures(provider))
+        or is_vertex_aiplatform_host(base_url)
         or any(base_url_host_matches(base_url, host) for host in _GEMINI_SIGNATURE_HOSTS)
     )
 

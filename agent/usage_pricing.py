@@ -477,10 +477,12 @@ def resolve_billing_route(
     if provider_name == "nous" or host("inference-api.nousresearch.com"):
         return BillingRoute(provider="nous", model=model, base_url=base_url or _NOUS_DEFAULT_BASE_URL, billing_mode="official_models_api")
     snapshot_provider = _SNAPSHOT_PROVIDER_ALIASES.get(provider_name)
+    from utils.urls import is_vertex_aiplatform_host
+
     if snapshot_provider is None:
         if (
             provider_name in _GOOGLE_PROVIDER_NAMES
-            or host("aiplatform.googleapis.com") or host("generativelanguage.googleapis.com")
+            or is_vertex_aiplatform_host(url) or host("generativelanguage.googleapis.com")
         ):
             snapshot_provider = "google"
         elif provider_name == "fireworks" or host("api.fireworks.ai"):

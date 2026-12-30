@@ -666,15 +666,18 @@ def gateway_lifecycle_block(
         mounted_host=getattr(env, "host_cwd", None),
         env=env,
     )
+    from terminal_backends.environment import env_uses_host_filesystem
+
+    host_local_fs = env_type == "local" or env_uses_host_filesystem(env)
     unsafe, refusal = scan_gateway_lifecycle(
         command,
         cwd=guard_cwd,
-        # Local backend only: the command shares this process's PID namespace, and the probe above
-        # proved this process IS the supervised gateway (#149944).
-        gateway_pid=os.getpid() if env_type == "local" else None,
+        # Host-local backends (local, seatbelt_egress) share this process's PID namespace and
+        # host filesystem, and the probe above proved this process IS the supervised gateway (#149944).
+        gateway_pid=os.getpid() if host_local_fs else None,
         read_remote_script=(
             None
-            if env_type == "local"
+            if host_local_fs
             else lambda p: _read_script_for_guard(env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES)
         ),
     )

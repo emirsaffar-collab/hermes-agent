@@ -487,7 +487,9 @@ def _infer_provider_from_url(base_url: str, *, metadata: bool = True) -> Optiona
     for domain, provider in _URL_TO_PROVIDER.items():
         if base_url_host_matches(host, domain):
             return provider
-    return "vertex" if host.endswith("-aiplatform.googleapis.com") else None
+    from utils.urls import is_vertex_aiplatform_host
+
+    return "vertex" if is_vertex_aiplatform_host(host) else None
 
 
 def _strip_openrouter_routing_variant(
