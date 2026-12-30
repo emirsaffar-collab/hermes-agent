@@ -99,7 +99,7 @@ FLASH_PROMO_EXPIRY_EPOCH_UTC = 1798790400.0  # 2027-01-01T08:00:00Z (2026-12-31 
 
 def _is_gemini4_vertex_model(model: str) -> bool:
     mod = (model or "").lower()
-    return any(k in mod for k in ("argon", "neon", "hydrogen", "carbon"))
+    return any(k in mod for k in ("argon", "neon", "hydrogen", "helium", "carbon"))
 
 
 def resolve_vertex_rates(model: str, ts: float | None = None) -> tuple[float, float, float]:
@@ -128,7 +128,7 @@ def resolve_vertex_rates(model: str, ts: float | None = None) -> tuple[float, fl
             VERTEX_NEON_CACHED_IN_EUR_PER_M,
             VERTEX_NEON_OUT_EUR_PER_M,
         )
-    if "hydrogen" in mod:
+    if "hydrogen" in mod or "helium" in mod:
         in_r = (
             VERTEX_HYDROGEN_UNCACHED_IN_JAN12_EUR_PER_M
             if now_ts >= GEMINI4_WRITE_SURCHARGE_EPOCH_UTC
@@ -878,6 +878,7 @@ def compute_call_net_eur(
         in_r, cache_r, out_r = resolve_vertex_rates(mod, ts=ts)
         return round(
             reg_mult
+            * flex_mult
             * (uncached * in_r + cached * cache_r + out * out_r)
             / 1_000_000.0,
             6,

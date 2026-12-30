@@ -210,6 +210,11 @@ def is_vertex_global_only_model(model: Optional[str]) -> bool:
         or cleaned.startswith("gemini-4-neon")
         or cleaned.startswith("gemini-4-hydrogen")
         or cleaned.startswith("gemini-4-carbon")
+        # gemini-helium is global/us-only on Vertex (aiplatform.eu.rep.googleapis.com returns 404,
+        # verified live 2026-12-30 on uop-atlas); intentionally excluded from
+        # is_vertex_multi_region_supported_model() so EU DRZ routing never 404s.
+        or cleaned.startswith("gemini-helium")
+        or cleaned.startswith("gemini-4-helium")
     )
 
 

@@ -736,3 +736,45 @@ def test_vertex_flex_thinking_config_and_background_scoping(monkeypatch):
     monkeypatch.delenv("HERMES_VERTEX_FLEX_TIMEOUT_S", raising=False)
     monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
     assert _VertexFlexCompletionsAdapter._resolve_flex_timeout(300.0) == 25.0
+
+
+def test_gemini_helium_routes_global_not_eu_rep_until_eu_supported(monkeypatch, tmp_path):
+    """gemini-helium is global/us-only on Vertex (aiplatform.eu.rep.googleapis.com returns 404).
+    Must be global-only and NOT multi-region-supported so EU DRZ neon_region=eu never 404s."""
+    import agent.vertex_adapter as va
+    from agent.auxiliary_client import _build_vertex_client
+
+    monkeypatch.setenv("HERMES_VERTEX_SHARED_STATE_PATH", str(tmp_path / "router.json"))
+    monkeypatch.setenv("HERMES_VERTEX_NEON_REGION", "eu")
+    va.reset_vertex_hybrid_router_state()
+
+    # Positive controls: helium is global-only; hydrogen remains EU multi-region supported
+    assert va.is_vertex_global_only_model("google/gemini-helium") is True
+    assert va.is_vertex_global_only_model("gemini-4-helium") is True
+    assert va.is_vertex_multi_region_supported_model("google/gemini-4-hydrogen") is True
+
+    # Negative control: helium MUST NOT claim EU multi-region support
+    assert va.is_vertex_multi_region_supported_model("google/gemini-helium") is False
+    assert va.is_vertex_multi_region_supported_model("gemini-4-helium") is False
+
+    # Hybrid region acquisition under neon_region=eu: helium -> global, hydrogen -> eu
+    r_he, spill_he = va.acquire_vertex_hybrid_region("google/gemini-helium", session_id="s_he")
+    r_hy, spill_hy = va.acquire_vertex_hybrid_region("google/gemini-4-hydrogen", session_id="s_hy")
+    assert (r_he, spill_he) == ("global", False)
+    assert (r_hy, spill_hy) == ("eu", False)
+
+    # Auxiliary client routing under neon_region=eu must point helium to global host, never eu.rep
+    seen_regions = []
+    monkeypatch.setattr(va, "has_vertex_credentials", lambda: True)
+    monkeypatch.setattr(va, "vertex_access_token", lambda: "ya29.tok")
+
+    def _fake_get_cfg(region=None, **kw):
+        seen_regions.append(region)
+        return ("ya29.tok", va.build_vertex_base_url("uop-atlas", region or "global"))
+
+    monkeypatch.setattr(va, "get_vertex_config", _fake_get_cfg)
+    client_he, _ = _build_vertex_client("vertex", "google/gemini-helium", task="delegation")
+    assert client_he is not None
+    assert seen_regions[-1] == "global"
+    assert "aiplatform.eu.rep.googleapis.com" not in str(client_he.base_url)
+    assert "/locations/global/" in str(client_he.base_url)

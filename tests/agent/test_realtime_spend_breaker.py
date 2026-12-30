@@ -2507,6 +2507,57 @@ def test_unlinked_root_is_order_independent_and_legacy_sa_plus_segments_collapse
     assert v_healthy["allowed"] is True, f"2 logical children false-tripped family cap: {v_healthy}"
 
 
+def test_gemini_helium_vertex_rates_jan12_write_surcharge_and_flex_metering():
+    """gemini-helium shares Hydrogen's Vertex rate card ($1.50/$0.075/$7.50) + Jan 12 2027 1.25x
+    uncached input write surcharge, must pass _is_gemini4_vertex_model, and supports Flex 0.5x."""
+    import agent.realtime_spend_breaker as rsb
+
+    assert rsb._is_gemini4_vertex_model("google/gemini-helium") is True
+    assert rsb._is_gemini4_vertex_model("gemini-4-helium") is True
+
+    pre_ts = rsb.GEMINI4_WRITE_SURCHARGE_EPOCH_UTC - 60.0
+    post_ts = rsb.GEMINI4_WRITE_SURCHARGE_EPOCH_UTC + 60.0
+
+    pre_rates = rsb.resolve_vertex_rates("google/gemini-helium", ts=pre_ts)
+    assert pre_rates == rsb.resolve_vertex_rates("google/gemini-4-hydrogen", ts=pre_ts)
+    assert pre_rates[0] == rsb.VERTEX_HYDROGEN_UNCACHED_IN_EUR_PER_M
+
+    post_rates = rsb.resolve_vertex_rates("google/gemini-helium", ts=post_ts)
+    assert post_rates == rsb.resolve_vertex_rates("google/gemini-4-hydrogen", ts=post_ts)
+    assert post_rates[0] == rsb.VERTEX_HYDROGEN_UNCACHED_IN_JAN12_EUR_PER_M
+    assert post_rates[1] == rsb.VERTEX_HYDROGEN_CACHED_IN_EUR_PER_M
+    assert post_rates[2] == rsb.VERTEX_HYDROGEN_OUT_EUR_PER_M
+
+    std_eur = rsb.compute_call_net_eur(
+        provider="vertex",
+        model="google/gemini-helium",
+        prompt_tokens=1_000_000,
+        uncached_input_tokens=200_000,
+        cache_read_tokens=800_000,
+        output_tokens=100_000,
+        ts=post_ts,
+    )
+    flex_eur = rsb.compute_call_net_eur(
+        provider="vertex",
+        model="google/gemini-helium",
+        prompt_tokens=1_000_000,
+        uncached_input_tokens=200_000,
+        cache_read_tokens=800_000,
+        output_tokens=100_000,
+        service_tier="flex",
+        ts=post_ts,
+    )
+    expected_std = round(
+        (200_000 * rsb.VERTEX_HYDROGEN_UNCACHED_IN_JAN12_EUR_PER_M
+         + 800_000 * rsb.VERTEX_HYDROGEN_CACHED_IN_EUR_PER_M
+         + 100_000 * rsb.VERTEX_HYDROGEN_OUT_EUR_PER_M) / 1_000_000.0,
+        6,
+    )
+    assert std_eur == expected_std
+    assert std_eur > 0.0
+    assert flex_eur == round(expected_std * 0.5, 6)
+
+
 
 
 

@@ -983,3 +983,27 @@ def test_anthropic_fast_response_without_a_fast_rate_is_unknown():
     result = estimate_usage_cost("claude-sonnet-4-6", _anthropic_usage("fast"), provider="anthropic")
     assert result.amount_usd is None
     assert result.status == "unknown"
+
+
+def test_gemini_helium_jan12_write_surcharge_cliff(monkeypatch):
+    """gemini-helium and gemini-4-helium get the 1.25x uncached input write surcharge on 2027-01-12 08:00 UTC."""
+    from datetime import datetime, timezone
+    import agent.usage_pricing as up
+
+    usage = normalize_usage(
+        {"prompt_tokens": 2_000_000, "completion_tokens": 1_000_000, "prompt_tokens_details": {"cached_tokens": 1_000_000}},
+        provider="google",
+        api_mode="chat_completions",
+    )
+    for model_name in ("gemini-helium", "gemini-4-helium"):
+        monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2027, 1, 12, 7, 59, tzinfo=timezone.utc))
+        pre = estimate_usage_cost(model_name, usage, provider="google")
+        # 1M uncached * $1.50 + 1M cached * $0.075 + 1M out * $7.50 = $9.075
+        assert pre.amount_usd == Decimal("9.075")
+        assert "post-jan12-write-1.25x" not in pre.pricing_version
+
+        monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2027, 1, 12, 8, 0, tzinfo=timezone.utc))
+        post = estimate_usage_cost(model_name, usage, provider="google")
+        # 1M uncached * $1.875 + 1M cached * $0.075 + 1M out * $7.50 = $9.450
+        assert post.amount_usd == Decimal("9.450")
+        assert "post-jan12-write-1.25x" in post.pricing_version
