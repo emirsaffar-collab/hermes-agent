@@ -319,3 +319,44 @@ def test_deleting_a_chat_locks_the_managers_it_unlocked(monkeypatch):
     finally:
         unlock.lock('test-backend-d')
         unlock.lock('test-backend-k')
+
+
+def test_save_login_survives_viewer_disconnect_before_prompt_and_replays(tmp_path):
+    """If the viewer disconnects right before browser_vault_save_login runs, it waits and replays."""
+    from unittest.mock import patch
+    from agent.vault_store import VaultStore
+    from gateway.session_server_requests import open_requests, resolve
+    from gateway.session_vault_prompt import vault_prompt_scope
+    from tools import browser_vault_tool
+    events, peer = _events()
+    events.fanout.detach(peer)
+    assert events.fanout.transports() == []
+
+    store = VaultStore(base_dir=tmp_path / 'vault')
+    out = {}
+
+    def run():
+        with vault_prompt_scope(_turn(events), SimpleNamespace(_interrupt_requested=False)), \
+                patch('agent.vault_store.get_vault_store', return_value=store), \
+                patch.object(browser_vault_tool, '_focus_bound_origin', return_value=None), \
+                patch.object(browser_vault_tool, '_current_page_origin', return_value='https://login.scb.se'):
+            out['res'] = json.loads(browser_vault_tool.browser_vault_save_login(task_id='t'))
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        entries = wait_until(lambda: open_requests(events, 's1'), timeout=5, what='open_requests vault.save_login')
+        assert [e['method'] for e in entries] == ['vault.save_login']
+        assert resolve({
+            'jsonrpc': '2.0',
+            'id': entries[0]['id'],
+            'result': {'value': json.dumps({'identifier': 'alice@example.com', 'password': 'pw'})},
+        })
+        worker.join(5)
+        assert out['res']['success'] is True
+        assert out['res']['origin'] == 'https://login.scb.se'
+    finally:
+        if worker.is_alive():
+            from gateway.session_server_requests import withdraw
+            withdraw(events, 's1', 'vault.save_login')
+            worker.join(5)

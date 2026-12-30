@@ -97,8 +97,9 @@ def _all_declined(pending) -> bool:
     """Every viewer the request was written to has declined it, or disconnected (call under
     ``_lock``). A disconnect counts only for a request no reconnecting viewer gets again: a replayable
     prompt (sudo, secret, clarify) survives a reload of its only window, whose replay answers it."""
-    return all(t in pending.declined or (not pending.replay and getattr(t, "closed", False))
-               for t in pending.recipients)
+    return bool(pending.recipients) and all(
+        t in pending.declined or (not pending.replay and getattr(t, "closed", False))
+        for t in pending.recipients)
 
 
 def is_response_frame(frame) -> bool:
@@ -241,7 +242,10 @@ def lock_answer(request_id, question_id, answer, *, session_ok=lambda session_id
 
 def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, replay=True, target=None):
     if target is None and not events.fanout.transports():
-        return None
+        # CF: replayable prompts survive a viewer reconnect window even when the viewer dropped before _ask().
+        had = getattr(events.fanout, "had_transports", None)
+        if not (replay and callable(had) and had()):
+            return None
     if target is not None and getattr(target, "closed", False):
         return None
     request_id = f"srq-{uuid.uuid4().hex[:12]}"

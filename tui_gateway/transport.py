@@ -185,6 +185,7 @@ class FanoutTransport:
     def __init__(self, *transports: Transport) -> None:
         self._lock = threading.Lock()
         self._peers: list[_FanoutPeer] = []
+        self._ever_attached = False
         for transport in transports:
             self.attach(transport)
 
@@ -202,8 +203,10 @@ class FanoutTransport:
                     peer.pending_bytes = 0
                     peer.attached = True
                     peer.generation += 1
+                    self._ever_attached = True
                     return True
             self._peers.append(_FanoutPeer(transport))
+            self._ever_attached = True
             return True
 
     def _remove(self, peer: _FanoutPeer) -> None:
@@ -235,6 +238,11 @@ class FanoutTransport:
 
     def has_transports(self, *, excluding: Transport | None = None) -> bool:
         return any(peer is not excluding for peer in self.transports())
+
+    def had_transports(self) -> bool:
+        """True once at least one transport has attached to this fanout."""
+        with self._lock:
+            return self._ever_attached or any(peer.attached for peer in self._peers)
 
     def _is_current(self, peer: _FanoutPeer, generation: int) -> bool:
         # Overflow notices may send while detached, but only for their own generation.

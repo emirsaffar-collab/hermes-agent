@@ -24,7 +24,11 @@ def ask_sudo(events, session_id, command, *, cancelled=lambda: False, timeout=SU
     "" when nobody is attached, the viewer skipped, the turn was interrupted, or it timed out."""
     from gateway.session_server_requests import ask_viewer
     if not events.fanout.transports():
-        logger.warning("sudo prompt for session %s not sent: no viewer is attached", session_id)
+        had = getattr(events.fanout, "had_transports", None)
+        if callable(had) and had():
+            logger.info("sudo prompt for session %s queued for viewer reconnect: no viewer currently attached", session_id)
+        else:
+            logger.warning("sudo prompt for session %s not sent: no viewer is attached", session_id)
     return ask_viewer(events, session_id, "sudo", {"command": command}, cancelled=cancelled, timeout=timeout)
 
 

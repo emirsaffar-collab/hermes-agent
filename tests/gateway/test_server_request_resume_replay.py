@@ -108,3 +108,92 @@ def test_an_automatic_window_request_is_not_handed_to_a_reconnecting_viewer(card
         withdraw(events, "s1", card)
         for ask in asks:
             ask.join(5)
+
+
+@pytest.mark.asyncio
+async def test_replayable_request_opened_while_viewer_disconnected_replays_on_resume(tmp_path, monkeypatch):
+    """If the only viewer disconnects right before a replayable prompt opens, wait for reconnect."""
+    from gateway.session_server_requests import ask_viewer, waiting
+    desktop = await _desktop(tmp_path, monkeypatch, [])
+    try:
+        created = await _request(desktop, 1, "session.create", {"source": "gui", "request_id": "replay-gap"})
+        assert "result" in created, created
+        stored = created["result"]["stored_session_id"]
+        assert "result" in await _request(desktop, 2, "session.resume", {"session_id": stored})
+        live = desktop.authority.sessions[stored]
+
+        # Viewer drops BEFORE ask_viewer starts (e.g. Desktop WS reload/reconnect window).
+        await desktop.connection.close()
+        assert live.event_stream.fanout.transports() == []
+
+        params = {"origin": "https://login.scb.se", "site": "login.scb.se"}
+        answer = asyncio.get_running_loop().run_in_executor(None, lambda: ask_viewer(
+            live.event_stream, stored, "vault.save_login", params, timeout=20))
+        await async_wait_until(lambda: waiting(live.event_stream, stored, "vault.save_login"), timeout=5)
+
+        await _reload(desktop)
+        resumed = await _request(desktop, 3, "session.resume", {"session_id": stored})
+
+        assert "result" in resumed, resumed
+        [entry] = resumed["result"]["open_requests"]
+        assert entry["method"] == "vault.save_login"
+        assert entry["params"] == {"session_id": stored, **params}
+        reply = await desktop.connection.dispatch({
+            "jsonrpc": "2.0", "id": entry["id"],
+            "result": {"value": '{"identifier":"u","password":"p"}'},
+        })
+        assert reply is None
+        assert await asyncio.wait_for(answer, 10) == '{"identifier":"u","password":"p"}'
+        assert not waiting(live.event_stream, stored, "vault.save_login")
+    finally:
+        await desktop.connection.close()
+
+
+def test_bystander_decline_does_not_cancel_request_opened_while_disconnected():
+    """A prompt opened with 0 recipients must not settle vacuously when one bystander declines."""
+    import threading
+    from gateway.session_events import SessionEvents
+    from gateway.session_server_requests import ask_viewer, open_requests, resolve, waiting
+    from tui_gateway.server_requests import NOT_SHOWN_CODE
+    events = SessionEvents()
+    initial = _Transport()
+    events.fanout.attach(initial)
+    events.fanout.detach(initial)
+    assert events.fanout.transports() == []
+
+    out = {}
+    worker = threading.Thread(target=lambda: out.update(
+        val=ask_viewer(events, "s1", "vault.save_login",
+                       {"origin": "https://login.scb.se", "site": "login.scb.se"}, timeout=10)))
+    worker.start()
+    try:
+        wait_until(lambda: waiting(events, "s1", "vault.save_login"), timeout=5)
+        [entry] = open_requests(events, "s1")
+        bystander = _Transport()
+        assert resolve({"jsonrpc": "2.0", "id": entry["id"],
+                        "error": {"code": NOT_SHOWN_CODE, "message": "not shown"}},
+                       transport=bystander)
+        assert waiting(events, "s1", "vault.save_login")
+        assert resolve({"jsonrpc": "2.0", "id": entry["id"],
+                        "result": {"value": '{"identifier":"u","password":"p"}'}},
+                       transport=_Transport())
+        worker.join(5)
+        assert out == {"val": '{"identifier":"u","password":"p"}'}
+    finally:
+        if worker.is_alive():
+            from gateway.session_server_requests import withdraw
+            withdraw(events, "s1", "vault.save_login")
+            worker.join(5)
+
+
+def test_non_replayable_request_returns_at_once_when_viewer_disconnected():
+    import time
+    from gateway.session_events import SessionEvents
+    from gateway.session_server_requests import ask_viewer
+    events = SessionEvents()
+    peer = _Transport()
+    events.fanout.attach(peer)
+    events.fanout.detach(peer)
+    started = time.monotonic()
+    assert ask_viewer(events, "s1", "preview.act", {"action": "click"}, timeout=10, replay=False) == ""
+    assert time.monotonic() - started < 2
