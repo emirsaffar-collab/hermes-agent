@@ -1998,3 +1998,55 @@ def test_thread_count_store_skips_a_deleted_or_renamed_profile_home(tmp_path, mo
     assert store.incr("spaces/a", "spaces/a/threads/t") == 0  # never raises
     assert store.incr("spaces/a", "spaces/a/threads/t") == 1
     assert not home.exists()
+
+
+class TestGoogleChatHttpEventDualAudience:
+    """Polarity tests for comma-separated + extra OIDC audiences during zero-downtime ingress cutover."""
+
+    _SA = "chat-bot@example.iam.gserviceaccount.com"
+    _LEGACY_AUD = "https://legacy.example:10000/p/fleet-control/api/platforms/google_chat/events"
+    _CF_AUD = "https://fleet-hook.example/p/fleet-control/api/platforms/google_chat/events"
+
+    def test_dual_audience_via_extra_env_and_comma_list(self, monkeypatch):
+        def _fake_verify(token: str, audience: str) -> dict:
+            if token == "tok-legacy" and audience == self._LEGACY_AUD:
+                return {"email": self._SA}
+            if token == "tok-cf" and audience == self._CF_AUD:
+                return {"email": self._SA}
+            if token == "tok-wrong-sa" and audience == self._CF_AUD:
+                return {"email": "attacker@evil.example"}
+            raise ValueError(f"audience mismatch: {audience}")
+
+        monkeypatch.setattr(_gc_mod, "_verify_google_id_token", _fake_verify)
+
+        # Case 1: primary legacy + extra CF audience (backward-compatible with older release .env)
+        ad_extra = GoogleChatAdapter(
+            PlatformConfig(
+                enabled=True,
+                extra={
+                    "http_events_url": self._LEGACY_AUD,
+                    "http_events_audience": self._LEGACY_AUD,
+                    "http_events_extra_audiences": self._CF_AUD,
+                    "http_events_service_account_email": self._SA,
+                },
+            )
+        )
+        assert ad_extra.verify_http_event_request("Bearer tok-legacy") == (True, "")
+        assert ad_extra.verify_http_event_request("Bearer tok-cf") == (True, "")
+        assert ad_extra.verify_http_event_request("Bearer tok-unknown") == (False, "invalid_google_bearer")
+        assert ad_extra.verify_http_event_request("Bearer tok-wrong-sa") == (False, "unexpected_google_bearer_identity")
+        assert ad_extra.verify_http_event_request("") == (False, "missing_google_bearer")
+
+        # Case 2: comma-separated primary audience list
+        ad_comma = GoogleChatAdapter(
+            PlatformConfig(
+                enabled=True,
+                extra={
+                    "http_events_audience": f"{self._CF_AUD}, {self._LEGACY_AUD}",
+                    "http_events_service_account_email": self._SA,
+                },
+            )
+        )
+        assert ad_comma.verify_http_event_request("Bearer tok-cf") == (True, "")
+        assert ad_comma.verify_http_event_request("Bearer tok-legacy") == (True, "")
+        assert ad_comma.verify_http_event_request("Bearer tok-unknown") == (False, "invalid_google_bearer")

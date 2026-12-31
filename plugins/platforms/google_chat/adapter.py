@@ -508,6 +508,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
         self._http_events_url = self._str_setting(extra, "http_events_url", "GOOGLE_CHAT_HTTP_EVENTS_URL")
         self._http_events_audience = self._str_setting(
             extra, "http_events_audience", "GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE", self._http_events_url)
+        self._http_events_extra_audiences = self._str_setting(
+            extra, "http_events_extra_audiences", "GOOGLE_CHAT_HTTP_EVENTS_EXTRA_AUDIENCES")
         self._http_events_service_account_email = self._str_setting(
             extra, "http_events_service_account_email", "GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL").lower()
 
@@ -976,16 +978,42 @@ class GoogleChatAdapter(BasePlatformAdapter):
         if space_name and thread_name:
             self._thread_count_store.decr(space_name, thread_name)
 
+    @staticmethod
+    def _parse_http_events_audiences(*raw_values: str) -> tuple[str, ...]:
+        ordered: list[str] = []
+        for raw in raw_values:
+            for item in str(raw or "").split(","):
+                aud = item.strip()
+                if aud and aud not in ordered:
+                    ordered.append(aud)
+        return tuple(ordered)
+
     def verify_http_event_request(self, auth_header: str) -> tuple[bool, str]:
-        if not self._http_events_audience or not self._http_events_service_account_email:
+        audiences = self._parse_http_events_audiences(
+            self._http_events_audience,
+            getattr(self, "_http_events_extra_audiences", ""),
+        )
+        if not audiences or not self._http_events_service_account_email:
             return False, "google_chat_http_events_not_configured"
         token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
         if not token:
             return False, "missing_google_bearer"
-        try:
-            claims = _verify_google_id_token(token, self._http_events_audience)
-        except Exception as exc:
-            logger.warning("[GoogleChat] HTTP event bearer verification failed: %s", _exc_text(exc))
+        claims: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        for aud in audiences:
+            try:
+                cand = _verify_google_id_token(token, aud)
+                if isinstance(cand, dict):
+                    claims = cand
+                    break
+            except Exception as exc:
+                last_exc = exc
+        if claims is None:
+            logger.warning(
+                "[GoogleChat] HTTP event bearer verification failed across %d audience(s): %s",
+                len(audiences),
+                _exc_text(last_exc) if last_exc is not None else "no_claims",
+            )
             return False, "invalid_google_bearer"
         expected = {item.strip().lower() for item in self._http_events_service_account_email.split(",") if item.strip()}
         if str(claims.get("email") or "").strip().lower() not in expected:
