@@ -128,6 +128,83 @@ async def test_notice_pinned_to_a_compression_ancestor_still_admits(monkeypatch,
         close_stores_under(authority.persistence.scope.profile_dir)
 
 
+@pytest.mark.asyncio
+async def test_notice_pinned_to_a_mid_turn_compression_child_admits_before_route_advances(monkeypatch, caplog):
+    """CF-132: during mid-turn compression the live agent already tags new watches with the child
+    session ID while the route entry still points to the parent until turn-end. Admitting the
+    notice without waiting for advance_compression_session avoids 60s admission_conflict loops."""
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    runner, authority, entry = await _gateway(monkeypatch)
+    try:
+        store = runner.session_store._persistence_for_key(entry.session_key)
+        parent = entry.session_id
+        child = parent + '-compressed-1'
+        grandchild = parent + '-compressed-2'
+        store.lineage.publish_compression_child(
+            parent, CompressionChild(session_id=child, source='discord', model='offline', model_config={},
+                                     system_prompt='offline'),
+            [NewMessage.from_live({'role': 'user', 'content': 'retained-1'})], require_compression_lease=False,
+        )
+        # Route intentionally stays on `parent` (mid-turn, before advance_compression_session).
+        pending = queue.Queue()
+        pending.put(_notice(entry, child))
+
+        with caplog.at_level(logging.WARNING, logger='gateway.run'):
+            await runner._drain_watch_notifications(pending)
+
+        assert pending.empty()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        admitted = _queued_admissions(authority, parent) + _queued_admissions(authority, child)
+        assert [row.status for row in admitted] == ['queued']
+
+        # Double mid-turn compression: S0 -> S1 -> S2 while route is still S0, notice pinned to S1.
+        store.lineage.publish_compression_child(
+            child, CompressionChild(session_id=grandchild, source='discord', model='offline', model_config={},
+                                    system_prompt='offline'),
+            [NewMessage.from_live({'role': 'user', 'content': 'retained-2'})], require_compression_lease=False,
+        )
+        from gateway.session_automation import _owned_by
+        assert _owned_by(store, child, parent) is True
+        assert _owned_by(store, grandchild, parent) is True
+        assert _owned_by(store, parent, child) is True
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_compression_lineage_still_refuses_explicit_fork_and_user_reset(monkeypatch):
+    """CF-132 negative polarity: explicit fork and /new user-boundary child must never share
+    compression lineage with the parent route."""
+    from gateway.session_automation import _owned_by
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    runner, authority, entry = await _gateway(monkeypatch)
+    try:
+        store = runner.session_store._persistence_for_key(entry.session_key)
+        parent = entry.session_id
+        fork_child = parent + '-fork'
+        store.sessions.create(NewSession(
+            session_id=fork_child, source='discord', model='offline',
+            model_config={'_fork_origin': parent}, parent_session_id=parent,
+        ))
+        assert _owned_by(store, fork_child, parent) is False
+        assert _owned_by(store, parent, fork_child) is False
+
+        # A compression child subsequently closed at a user boundary (/new) must also be refused.
+        comp_child = parent + '-compressed-closed'
+        store.lineage.publish_compression_child(
+            parent, CompressionChild(session_id=comp_child, source='discord', model='offline', model_config={},
+                                     system_prompt='offline'),
+            [NewMessage.from_live({'role': 'user', 'content': 'retained'})], require_compression_lease=False,
+        )
+        store.sessions.end(comp_child, 'new_session')
+        assert _owned_by(store, comp_child, parent) is False
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
 async def _foreign_pin(runner):
     """A live session of another chat: the authority refuses the notice, but nothing proves the pin
     gone (its owner may still appear, d6635ffe03b), so the refusal stays retryable."""

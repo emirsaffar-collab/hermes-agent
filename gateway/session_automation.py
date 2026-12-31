@@ -358,19 +358,44 @@ def _resolve_logical_owners(authority, first_session_id, second_session_id):
     return authority.logical_owner(first_session_id), authority.logical_owner(second_session_id)
 
 
+def _same_compression_lineage(store, candidate, current, current_tip=None):
+    """Whether ``candidate`` and ``current`` share a compression lineage (CF-132).
+
+    Covers both post-commit notices (``candidate`` compressed into ``current``) and mid-turn
+    compression splits where ``candidate`` is already the new compression child while the route
+    still points to its parent ``current`` until turn-end. ``lineage.tip`` follows only
+    ``end_reason == 'compression'`` edges and rejects ``/new`` resets and explicit forks.
+    """
+    if candidate == current:
+        return True
+    candidate_tip = store.lineage.tip(candidate)
+    if candidate_tip == current:
+        return True
+    tip = store.lineage.tip(current) if current_tip is None else current_tip
+    return candidate == tip or candidate_tip == tip
+
+
 def _owned_by(store, session_id, current):
     """Whether ``session_id``, or a (nested) delegate_task conversation it runs under, is the route's
-    live ``current`` session or compressed into it. The walk stops at the first such hop: a resumed
-    delegate run is the chat's own conversation, never the parent it was spawned from. As in the
-    completion pre-flight (``_lookup_completion_owner``), only ``model_config._delegate_from`` leads
-    out of an execution transcript: ``parent_session_id`` also records compression and branches.
-    Likewise a session closed at a user boundary (/new, a resume away) leads nowhere."""
+    live ``current`` session or shares a compression lineage with it. The walk stops at the first
+    such hop: a resumed delegate run is the chat's own conversation, never the parent it was
+    spawned from. As in the completion pre-flight (``_lookup_completion_owner``), only
+    ``model_config._delegate_from`` leads out of an execution transcript: ``parent_session_id``
+    also records compression and branches. Likewise a session closed at a user boundary (/new, a
+    resume away) leads nowhere."""
     from gateway.run import _USER_BOUNDARY_END_REASONS
     lineage = [session_id]
-    while lineage[-1] != current and store.lineage.tip(lineage[-1]) != current:
+    current_tip = None
+    while lineage[-1] != current:
         row = store.sessions.get(lineage[-1])
+        if row is not None and row.ended_at and row.end_reason in _USER_BOUNDARY_END_REASONS:
+            return False
+        if current_tip is None:
+            current_tip = store.lineage.tip(current)
+        if _same_compression_lineage(store, lineage[-1], current, current_tip):
+            break
         parent = store.sessions.get_model_config_value(lineage[-1], '_delegate_from')
-        if (row is not None and row.ended_at and row.end_reason in _USER_BOUNDARY_END_REASONS) or parent in (None, *lineage):
+        if parent in (None, *lineage):
             return False
         lineage.append(parent)
     return True
@@ -731,8 +756,8 @@ def check_local_automation(authority, ref, row, *, route=None):
             or descriptor['identity'] != row['request_id']):
         raise AuthorityRefusal('permission_denied')
     entry = route_entry(authority, route)
-    if (entry is None or entry.suspended or (entry.session_id != descriptor['target']
-            and authority_persistence(authority).lineage.tip(descriptor['target']) != entry.session_id)):
+    if (entry is None or entry.suspended or not _same_compression_lineage(
+            authority_persistence(authority), descriptor['target'], entry.session_id)):
         raise AuthorityRefusal('admission_conflict')
 
 
