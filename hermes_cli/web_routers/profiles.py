@@ -609,13 +609,78 @@ def _sidebar_singleflight_cache(
             return _conditional_list_response(request, payload)
         return _conditional_response_from_encoded(request, encoded_ref[0], encoded_ref[1])
 
+    def _lookup_cached_entry(*args, **kwargs) -> tuple[bool, Optional[_SingleflightCacheEntry]]:
+        if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+            return False, None
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        key = tuple(bound.arguments.items())
+        current_fp = fingerprint(bound.arguments) if fingerprint is not None else None
+        entry = _lookup_entry(key, current_fp)
+        if entry is not None:
+            return True, entry
+        return False, None
+
+    def _cache_lookup(*args, **kwargs):
+        hit, entry = _lookup_cached_entry(*args, **kwargs)
+        if not hit or entry is None:
+            return False, None
+        return True, copy.deepcopy(entry.payload)
+
+    def _response_cache_lookup(request: Request, *args, **kwargs):
+        hit, entry = _lookup_cached_entry(*args, **kwargs)
+        if not hit or entry is None:
+            return False, None
+        from hermes_cli.web_routers.sessions import (
+            _conditional_response_from_encoded,
+            _encode_conditional_list,
+        )
+
+        encoded_ref = _encoded(entry, _encode_conditional_list)
+        return True, _conditional_response_from_encoded(request, encoded_ref[0], encoded_ref[1])
+
+    @functools.wraps(func)
+    def _resolve_encoded(*args, **kwargs) -> tuple[Any, Optional[tuple[bytes, str]]]:
+        from hermes_cli.web_routers.sessions import _encode_conditional_list
+
+        payload, encoded_ref, _from_cache = _resolve(args, kwargs, encode_fn=_encode_conditional_list)
+        return payload, encoded_ref
+
     def _cache_clear() -> None:
         with cache_lock:
             cache.clear()
 
+    wrapped._cache_lookup = _cache_lookup  # type: ignore[attr-defined]
+    wrapped._response_cache_lookup = _response_cache_lookup  # type: ignore[attr-defined]
+    wrapped._resolve_encoded = _resolve_encoded  # type: ignore[attr-defined]
     wrapped._cache_clear = _cache_clear  # type: ignore[attr-defined]
     wrapped.response = response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
     return wrapped
+
+
+def _async_profile_read(func):
+    """Serve a sync multi-profile scan without blocking AnyIO's threadpool.
+
+    Warm TTL hits return directly on the asyncio event loop (0 worker threads)
+    while honoring live fingerprint invalidation. Cold bursts coalesce on the
+    loop via ``coalesced_read`` so at most one worker thread runs per route,
+    preventing sync locks from starving unrelated routes like ``/api/cron/jobs``
+    or ``/api/status`` when a profile DB errors or slows.
+    """
+    coalesced = coalesced_read(func, thread_runner=lambda f: run_in_threadpool(f))
+    cache_lookup = getattr(func, "_cache_lookup", None)
+
+    @functools.wraps(func)
+    async def endpoint(*args, **kwargs):
+        if cache_lookup is not None:
+            hit, value = cache_lookup(*args, **kwargs)
+            if hit:
+                return value
+        return await coalesced(*args, **kwargs)
+
+    endpoint.__signature__ = coalesced.__signature__  # type: ignore[attr-defined]
+    endpoint.__annotations__ = coalesced.__annotations__
+    return endpoint
 
 
 def _csv_list(value: Optional[str]) -> list[str]:
@@ -732,9 +797,16 @@ def _profiles_sessions_payload(
 
     # Source scoping (see /api/sessions): recents pass exclude_sources=cron, the cron-jobs
     # section source=cron — two independent lists so cron sessions can't starve recents.
+    # Hermes Mobile passes exclude_sources=kanban,tool,oneshot[,subagent] for its main chat
+    # list and filters cron client-side (whilst querying cron separately with source=cron);
+    # include cron here so high-frequency cron runs cannot starve mobile recents or scan 50k rows.
     source_filter = source or None
     sources_filter = _csv_list(sources) or None
     exclude_sources_filter = _csv_list(exclude_sources) or None
+    if (not source_filter and not sources_filter and exclude_sources_filter
+            and {"kanban", "tool", "oneshot"} <= set(exclude_sources_filter)
+            and "cron" not in exclude_sources_filter):
+        exclude_sources_filter = [*exclude_sources_filter, "cron"]
     filters = dict(
         source=source_filter, sources=sources_filter,
         exclude_sources=exclude_sources_filter, min_message_count=max(0, min_messages),
@@ -836,7 +908,9 @@ def _profiles_sessions_payload(
     }
 
 
-@sessions_router.get("/api/profiles/sessions")
+_coalesced_profiles_sessions = _async_profile_read(_profiles_sessions_payload._resolve_encoded)  # type: ignore[attr-defined]
+
+
 def get_profiles_sessions(
     request: Request,
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
@@ -871,6 +945,39 @@ def get_profiles_sessions(
     if request is None:
         return _profiles_sessions_payload(**kwargs)
     return _profiles_sessions_payload.response(request, **kwargs)
+
+
+@sessions_router.get("/api/profiles/sessions")
+@functools.wraps(get_profiles_sessions)
+async def _get_profiles_sessions_async(
+    request: Request,
+    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
+    search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
+    exclude_pinned: bool = False, include_internal: bool = False):
+    if archived not in ("exclude", "only", "include"):
+        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
+    if order not in ("created", "recent"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    kwargs = dict(
+        limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+        profile=profile, source=source, sources=sources, exclude_sources=exclude_sources,
+        full=full, search=_fold_case((search or "").strip()), active_before=active_before,
+        max_messages=max_messages, exclude_pinned=exclude_pinned, include_internal=include_internal,
+    )
+    hit, cached_response = _profiles_sessions_payload._response_cache_lookup(request, **kwargs)  # type: ignore[attr-defined]
+    if hit:
+        return cached_response
+    body, encoded_ref = await _coalesced_profiles_sessions(**kwargs)
+    from hermes_cli.web_routers.sessions import (
+        _conditional_list_response,
+        _conditional_response_from_encoded,
+    )
+
+    if encoded_ref is None:
+        return _conditional_list_response(request, body)
+    return _conditional_response_from_encoded(request, encoded_ref[0], encoded_ref[1])
 
 
 @_sidebar_singleflight_cache(fingerprint=_sidebar_sessions_fingerprint)
@@ -1042,7 +1149,9 @@ def _sidebar_sessions_payload(
     return body
 
 
-@sessions_router.get("/api/profiles/sessions/sidebar")
+_coalesced_sidebar_sessions = _async_profile_read(_sidebar_sessions_payload._resolve_encoded)  # type: ignore[attr-defined]
+
+
 def get_profiles_sessions_sidebar(
     request: Request = None,
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
@@ -1064,6 +1173,36 @@ def get_profiles_sessions_sidebar(
     if request is None:
         return _sidebar_sessions_payload(**kwargs)
     return _sidebar_sessions_payload.response(request, **kwargs)
+
+
+@sessions_router.get("/api/profiles/sessions/sidebar")
+@functools.wraps(get_profiles_sessions_sidebar)
+async def _get_profiles_sessions_sidebar_async(
+    request: Request = None,
+    recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
+    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None,
+    messaging_sources: str | None = None):
+    kwargs = dict(
+        recents_profile=recents_profile, recents_limit=recents_limit,
+        recents_exclude=recents_exclude, cron_limit=cron_limit,
+        messaging_limit=messaging_limit, messaging_exclude=messaging_exclude,
+        messaging_sources=messaging_sources,
+    )
+    if request is not None:
+        hit, cached_response = _sidebar_sessions_payload._response_cache_lookup(request, **kwargs)  # type: ignore[attr-defined]
+        if hit:
+            return cached_response
+    body, encoded_ref = await _coalesced_sidebar_sessions(**kwargs)
+    if request is None:
+        return body
+    from hermes_cli.web_routers.sessions import (
+        _conditional_list_response,
+        _conditional_response_from_encoded,
+    )
+
+    if encoded_ref is None:
+        return _conditional_list_response(request, body)
+    return _conditional_response_from_encoded(request, encoded_ref[0], encoded_ref[1])
 
 
 def _merge_by_id(into: dict[str, dict[str, Any]], entries: list[dict[str, Any]], child_key: str) -> None:
@@ -1179,7 +1318,9 @@ def _projects_tree_payload(preview_limit: int = 3, session_limit: int = 2000, pr
             "errors": errors}
 
 
-@sessions_router.get("/api/profiles/projects/tree")
+_coalesced_projects_tree = _async_profile_read(_projects_tree_payload._resolve_encoded)  # type: ignore[attr-defined]
+
+
 def get_profiles_projects_tree(
     preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
     request: Request = None):
@@ -1200,6 +1341,29 @@ def get_profiles_projects_tree(
     if request is None:
         return _projects_tree_payload(**kwargs)
     return _projects_tree_payload.response(request, **kwargs)
+
+
+@sessions_router.get("/api/profiles/projects/tree")
+@functools.wraps(get_profiles_projects_tree)
+async def _get_profiles_projects_tree_async(
+    preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
+    request: Request = None):
+    kwargs = dict(preview_limit=preview_limit, session_limit=session_limit, profile=profile)
+    if request is not None:
+        hit, cached_response = _projects_tree_payload._response_cache_lookup(request, **kwargs)  # type: ignore[attr-defined]
+        if hit:
+            return cached_response
+    body, encoded_ref = await _coalesced_projects_tree(**kwargs)
+    if request is None:
+        return body
+    from hermes_cli.web_routers.sessions import (
+        _conditional_list_response,
+        _conditional_response_from_encoded,
+    )
+
+    if encoded_ref is None:
+        return _conditional_list_response(request, body)
+    return _conditional_response_from_encoded(request, encoded_ref[0], encoded_ref[1])
 
 
 # `gh pr create` prints the PR url and nothing else, so a tool result whose whole output IS a
@@ -1772,5 +1936,5 @@ async def get_profile_desktop_overlay(name: str):
 
 if hasattr(_projects_tree_payload, '_cache_clear'):
     get_profiles_projects_tree._cache_clear = _projects_tree_payload._cache_clear  # type: ignore[attr-defined]
-if hasattr(_sessions_sidebar_payload, '_cache_clear'):
-    get_profiles_sessions_sidebar._cache_clear = _sessions_sidebar_payload._cache_clear  # type: ignore[attr-defined]
+if hasattr(_sidebar_sessions_payload, '_cache_clear'):
+    get_profiles_sessions_sidebar._cache_clear = _sidebar_sessions_payload._cache_clear  # type: ignore[attr-defined]
