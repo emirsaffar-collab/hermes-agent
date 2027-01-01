@@ -247,16 +247,6 @@ def _bump_consecutive(task_data: dict, key: tuple) -> int:
     return task_data["consecutive"]
 
 
-def _view_metadata_drifted(path: str, view: file_state.View) -> bool:
-    prefix = file_state.version_metadata_prefix(view.version)
-    if prefix is None:
-        return False
-    meta = _file_metadata(path)
-    if meta is None:
-        return True
-    return ":".join(str(x) for x in meta) != prefix
-
-
 def seed_file_dedup_from_messages(task_id: str | None, messages: list | None) -> None:
     """Re-seed ``dedup_generation_reads`` for unpruned ``read_file`` outputs that survived in *messages*."""
     if not task_id or not isinstance(messages, list):
@@ -372,7 +362,7 @@ def migrate_file_read_state(old_task_id: str | None, new_task_id: str | None) ->
             for k, v in list(_read_tracker.items()):
                 if v is old_data:
                     _read_tracker[k] = dst
-    file_state.get_ledger().migrate_task(old_tid, new_tid)
+    get_ledger().migrate_task(old_tid, new_tid)
 
 
 def reset_file_dedup(task_id: str | None = None, *, surviving_messages: list | None = None):
@@ -397,7 +387,6 @@ def reset_file_dedup(task_id: str | None = None, *, surviving_messages: list | N
                 task_data["dedup_hits"].clear()
             task_data.setdefault("dedup_generation_reads", set()).clear()
 
-    file_state.get_ledger().drop_views_matching(_view_metadata_drifted, task_id=task_id)
     if task_id is not None and surviving_messages:
         seed_file_dedup_from_messages(task_id, surviving_messages)
 

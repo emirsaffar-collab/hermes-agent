@@ -93,6 +93,8 @@ def harness(monkeypatch):
 
 
 def _run_round(agent, tcs, messages, ttr):
+    from agent.compaction.turn.preflight_flow import TurnCompactionGuard
+
     verdict = ttr.run_tool_round(
         agent,
         assistant_message=SimpleNamespace(tool_calls=list(tcs)),
@@ -111,7 +113,8 @@ def _run_round(agent, tcs, messages, ttr):
         _turn_exit_reason="unknown",
         truncated_tool_call_retries=0,
         current_turn_user_idx=0,
-        )
+        turn_compaction_guard=TurnCompactionGuard(),
+    )
     return verdict
 
 

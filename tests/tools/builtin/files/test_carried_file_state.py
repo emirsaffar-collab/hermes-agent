@@ -68,7 +68,7 @@ def test_persist_disabled_fork_cleans_up_without_polluting_parent(tmp_path):
         _persist_disabled=True,
         verbose_logging=False,
     )
-    with patch("run_agent.cleanup_vm"), patch("run_agent.cleanup_browser"):
+    with patch("agent.chat_completion_helpers.cleanup_vm"), patch("agent.chat_completion_helpers.cleanup_browser"):
         cleanup_task_resources(fork, "fork_uuid_1")
 
     assert file_state.known_reads("fork_uuid_1") == []

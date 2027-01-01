@@ -115,11 +115,15 @@ def _teardown_env(env: Any, task_id: str, *, force_remove: Optional[bool] = None
     _settle_env_processes(env)
 
 
-def _clear_file_ops_cache(task_id: str, *, keep_write_baselines: bool = False) -> None:
+def _clear_file_ops_cache(task_id: str, *, keep_write_baselines: bool = True) -> None:
     """Invalidate the file_ops cache entry so ShellFileOperations can't reference a dead sandbox."""
     try:
-        from tools.builtin.files.tool import invalidate_file_ops_env_cache
-        invalidate_file_ops_env_cache(task_id, keep_write_baselines=keep_write_baselines)
+        if keep_write_baselines:
+            from tools.builtin.files.tool import invalidate_file_ops_env_cache
+            invalidate_file_ops_env_cache(task_id)
+        else:
+            from tools.builtin.files.tool import clear_file_ops_cache
+            clear_file_ops_cache(task_id, keep_write_baselines=False)
     except ImportError:
         pass
 
