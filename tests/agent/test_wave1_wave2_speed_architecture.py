@@ -16,17 +16,36 @@ from hermes_cli.plugins import PluginManager
 
 
 def test_cron_bulkhead_lane_classification_and_pool_isolation(tmp_path, monkeypatch):
-    """Interactive chat jobs run in their own bulkhead pool even when background pool is saturated."""
+    """Interactive chat and fast_script (no_agent) jobs stay isolated even when background_other is saturated."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_CRON_BULKHEAD", raising=False)
     assert sched._job_bulkhead_lane({"id": "c247fast0001", "name": "chat247-owner-fast"}) == "interactive_chat"
     assert sched._job_bulkhead_lane({"id": "evelina1", "name": "evelina-responder"}) == "interactive_chat"
+    assert sched._job_bulkhead_lane({"id": "scr1", "name": "bi-daily-sync", "no_agent": True}) == "fast_script"
     assert sched._job_bulkhead_lane({"id": "audit1", "name": "atlas-daily-audit"}) == "background_other"
+    assert sched._job_bulkhead_lane({"id": "audit2", "name": "atlas-daily-audit", "no_agent": False}) == "background_other"
     assert sched._job_bulkhead_lane({"id": "x1", "name": "custom", "lane": "interactive_chat"}) == "interactive_chat"
+    assert sched._job_bulkhead_lane({"id": "x2", "name": "custom", "lane": "fast_script"}) == "fast_script"
+    assert sched._job_bulkhead_lane({"id": "x3", "name": "custom", "no_agent": True, "lane": "background_other"}) == "background_other"
+
+    # Worker partition invariants across small and production sizes
+    assert sched._bulkhead_lane_workers(None, "fast_script") is None
+    assert sched._bulkhead_lane_workers(1, "fast_script") == 1
+    assert sched._bulkhead_lane_workers(2, "fast_script") == 1
+    for total in (3, 4, 6, 10, 12, 20):
+        c = sched._bulkhead_lane_workers(total, "interactive_chat")
+        s = sched._bulkhead_lane_workers(total, "fast_script")
+        b = sched._bulkhead_lane_workers(total, "background_other")
+        assert c >= 1 and s >= 1 and b >= 1
+        assert c + s + b == total
+    assert sched._bulkhead_lane_workers(20, "interactive_chat") == 8
+    assert sched._bulkhead_lane_workers(20, "fast_script") == 6
+    assert sched._bulkhead_lane_workers(20, "background_other") == 6
 
     bg_pool = sched._get_bulkhead_pool(2, "background_other")
+    script_pool = sched._get_bulkhead_pool(2, "fast_script")
     chat_pool = sched._get_bulkhead_pool(2, "interactive_chat")
-    assert bg_pool is not chat_pool
+    assert len({id(bg_pool), id(script_pool), id(chat_pool)}) == 3
 
     release_bg = threading.Event()
     bg_started = threading.Event()
@@ -41,16 +60,74 @@ def test_cron_bulkhead_lane_classification_and_pool_isolation(tmp_path, monkeypa
         bg_fut = bg_pool.submit(_blocking_bg)
         assert bg_started.wait(timeout=2.0)
 
-        # Even with background_other 100% saturated (1/1 worker blocked), interactive_chat runs immediately
+        # Even with background_other 100% saturated (1/1 worker blocked), interactive_chat and fast_script run immediately
         t0 = time.monotonic()
         chat_fut = chat_pool.submit(lambda: "chat_fast")
+        script_fut = script_pool.submit(lambda: "script_fast")
         assert chat_fut.result(timeout=1.0) == "chat_fast"
+        assert script_fut.result(timeout=1.0) == "script_fast"
         assert (time.monotonic() - t0) < 0.5
     finally:
         release_bg.set()
         if bg_fut is not None:
             bg_fut.result(timeout=2.0)
         sched.discard_parallel_pools([sched.hermes_home_key(tmp_path)])
+
+
+def test_cron_tick_bulkhead_routes_due_jobs_into_three_isolated_lanes(tmp_path, monkeypatch):
+    """End-to-end tick() routes chat, no_agent script, and background agent jobs in lane priority order."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_CRON_BULKHEAD", raising=False)
+    monkeypatch.setattr(sched, "_resolve_max_parallel_workers", lambda: 6)
+
+    seen: list[tuple[str, str]] = []
+
+    class _FakePool:
+        def __init__(self, lane_name: str):
+            self.lane_name = lane_name
+
+        def submit(self, fn, *args, **kwargs):
+            from concurrent.futures import Future
+            fut: Future = Future()
+            try:
+                fut.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                fut.set_exception(exc)
+            return fut
+
+    def _fake_get_bulkhead_pool(max_workers: int, lane: str):
+        assert max_workers == 6
+        return _FakePool(lane)
+
+    def _fake_submit_with_guard(job, pool, fn):
+        seen.append((job["id"], pool.lane_name))
+        return pool.submit(fn, job)
+
+    due = [
+        {"id": "bg1", "name": "nightly-audit", "schedule": {"kind": "every", "minutes": 60}},
+        {"id": "scr1", "name": "bi-sync", "no_agent": True, "schedule": {"kind": "every", "minutes": 5}},
+        {"id": "chat1", "name": "chat247-ping", "schedule": {"kind": "every", "minutes": 3}},
+    ]
+    monkeypatch.setattr(sched, "get_due_jobs", lambda: list(due))
+    monkeypatch.setattr(sched, "advance_next_runs", lambda _ids: None)
+    monkeypatch.setattr(sched, "_sweep_stale_inflight_for_tick", lambda _jobs: None)
+    monkeypatch.setattr(sched, "_maybe_run_worktree_maintenance", lambda: None)
+    monkeypatch.setattr(sched, "_sweep_mcp_orphans", lambda: None)
+    monkeypatch.setattr(sched, "_should_yield_tick_to_fresh_gateway", lambda: None)
+    monkeypatch.setattr(sched, "_get_bulkhead_pool", _fake_get_bulkhead_pool)
+    monkeypatch.setattr(sched, "_submit_with_guard", _fake_submit_with_guard)
+    monkeypatch.setattr(sched, "_process_due_job", lambda job, adapters, loop, verbose: True)
+    monkeypatch.setattr("cron.scheduler_tick._pre_dispatch_housekeeping", lambda _s, _h: None)
+    monkeypatch.setattr("cron.scheduler_gateway_gate.refuse_agent_jobs_without_gateway", lambda jobs, transitioning_only=True: jobs)
+    monkeypatch.setattr("cron.store_health.dispatch_blocked", lambda _jobs: False)
+
+    ran = sched.tick(verbose=False, sync=True)
+    assert ran == 3
+    assert seen == [
+        ("chat1", "interactive_chat"),
+        ("scr1", "fast_script"),
+        ("bg1", "background_other"),
+    ]
 
 
 def test_fast_accept_marker_and_persona_guards_polarity():

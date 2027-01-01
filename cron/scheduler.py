@@ -617,17 +617,19 @@ _DEFAULT_INTERACTIVE_CHAT_PREFIXES: tuple[str, ...] = (
 
 
 def _cron_bulkhead_enabled() -> bool:
-    """Two-pool scheduler bulkhead isolation (interactive_chat vs background_other).
+    """Three-pool scheduler bulkhead isolation (interactive_chat, fast_script, background_other).
     Disable via HERMES_CRON_BULKHEAD=0 to revert to a single shared pool."""
     raw = cron_env_setting("HERMES_CRON_BULKHEAD").strip().lower()
     return raw not in ("0", "false", "off", "no")
 
 
 def _job_bulkhead_lane(job: dict) -> str:
-    """Classify a cron job into 'interactive_chat' or 'background_other' bulkhead lane."""
+    """Classify a cron job into 'interactive_chat', 'fast_script', or 'background_other'."""
     explicit = str(job.get("lane") or "").strip().lower()
     if explicit in ("interactive_chat", "chat", "fast", "fast_lane"):
         return "interactive_chat"
+    if explicit in ("fast_script", "script", "no_agent"):
+        return "fast_script"
     if explicit in ("background", "background_other", "batch"):
         return "background_other"
     raw_pat = cron_env_setting("HERMES_CRON_BULKHEAD_CHAT_PATTERNS").strip()
@@ -639,18 +641,26 @@ def _job_bulkhead_lane(job: dict) -> str:
     for pfx in prefixes:
         if name.startswith(pfx) or jid.startswith(pfx) or (pfx in name):
             return "interactive_chat"
+    if bool(job.get("no_agent")):
+        return "fast_script"
     return "background_other"
 
 
 def _bulkhead_lane_workers(max_workers: Optional[int], lane: str) -> Optional[int]:
-    """Partition total max_workers across the two isolated bulkhead pools."""
+    """Partition total max_workers across the three isolated bulkhead pools."""
     if max_workers is None:
         return None
-    if max_workers <= 1:
+    if max_workers <= 2:
         return 1
-    chat_workers = max(1, max_workers // 2)
-    bg_workers = max(1, max_workers - chat_workers)
-    return chat_workers if lane == "interactive_chat" else bg_workers
+    chat_workers = max(1, (max_workers * 2) // 5)
+    remaining = max(2, max_workers - chat_workers)
+    script_workers = max(1, remaining // 2)
+    bg_workers = max(1, remaining - script_workers)
+    if lane == "interactive_chat":
+        return chat_workers
+    if lane == "fast_script":
+        return script_workers
+    return bg_workers
 
 
 def _inflight_key(job_id: str, home: Optional[Path | str] = None) -> tuple:

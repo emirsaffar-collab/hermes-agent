@@ -194,8 +194,8 @@ def _tick_admitted(
         # re-arms next_run_at on completion, so no catch-up queue is needed.
         _results: list = []
         _all_futures: list = []
-        # Bulkhead isolation: split interactive_chat vs background_other into separate pools
-        # when max_workers != 1 (serial mode) and _get_parallel_pool is not monkeypatched by tests.
+        # Bulkhead isolation: split interactive_chat, fast_script, and background_other into
+        # separate pools when max_workers != 1 (serial mode) and _get_parallel_pool is not monkeypatched.
         _orig_get_pool = getattr(_sched, "_get_parallel_pool", None)
         _use_bulkhead = (
             _max_workers != 1
@@ -204,10 +204,15 @@ def _tick_admitted(
             and getattr(_orig_get_pool, "__name__", "") == "_get_parallel_pool"
         )
         if _use_bulkhead:
-            # Dispatch interactive_chat jobs first so they never wait behind background jobs.
+            # Dispatch interactive_chat first, then fast_script (no_agent), then background_other.
+            _lane_priority = {
+                "interactive_chat": 0,
+                "fast_script": 1,
+                "background_other": 2,
+            }
             _ordered_jobs = sorted(
                 due_jobs,
-                key=lambda j: 0 if _sched._job_bulkhead_lane(j) == "interactive_chat" else 1,
+                key=lambda j: _lane_priority.get(_sched._job_bulkhead_lane(j), 2),
             )
             for job in _ordered_jobs:
                 lane = _sched._job_bulkhead_lane(job)
