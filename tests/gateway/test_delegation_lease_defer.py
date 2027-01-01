@@ -83,7 +83,7 @@ def test_lease_fence_wake_maps_to_defer_settlement(runner, monkeypatch):
     async def inject(synth_text, evt, *, raise_not_accepted=False):
         raise WakeNotAccepted("session turn lease holds 's1'; delivery deferred")
 
-    async def preflight(evt):
+    async def preflight(evt, claim=None):
         return SimpleNamespace(
             proceed=True, early_result=None, delegation_id="deleg_x", claim_id="claim_x",
             owner_session_id=None, proven_session_id=None, defer=False,

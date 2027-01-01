@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any, Optional
 from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.prompt_refs import PROMPT_UNREFERENCED_SQL
 
 
 logger = logging.getLogger("hermes_state")
@@ -121,6 +122,8 @@ def _delete_unreferenced_system_prompts(
     conn: sqlite3.Connection,
     candidate_hashes: Optional[Any] = None,
 ) -> None:
+    """Drop every stored prompt or tools pin no session names: the sweep of the delete and prune paths. The inner
+    SELECT asks for hashes only, so it walks the key index and never the pages that hold the prompt texts."""
     if candidate_hashes is not None:
         candidates = list(dict.fromkeys(h for h in candidate_hashes if isinstance(h, str) and h))
         if not candidates:
@@ -133,11 +136,8 @@ def _delete_unreferenced_system_prompts(
             candidates,
         )
         return
-    conn.execute(
-        "DELETE FROM system_prompts WHERE NOT EXISTS ("
-        "SELECT 1 FROM sessions WHERE sessions.system_prompt_hash = system_prompts.hash) AND NOT EXISTS ("
-        "SELECT 1 FROM sessions WHERE sessions.tool_names = system_prompts.hash)"
-    )
+    conn.execute("DELETE FROM system_prompts WHERE hash IN "
+                 f"(SELECT p.hash FROM system_prompts p WHERE {PROMPT_UNREFERENCED_SQL})")
 
 
 def row_dict(row) -> dict[str, Any]:

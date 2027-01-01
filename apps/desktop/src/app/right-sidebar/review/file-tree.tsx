@@ -18,7 +18,9 @@ import type { HermesReviewFile } from '@/global'
 import { useI18n } from '@/i18n'
 import { isDesktopFsRemoteMode } from '@/lib/desktop-fs'
 import { displayPath } from '@/lib/display-path'
-import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
+import { isExcludedPath } from '@/lib/excluded-paths'
+import { localPreviewTarget, normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
+import { pickRevealLabel } from '@/lib/reveal-label'
 import { cn } from '@/lib/utils'
 import {
   $renamingPath,
@@ -32,10 +34,14 @@ import { $sidebarWorkspaceNodeOpen, revealFileInTree, toggleWorkspaceNodeCollaps
 import { notifyError } from '@/store/notifications'
 import { openPreview } from '@/store/preview'
 import {
+  $reviewFallbackMode,
   $reviewFiles,
+  $reviewIsRepo,
   $reviewLoading,
   $reviewOpen,
+  $reviewScope,
   $reviewScopeCwd,
+  $reviewScopeTarget,
   $reviewSelectedPath,
   $reviewTreeMode,
   requestRevert,
@@ -45,9 +51,8 @@ import {
   unstageReviewFile
 } from '@/store/review'
 import { $reviewComments, normalizeRepoKey } from '@/store/review-comments'
-import { $currentCwd } from '@/store/session'
-
-import { pickRevealLabel } from '../file-actions'
+import { $currentCwd, $selectedStoredSessionId } from '@/store/session'
+import { isSessionRemote } from '@/store/session-states'
 
 import {
   buildReviewFlatList,
@@ -122,9 +127,18 @@ export function ReviewFileTree() {
   // which is a single top-level node but must still take the virtualized path.
   const heavy = useMemo(() => countAllNodes(tree) > HEAVY_LIST_CAP, [tree])
 
-  // Visible rows for the virtualized path. Heavy trees start fully collapsed
-  // (folders default closed) so even the first mount is a handful of rows; the
-  // user expands a folder to reveal its children, still virtualized.
+  // Dependency and build folders start folded: Revert all and Commit act on
+  // them, so they must be listed, but one row each is enough. In a heavy tree the
+  // other folders start open only while that is still a short list.
+  const startsOpen = useMemo(() => {
+    const isOwn = (id: string) => !isExcludedPath(id)
+
+    return flattenReviewRows(tree, isOwn).length > HEAVY_LIST_CAP ? () => false : isOwn
+  }, [tree])
+
+  // Visible rows for the virtualized path. The first mount is a handful of rows
+  // (see `startsOpen`); the user expands a folder to reveal its children, still
+  // virtualized.
   const nodeOpen = useStore($sidebarWorkspaceNodeOpen)
 
   const rows = useMemo(() => {
@@ -132,8 +146,8 @@ export function ReviewFileTree() {
       return []
     }
 
-    return flattenReviewRows(tree, id => nodeOpen[`review:${id}`] ?? false)
-  }, [heavy, nodeOpen, tree])
+    return flattenReviewRows(tree, id => nodeOpen[`review:${id}`] ?? startsOpen(id))
+  }, [heavy, nodeOpen, startsOpen, tree])
 
   const scrollerRef = useRef<HTMLDivElement | null>(null)
 
@@ -170,7 +184,7 @@ export function ReviewFileTree() {
       ref={scrollerRef}
     >
       {heavy ? (
-        <VirtualizedReviewList rows={rows} scrollRef={scrollerRef} />
+        <VirtualizedReviewList rows={rows} scrollRef={scrollerRef} startsOpen={startsOpen} />
       ) : (
         <ReviewNodeList animate={animate} depth={0} nodes={tree} />
       )}
@@ -191,7 +205,7 @@ function ReviewNodeList({ animate, depth, nodes }: { animate: boolean; depth: nu
           transition={animate ? ROW_TRANSITION : ROW_INSTANT}
         >
           {node.isDir ? (
-            <ReviewDirRow animate={animate} depth={depth} node={node} />
+            <ReviewDirRow animate={animate} defaultOpen={!isExcludedPath(node.id)} depth={depth} node={node} />
           ) : (
             <ReviewFileRow depth={depth} node={node} />
           )}
@@ -209,10 +223,12 @@ function ReviewNodeList({ animate, depth, nodes }: { animate: boolean; depth: nu
 // the flattened row list, not inline — so expanding one just grows the list.
 function VirtualizedReviewList({
   rows,
-  scrollRef
+  scrollRef,
+  startsOpen
 }: {
   rows: ReviewFlatRow[]
   scrollRef: RefObject<HTMLDivElement | null>
+  startsOpen: (id: string) => boolean
 }) {
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -250,7 +266,13 @@ function VirtualizedReviewList({
             }}
           >
             {row.node.isDir ? (
-              <ReviewDirRow animate={false} defaultOpen={false} depth={row.depth} leaf node={row.node} />
+              <ReviewDirRow
+                animate={false}
+                defaultOpen={startsOpen(row.node.id)}
+                depth={row.depth}
+                leaf
+                node={row.node}
+              />
             ) : (
               <ReviewFileRow depth={row.depth} node={row.node} />
             )}
@@ -272,13 +294,13 @@ function rowStyle(depth: number): CSSProperties {
 
 function ReviewDirRow({
   animate,
-  defaultOpen = true,
+  defaultOpen,
   depth,
   leaf = false,
   node
 }: {
   animate: boolean
-  defaultOpen?: boolean
+  defaultOpen: boolean
   depth: number
   /** Virtualized rows render their children from the flattened row list, not inline. */
   leaf?: boolean
@@ -324,6 +346,10 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
   // active session's cwd (subscribing to both keeps the row live either way).
   const scopeCwd = useStore($reviewScopeCwd)
   const activeCwd = useStore($currentCwd)
+  const scope = useStore($reviewScope)
+  const isRepo = useStore($reviewIsRepo)
+  const fallbackMode = useStore($reviewFallbackMode)
+  const canMutate = isRepo && !fallbackMode && scope === 'uncommitted'
   const cwd = scopeCwd?.trim() || activeCwd
   const repoKey = normalizeRepoKey(cwd)
 
@@ -366,10 +392,14 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
   const openInPreview = () => {
     void (async () => {
       try {
-        const preview = await normalizeOrLocalPreviewTarget(dragPath)
+        const target = $reviewScopeTarget.get()
+        const sessionId = target.startsWith('tile:') ? target.slice('tile:'.length) : $selectedStoredSessionId.get()
+        const preview = isSessionRemote(sessionId)
+          ? localPreviewTarget(dragPath)
+          : await normalizeOrLocalPreviewTarget(dragPath, undefined, { sessionId })
 
         if (preview) {
-          openPreview(preview)
+          openPreview(preview, sessionId)
         }
       } catch (error) {
         notifyError(error, t.rightSidebar.previewUnavailable)
@@ -388,6 +418,7 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
 
   return (
     <ReviewFileContextMenu
+      canMutate={canMutate}
       cwd={cwd}
       dragPath={dragPath}
       file={file}
@@ -428,36 +459,38 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
           )}
         </span>
 
-        <span className="hidden shrink-0 items-center gap-0.5 group-hover/review-row:flex">
-          <Tip label={file.staged ? c.unstage : c.stage}>
-            <Button
-              aria-label={file.staged ? c.unstage : c.stage}
-              className="size-4 rounded text-muted-foreground/70 hover:text-foreground"
-              onClick={event => {
-                event.stopPropagation()
-                void (file.staged ? unstageReviewFile(file.path) : stageReviewFile(file.path))
-              }}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name={file.staged ? 'remove' : 'add'} size="0.7rem" />
-            </Button>
-          </Tip>
-          <Tip label={c.revert}>
-            <Button
-              aria-label={c.revert}
-              className="size-4 rounded text-muted-foreground/70 hover:text-(--ui-red)"
-              onClick={event => {
-                event.stopPropagation()
-                requestRevert(file.path)
-              }}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name="discard" size="0.7rem" />
-            </Button>
-          </Tip>
-        </span>
+        {canMutate && (
+          <span className="hidden shrink-0 items-center gap-0.5 group-hover/review-row:flex">
+            <Tip label={file.staged ? c.unstage : c.stage}>
+              <Button
+                aria-label={file.staged ? c.unstage : c.stage}
+                className="size-4 rounded text-muted-foreground/70 hover:text-foreground"
+                onClick={event => {
+                  event.stopPropagation()
+                  void (file.staged ? unstageReviewFile(file.path) : stageReviewFile(file.path))
+                }}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name={file.staged ? 'remove' : 'add'} size="0.7rem" />
+              </Button>
+            </Tip>
+            <Tip label={c.revert}>
+              <Button
+                aria-label={c.revert}
+                className="size-4 rounded text-muted-foreground/70 hover:text-(--ui-red)"
+                onClick={event => {
+                  event.stopPropagation()
+                  requestRevert(file.path)
+                }}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name="discard" size="0.7rem" />
+              </Button>
+            </Tip>
+          </span>
+        )}
 
         {fileCommentCount > 0 && (
           <span
@@ -470,10 +503,10 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
         )}
         <DiffCount
           added={node.added}
-          className="text-[0.64rem] leading-4 group-hover/review-row:hidden"
+          className={cn('text-[0.64rem] leading-4', canMutate && 'group-hover/review-row:hidden')}
           removed={node.removed}
         />
-        {file.staged && (
+        {canMutate && file.staged && (
           <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--ui-green)/70" title={c.staged} />
         )}
       </div>
@@ -486,6 +519,7 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
 // rename or delete here — those belong to the file browser; this tree just
 // reflects the working-tree state.
 function ReviewFileContextMenu({
+  canMutate,
   children,
   cwd,
   dragPath,
@@ -493,6 +527,7 @@ function ReviewFileContextMenu({
   onOpenChanges,
   onOpenFile
 }: {
+  canMutate: boolean
   children: ReactNode
   cwd: null | string
   dragPath: string
@@ -511,19 +546,23 @@ function ReviewFileContextMenu({
       <ContextMenuContent>
         <ContextMenuItem onSelect={onOpenChanges}>{c.openChanges}</ContextMenuItem>
         <ContextMenuItem onSelect={onOpenFile}>{c.openFile}</ContextMenuItem>
-        <ContextMenuSeparator />
-        <ContextMenuItem
-          onSelect={() =>
-            void (file.staged ? unstageReviewFile(file.path) : stageReviewFile(file.path)).catch(err =>
-              notifyError(err, file.staged ? c.unstage : c.stage)
-            )
-          }
-        >
-          {file.staged ? c.unstage : c.stage}
-        </ContextMenuItem>
-        <ContextMenuItem onSelect={() => requestRevert(file.path)} variant="destructive">
-          {c.revert}
-        </ContextMenuItem>
+        {canMutate && (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuItem
+              onSelect={() =>
+                void (file.staged ? unstageReviewFile(file.path) : stageReviewFile(file.path)).catch(err =>
+                  notifyError(err, file.staged ? c.unstage : c.stage)
+                )
+              }
+            >
+              {file.staged ? c.unstage : c.stage}
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={() => requestRevert(file.path)} variant="destructive">
+              {c.revert}
+            </ContextMenuItem>
+          </>
+        )}
         <ContextMenuSeparator />
         <ContextMenuItem onSelect={() => revealFileInTree(dragPath)}>{m.revealInSidebar}</ContextMenuItem>
         {localFs && (

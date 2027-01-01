@@ -1,5 +1,5 @@
-"""skill_view repeat-view dedup registry: per-task cache of (resolved skill name, file_path) ->
-digest of the skill_view result served. A repeat view whose result is byte-identical returns a short
+"""skill_view repeat-view dedup registry: per-task cache of skill bodies and resolved linked files.
+A repeat with identical content and metadata (except echoed linked-file arguments) returns a short
 stub — the earlier tool result already carries the content verbatim. Content digests need no file
 timestamps, so a same-size rewrite in one coarse mtime tick (or on a host whose clock disagrees with
 the filesystem's) is never mistaken for "unchanged". Cleared via ``reset_skill_view_dedup()`` on
@@ -13,9 +13,23 @@ result keeps it.
 import hashlib
 import json
 import threading
+from pathlib import Path
+from typing import NamedTuple
+
+from tools.skills_tool_plugin import _LinkedFileResult
+
+
+class _View(NamedTuple):
+    comparison: str
+    call_id: str
+    length: int
+    delivered: str
+    requested: tuple[str, str]
+    link: Path | None
+
 
 _existing_skill_tracker = globals().get("_skill_view_tracker")
-_skill_view_tracker: dict[str, dict[tuple, tuple[str, str, int]]] = (
+_skill_view_tracker: dict[str, dict[tuple, _View]] = (
     _existing_skill_tracker if isinstance(_existing_skill_tracker, dict) else {}
 )
 _existing_skill_epoch_history = globals().get("_skill_view_epoch_history")
@@ -24,8 +38,6 @@ _skill_view_epoch_history: dict[str, dict[tuple, tuple[str, int, str]]] = (
 )
 _skill_view_tracker_lock = globals().get("_skill_view_tracker_lock") or threading.Lock()
 _SKILL_VIEW_DEDUP_CAP = 200
-import os as _os_svd
-_SKILL_VIEW_CROSS_EPOCH_FULL_LOAD_LIMIT = int(_os_svd.environ.get("HERMES_SKILL_VIEW_CROSS_EPOCH_LIMIT", "2") or 2)
 
 _SKILL_VIEW_DEDUP_MESSAGE = (
     "Skill content unchanged since it was loaded earlier in this "
@@ -34,54 +46,12 @@ _SKILL_VIEW_DEDUP_MESSAGE = (
     "returns the full content again.)")
 
 
-def _build_cross_epoch_skill_digest(payload: dict, resolved: str, file_path: str, epoch_loads: int) -> str:
-    """Build a compact (~1.5 KB) structural digest of a skill after it has already been
-    loaded in full at least ``_SKILL_VIEW_CROSS_EPOCH_FULL_LOAD_LIMIT`` times across compaction epochs."""
-    raw_content = str(payload.get("content") or "")
-    headings: list[str] = []
-    key_lines: list[str] = []
-    for line in raw_content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            headings.append(stripped[:120])
-        elif any(tok in stripped for tok in ("`", "python", "pytest", "gcloud", "roq", "SKILL.md", "references/")) and len(key_lines) < 12:
-            key_lines.append(stripped[:140])
-    summary_lines = []
-    if headings:
-        summary_lines.append("Headings: " + " | ".join(headings[:20]))
-    if key_lines:
-        summary_lines.append("Key commands/anchors:\n" + "\n".join(f"- {kl}" for kl in key_lines))
-    else:
-        summary_lines.append(raw_content[:1200])
-    digest_body = "\n\n".join(summary_lines)[:1600]
-    return json.dumps(
-        {
-            "success": True,
-            "status": "cross_epoch_digest",
-            "name": resolved,
-            "file": file_path or "SKILL.md",
-            "dedup": True,
-            "content_returned": False,
-            "epoch_load_count": epoch_loads,
-            "linked_files": payload.get("linked_files") or {},
-            "description": payload.get("description") or "",
-            "content_digest": digest_body,
-            "message": (
-                f"Skill '{resolved}' ({file_path or 'SKILL.md'}) is unchanged and has already been loaded "
-                f"in full {epoch_loads - 1} times across compaction epochs in this session. Returning "
-                "compact structural digest to preserve context window and KV-cache."
-            ),
-        },
-        ensure_ascii=False,
-    )
-
-
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def dedup_skill_view(task_id, name, file_path, payload: dict, result: str) -> str | None:
-    """The "unchanged" stub when this task was already served exactly ``result`` for this skill
+    """The "unchanged" stub when this task was already served this revision of the skill
     file; otherwise record ``result``'s digest and return None (serve the full result)."""
     # Never dedup setup-needed views: readiness depends on config/env state that
     # changes without the file changing; the model must see the refreshed status.
@@ -90,35 +60,39 @@ def dedup_skill_view(task_id, name, file_path, payload: dict, result: str) -> st
         return None
     from approval.context import _approval_tool_call_id
 
-    tid = str(task_id)
     resolved = str(payload.get("name") or name)
     key = (resolved, file_path or "")
-    digest = _digest(result)
+    link = None
+    digest = comparison = _digest(result)
+    if isinstance(result, _LinkedFileResult):
+        # Name and file echo the request, not the revision. Retain the exact
+        # wire digest separately so replacement detection still sees previews.
+        key = result.source
+        link = result.source[0] / file_path  # lexical path: normalize ./ and // without following the link
+        revision = {k: v for k, v in payload.items() if k not in ("name", "file", "file_type")}
+        comparison = _digest(json.dumps(revision, ensure_ascii=False))
     with _skill_view_tracker_lock:
-        cache = _skill_view_tracker.setdefault(tid, {})
-        if (entry := cache.get(key)) and entry[0] == digest:
-            return json.dumps({
+        cache = _skill_view_tracker.setdefault(str(task_id), {})
+        if isinstance(result, _LinkedFileResult):
+            # Once a link changes destinations its former full view is no
+            # longer a reliable reference, even if the link later points back.
+            for previous, view in list(cache.items()):
+                if previous != key and (view.link == link or view.requested == (resolved, file_path)):
+                    del cache[previous]
+        if (entry := cache.get(key)) and entry.comparison == comparison:
+            message = _SKILL_VIEW_DEDUP_MESSAGE
+            if entry.requested != (resolved, file_path or ""):
+                message += f" Earlier view: {entry.requested[0]} / {entry.requested[1]}"
+            stub = json.dumps({
                 "success": True, "status": "unchanged", "name": resolved,
                 "file": file_path or "SKILL.md", "dedup": True, "content_returned": False,
-                "message": _SKILL_VIEW_DEDUP_MESSAGE}, ensure_ascii=False)
-        epoch_map = _skill_view_epoch_history.setdefault(tid, {})
-        prev_epoch = epoch_map.get(key)
-        if prev_epoch is not None and prev_epoch[0] == digest:
-            full_loads = prev_epoch[1] + 1
-        else:
-            full_loads = 1
+                "message": message}, ensure_ascii=False)
+            if entry.requested == (resolved, file_path or "") or len(stub) < len(result):
+                return stub
         cache.pop(key, None)  # re-insert at the end: FIFO eviction keeps the recently served
-        cache[key] = (digest, _approval_tool_call_id.get(), len(result))
+        cache[key] = _View(comparison, _approval_tool_call_id.get(), len(result), digest, (resolved, file_path or ""), link)
         while len(cache) > _SKILL_VIEW_DEDUP_CAP:  # FIFO eviction
             del cache[next(iter(cache))]
-        if full_loads > _SKILL_VIEW_CROSS_EPOCH_FULL_LOAD_LIMIT:
-            compact_json = _build_cross_epoch_skill_digest(payload, resolved, file_path or "", full_loads)
-            epoch_map[key] = (digest, full_loads, compact_json)
-            return compact_json
-        epoch_map.pop(key, None)
-        epoch_map[key] = (digest, full_loads, "")
-        while len(epoch_map) > _SKILL_VIEW_DEDUP_CAP:
-            del epoch_map[next(iter(epoch_map))]
     return None
 
 
@@ -130,11 +104,11 @@ def release_replaced_skill_view(task_id, tool_call_id, delivered) -> None:
         return
     with _skill_view_tracker_lock:
         cache = _skill_view_tracker.get(str(task_id)) or {}
-        key = next((key for key, (_, call_id, _) in cache.items() if call_id == tool_call_id), None)
+        key = next((key for key, entry in cache.items() if entry.call_id == tool_call_id), None)
         if key is None:
             return
-        digest, _, length = cache[key]
-        if not isinstance(delivered, str) or _digest(delivered[:length]) != digest:
+        entry = cache[key]
+        if not isinstance(delivered, str) or _digest(delivered[:entry.length]) != entry.delivered:
             del cache[key]
 
 
@@ -145,37 +119,13 @@ def release_replaced_skill_views(task_id, batch: list[dict], contents_before: li
             release_replaced_skill_view(task_id, message.get("tool_call_id"), message.get("content"))
 
 
-_JSON_DECODER = json.JSONDecoder()
-
-
-def parse_unpruned_skill_view_payload(raw: str | None) -> tuple[dict, str] | None:
-    """Parse the leading JSON object from a ``skill_view`` tool result string.
-
-    Uses ``json.JSONDecoder().raw_decode`` rather than ``json.loads`` so trailing
-    blocks appended by post-tool hooks (``[skill-error-router]...``) or tool-loop
-    guardrails (``[Tool loop warning: ...]``) do not raise ``JSONDecodeError: Extra data``.
-    Returns ``(payload, json_prefix)`` for full unpruned skill/reference bodies, or ``None``.
-    """
-    if not isinstance(raw, str):
-        return None
-    stripped = raw.lstrip()
-    if not stripped.startswith("{") or '"success": true' not in stripped[:120]:
-        return None
-    try:
-        payload, end = _JSON_DECODER.raw_decode(stripped)
-    except Exception:
-        return None
-    if (
-        not isinstance(payload, dict)
-        or payload.get("success") is not True
-        or payload.get("dedup")
-        or payload.get("setup_needed")
-        or payload.get("readiness_status") == "setup_needed"
-        or not isinstance(payload.get("content"), str)
-        or not ("skill_dir" in payload or "linked_files" in payload or "file_type" in payload)
-    ):
-        return None
-    return payload, stripped[:end]
+def reset_skill_view_dedup(task_id: str | None = None) -> None:
+    """Clear the dedup cache (all tasks when task_id is None); called on context compression."""
+    with _skill_view_tracker_lock:
+        if task_id is None:
+            _skill_view_tracker.clear()
+        else:
+            _skill_view_tracker.pop(str(task_id), None)
 
 
 def seed_skill_view_dedup_from_messages(task_id: str | None, messages: list | None) -> None:

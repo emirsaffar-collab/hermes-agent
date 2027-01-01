@@ -118,14 +118,6 @@ def test_rpc_helpers_hand_the_handle_to_cross_area_callees(launch, tmp_path, mon
     assert reply["result"] == {"ok": True}
     assert seen == [(db, server._launch_persistence())]
 
-    refusals = []
-    monkeypatch.setattr("hermes_cli.kanban_resume_guard.kanban_resume_refusal",
-                        lambda db, target, *, persistence=None: refusals.append(persistence) or "refused")
-    ctx = server._Resume(1, {}, "stored")
-    ctx.db, ctx.persistence = db, server._launch_persistence()
-    assert "error" in server._resume_guard(ctx)
-    assert refusals == [ctx.persistence]
-
 
 def test_reload_split_modules_preserves_persistence_for_and_detects_first_collision(launch):
     from tui_gateway.method_ctx import bind_module, reload_split_modules

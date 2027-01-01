@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agent import turn_empty_response as ter
-from agent.context_compressor_tail import lean_tail_budget
+from agent.compaction.attempt import lean_tail_budget
 from agent.error_classifier import FailoverReason
 from agent.fallback_cooldown import _arm_rate_limit_cooldown
 from agent.turn_iteration_prep import prepare_iteration
@@ -68,8 +68,7 @@ def _make_empty_fallback_agent():
 def test_empty_response_fallback_arms_cooldown_and_survives_prepare_iteration():
     agent = _make_empty_fallback_agent()
     msg = SimpleNamespace(reasoning=None, reasoning_content=None, reasoning_details=None)
-    with patch.object(ter, "_retry_empty", return_value=(None, None, False)), \
-            patch("agent.conversation_loop._sync_failover_system_message", return_value="sys"):
+    with patch.object(ter, "_retry_empty", return_value=(None, None, False)):
         verdict = ter.recover_empty_response(
             agent,
             msg,

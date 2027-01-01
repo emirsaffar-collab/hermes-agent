@@ -15,6 +15,7 @@ from persistence.authority.admissions import AdmissionGate
 from persistence.authority.bindings import (
     ApiBinding,
     BindingMarks,
+    DeleteOwner,
     LegacyAdoptionScan,
     LocalLineage,
     NewApiBinding,
@@ -70,10 +71,12 @@ class SQLiteSessionBindingRepository:
         with refused():
             _local.reset_local_target(self._store.holder(), epoch=epoch, parent_session_id=parent_session_id, entry=dict(entry))
 
-    def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str) -> int:
+    def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str,
+                 require_current_target: bool = False) -> int:
         with refused():
             return _local.end_idle_local_session(self._store.holder(), epoch=epoch, session_id=session_id,
-                                                 target_id=target_id, reason=reason)
+                                                 target_id=target_id, reason=reason,
+                                                 require_current_target=require_current_target)
 
     def bind_api(self, *, epoch: int, binding: NewApiBinding, gate: AdmissionGate = None, walked_from: SessionId | None = None) -> None:
         with refused():
@@ -101,28 +104,10 @@ class SQLiteSessionBindingRepository:
         with refused():
             return [SessionId(sid) for sid in _local.local_session_ids(self._store.holder())]
 
-    def acp_session_ids(self) -> list[SessionId]:
+    def acp_session_targets(self) -> list[tuple[SessionId, SessionId]]:
         with refused():
-            seen: list[SessionId] = []
-            seen_set: set[str] = set()
-            for sid in _local.acp_session_ids(self._store.holder()):
-                if sid not in seen_set:
-                    seen_set.add(sid)
-                    seen.append(SessionId(sid))
-            from ..conversation._store.local import POLICY_PREFIX
-            with self._store.holder()._read_ctx() as conn:
-                legacy_rows = conn.execute(
-                    "SELECT DISTINCT COALESCE(NULLIF(chat_id, ''), id) AS session_id "
-                    "FROM sessions "
-                    "WHERE source = 'local' AND created_source IS NULL AND ended_at IS NULL "
-                    "AND EXISTS (SELECT 1 FROM state_meta WHERE key = ? || sessions.id)",
-                    (POLICY_PREFIX,),
-                ).fetchall()
-            for (sid,) in legacy_rows:
-                if sid not in seen_set:
-                    seen_set.add(sid)
-                    seen.append(SessionId(sid))
-            return seen
+            return [(SessionId(sid), SessionId(target))
+                    for sid, target in _local.acp_receipt_targets(self._store.holder())]
 
     def list_lineages(self) -> list[LocalLineage]:
         with refused():
@@ -137,6 +122,11 @@ class SQLiteSessionBindingRepository:
     def lineage_owner(self, session_id: SessionId) -> SessionId:
         with refused():
             return SessionId(_local.lineage_owner(self._store.holder(), session_id))
+
+    def delete_owner(self, session_id: SessionId) -> DeleteOwner:
+        with refused():
+            owner, principal, route = _local.delete_owner(self._store.holder(), session_id)
+        return DeleteOwner(owner=SessionId(owner), principal_id=principal, route=route)
 
     def conversation_ids(self, session_id: SessionId) -> list[SessionId]:
         with refused():

@@ -137,7 +137,10 @@ def resolve_voice_live_status(
         }
     else:
         engines = {mode: engine.status(voice) for mode, engine in LIVE_ENGINES.items()}
-    mode = _resolved_mode(selected, engines)
+    auto_candidates = [mode for mode in AUTO_ORDER if engines[mode]["available"]]
+    mode = selected
+    if selected == AUTO_MODE:
+        mode = auto_candidates[0] if auto_candidates else CHAINED_MODE
     active = engines.get(mode) or {
         "available": False,
         "reason": None if selected == CHAINED_MODE else "no realtime voice credential (OpenAI, xAI or Gemini)",
@@ -149,6 +152,7 @@ def resolve_voice_live_status(
         "mode": mode,
         **active,
         "greeting": bool(greeting_text(voice)),
+        "auto_candidates": auto_candidates,
         "engines": engines,
     }
 

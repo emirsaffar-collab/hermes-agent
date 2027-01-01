@@ -138,8 +138,10 @@ export function createRendererLoopPauseController(
     dispose: () => {
       disposed = true
       document.removeEventListener('visibilitychange', onVisibilityChange)
-      window.removeEventListener('blur', onBlur)
-      window.removeEventListener('focus', onFocus)
+      if (pauseWhenUnfocused) {
+        window.removeEventListener('blur', onBlur)
+        window.removeEventListener('focus', onFocus)
+      }
       batteryRef?.removeEventListener?.('chargingchange', onBatteryChange)
       batteryRef = null
       offDesktopBattery?.()

@@ -13,10 +13,13 @@ import json
 import logging
 from typing import Any, Dict, Optional, Tuple
 
+from agent import turn_tool_tally
 from agent.message_metadata import append_message
 from session_rules.turns import coalesce_tool_call_id
-from agent.turn_preflight import compress_after_tool_results
+from agent.compaction.turn.preflight_flow import compress_after_tool_results
 from agent.turn_tool_validation import repair_turn_tool_ids, validate_tool_calls
+from agent.turn_surface_tools import request_tool_names
+from agent.turn_truncation import loosen_open_seam
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -49,12 +52,11 @@ class ToolRoundVerdict:
     result: Optional[dict[str, Any]] = None
 
 
-def _fill_missing_call_ids(agent: Any, tool_calls: Any) -> None:
-    """Give an id-less call its fallback id on the executable call itself, before the uniqueness pass:
-    staging and dispatch must share one pairing key, or the dispatch recorder skips the call."""
-    for index, tc in enumerate(tool_calls):
-        if not coalesce_tool_call_id(tc):
-            tc.id = agent._deterministic_call_id(tc.function.name, tc.function.arguments, index)
+def _maybe_prepare_tool_batch(agent: Any, messages: Any, turn_compaction_guard: Any) -> None:
+    """Start prepare-ahead unless this turn's convergence guard has paused elective compaction."""
+    if not turn_compaction_guard.paused:
+        from agent.compaction.modes.prepared import maybe_prepare
+        maybe_prepare(agent, messages, origin="tool-batch")
 
 
 def run_tool_round(
@@ -62,8 +64,9 @@ def run_tool_round(
     conversation_history: Any, api_call_count: Any, effective_task_id: Any, user_message: Any,
     system_message: Any, active_system_prompt: Any, compression_attempts: Any,
     max_compression_attempts: Any, final_response: Any, failed: Any, _turn_exit_reason: Any,
-    truncated_tool_call_retries: Any, current_turn_user_idx: Any,
-    length_continue_retries: Any = 0, truncated_response_parts: Any = None,
+    truncated_tool_call_retries: Any, current_turn_user_idx: Any, turn_compaction_guard: Any,
+    _plugin_user_context: Any = "", _ext_prefetch_cache: Any = "", truncated_response_parts: Any = (),
+    _turn_recall: Any = None, length_continue_retries: Any = 0,
 ) -> ToolRoundVerdict:
     """Execute one tool round in the exact original order. Persist-before-execute is a
     durability invariant: resume must see the executed block if a destructive tool restarts
@@ -86,6 +89,7 @@ def run_tool_round(
             result=result,
         )
 
+    loosen_open_seam(messages, truncated_response_parts)
     if not agent.quiet_mode:
         agent._vprint(f"{agent.log_prefix}🔧 Processing {len(assistant_message.tool_calls)} tool call(s)...")
 
@@ -127,13 +131,12 @@ def run_tool_round(
         prune_native_tool_blocks(provider_data, emitted, assistant_message.tool_calls)
     # Filtering can turn a mixed batch into an all-provider one; re-check the final batch
     # before it is staged (idempotent for already-normalized ids).
-    _fill_missing_call_ids(agent, assistant_message.tool_calls)
     repair_turn_tool_ids(agent, assistant_message, messages)
 
     # Mixed batch: the assistant message keeps EVERY emitted call (each tool_call needs a
     # matching result) while only valid ones dispatch.
     from agent.transports.video_read import VIDEO_READ_TOOL
-    _valid_names = {*agent.valid_tool_names, VIDEO_READ_TOOL}  # same set turn_tool_validation accepted
+    _valid_names = {*request_tool_names(agent, agent.valid_tool_names), VIDEO_READ_TOOL}  # same set turn_tool_validation accepted
     _invalid_batch_calls = [
         tc for tc in assistant_message.tool_calls if tc.function.name not in _valid_names
     ] if _tvv.mixed_invalid_batch else []
@@ -142,6 +145,7 @@ def run_tool_round(
         agent, assistant_message=assistant_message, finish_reason=finish_reason, messages=messages
     )
     append_message(messages, assistant_msg)
+    turn_tool_tally.count_issued(agent, assistant_msg)
 
     # Mixed batch: error-result invalid calls and drop them from execution.
     if _invalid_batch_calls:
@@ -151,7 +155,7 @@ def run_tool_round(
                 "name": tc.function.name,
                 "tool_call_id": coalesce_tool_call_id(tc),
                 "content": _invalid_tool_name_error_content(
-                    tc.function.name, agent.valid_tool_names
+                    tc.function.name, request_tool_names(agent, agent.valid_tool_names)
                 ),
             })
         assistant_message.tool_calls = [
@@ -217,6 +221,8 @@ def run_tool_round(
     # projection: emit interim commentary after the DB append.
     if not duplicate_previous_interim:
         agent._emit_interim_assistant_message(assistant_msg)
+    from agent.title_generator import note_title_progress
+    note_title_progress(agent, messages, assistant_msg)
 
     # Flush open streaming boxes before tools so early content doesn't wrap tool feed
     # lines. Display callback only — TTS (_stream_callback) must NOT receive None (EOS).
@@ -226,16 +232,20 @@ def run_tool_round(
 
     # compression.prepare_ahead (default on): when this response put the session near the trigger,
     # write the next compaction summary while the tools run. No-op otherwise; never raises.
-    from agent.prepared_compaction import maybe_prepare
-    maybe_prepare(agent, messages, origin="tool-batch")
+    # Skip once this turn's convergence guard has paused elective compaction so we don't burn an
+    # unused background summary pass.
+    _maybe_prepare_tool_batch(agent, messages, turn_compaction_guard)
 
     _tg_round = getattr(agent, "_tool_guardrails", None)
     if _tg_round is not None and callable(getattr(_tg_round, "begin_tool_round", None)):
         _tg_round.begin_tool_round(len(assistant_message.tool_calls))
     from agent.tool_attempts import record_tool_attempts
+    _first_result = len(messages)
     with record_tool_attempts(agent, assistant_msg):
         agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     _rehydrate_scrubbed_assistant_msg(agent, assistant_msg, messages)
+    # The in-turn compaction guard's progress test reads what this round returned (#163542).
+    turn_compaction_guard.observe_tool_rows(messages[_first_result:])
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
@@ -283,7 +293,7 @@ def run_tool_round(
     # calling) — cheap RPC-style calls shouldn't eat the budget, up to 20 per turn.
     _turn_rotations = int(getattr(agent, "_turn_compaction_rotations", 0) or 0)
     _rot_clamped = bool(getattr(agent, "_compaction_rotation_clamped", False))
-    from agent.turn_preflight_gate import (
+    from agent.compaction.turn.admission import (
         _apply_compaction_rotation_cap,
         _effective_turn_rotation_cap,
     )
@@ -326,7 +336,8 @@ def run_tool_round(
         compression_attempts=compression_attempts,
         max_compression_attempts=max_compression_attempts, effective_task_id=effective_task_id,
         final_response=final_response, turn_exit_reason=_turn_exit_reason,
-        current_turn_user_idx=current_turn_user_idx,
+        current_turn_user_idx=current_turn_user_idx, turn_compaction_guard=turn_compaction_guard,
+        plugin_user_context=_plugin_user_context, ext_prefetch_cache=_ext_prefetch_cache, recall_state=_turn_recall,
     )
     messages = _ptc.messages
     active_system_prompt = _ptc.active_system_prompt

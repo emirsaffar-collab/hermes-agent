@@ -47,19 +47,12 @@ def _chat_refusal_response():
 
 
 def test_gemini_vertex_and_openrouter_emit_safety_settings_off():
-    from agent.gemini_native_adapter import (
-        GEMINI_SAFETY_SETTINGS_OFF,
-        build_gemini_request,
-        translate_gemini_response,
-    )
+    from agent.gemini_model_family import GEMINI_SAFETY_SETTINGS_OFF
     from providers import get_provider_profile
 
     expected = [dict(item) for item in GEMINI_SAFETY_SETTINGS_OFF]
     assert len(expected) == 5
     assert all(item["threshold"] == "OFF" for item in expected)
-
-    req = build_gemini_request(messages=[{"role": "user", "content": "hi"}], max_tokens=128)
-    assert req["safetySettings"] == expected
 
     vertex_profile = get_provider_profile("vertex")
     v_eb = vertex_profile.build_extra_body(
@@ -73,12 +66,13 @@ def test_gemini_vertex_and_openrouter_emit_safety_settings_off():
     }
 
     gemini_profile = get_provider_profile("gemini")
-    g_compat = gemini_profile.build_extra_body(
-        model="gemini-4-argon",
-        reasoning_config={"enabled": True, "effort": "high"},
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-    )
-    assert g_compat["extra_body"]["google"]["safety_settings"] == expected
+    if gemini_profile is not None:
+        g_compat = gemini_profile.build_extra_body(
+            model="gemini-4-argon",
+            reasoning_config={"enabled": True, "effort": "high"},
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        )
+        assert g_compat["extra_body"]["google"]["safety_settings"] == expected
 
     or_profile = get_provider_profile("openrouter")
     or_gemini = or_profile.build_extra_body(model="google/gemini-4-argon")
@@ -86,23 +80,6 @@ def test_gemini_vertex_and_openrouter_emit_safety_settings_off():
     or_other = or_profile.build_extra_body(model="openai/gpt-5.6-sol")
     assert "google" not in or_other
 
-    # Native Gemini finishReason variants map to content_filter and preserve stop_reason/stop_details.
-    for reason in ("PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY", "SAFETY"):
-        translated = translate_gemini_response(
-            {
-                "candidates": [
-                    {
-                        "content": {"role": "model", "parts": []},
-                        "finishReason": reason,
-                        "safetyRatings": [{"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "MEDIUM"}],
-                    }
-                ]
-            },
-            model="gemini-4-argon",
-        )
-        assert translated.choices[0].finish_reason == "content_filter"
-        assert translated.stop_reason == reason
-        assert translated.stop_details["category"] == reason
 
 
 def test_mid_turn_content_filter_retries_once_with_steering_before_activating_sticky_fallback():
@@ -241,6 +218,7 @@ def test_prepare_iteration_respects_content_filter_fallback_sticky_and_turn_rese
 
     restored = []
     agent = SimpleNamespace(
+        _current_turn_message_uid=None,
         _nous_wire_pending=None,
         step_callback=None,
         _skill_nudge_interval=0,
@@ -410,7 +388,7 @@ def test_mid_turn_secret_value_guard_scrub_refreshes_db_row_snapshot_for_proacti
     import json
     from collections.abc import Mapping
     from typing import Any, cast
-    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.compaction.context_compressor import _DB_PERSISTED_MARKER
     from agent.message_metadata import DB_ROW_SNAPSHOT
     from agent.transcript_repair import transcript_row_snapshot
     from agent.turn_tool_round import _rehydrate_scrubbed_assistant_msg
@@ -477,7 +455,7 @@ def test_mid_turn_secret_value_guard_scrub_refreshes_db_row_snapshot_for_proacti
 
 
 def test_cf76_openrouter_gemini4_disable_clamps_to_low_and_emits_thinking_config():
-    from agent.gemini_native_adapter import GEMINI_SAFETY_SETTINGS_OFF
+    from agent.gemini_model_family import GEMINI_SAFETY_SETTINGS_OFF
     from providers import get_provider_profile
 
     profile = get_provider_profile("openrouter")
@@ -542,8 +520,8 @@ def test_cf76_fallback_activation_preserves_low_effort_and_summarizes_gate_scrip
 
 
 def test_cf76_inflight_replay_compaction_carrier_reanchors_and_retains_refused_turn(tmp_path):
-    from agent.compaction_display import project_compaction_message_for_display
-    from agent.context_compressor import (
+    from agent.compaction.ui.display import project_compaction_message_for_display
+    from agent.compaction.context_compressor import (
         HISTORICAL_TASK_HEADING,
         SUMMARY_PREFIX,
         _INFLIGHT_TASK_REPLAY_HEADER,

@@ -14,6 +14,10 @@ _OWNER_LOG_INTERVAL_S = 30.0
 _owner_log_lock = threading.Lock()
 _owner_logged_at: dict[str, float] = {}
 
+# A waiter woken this long after its deadline did not wait: the whole machine stood still (memory
+# exhausted, laptop asleep) and the holder could not finish either.
+_STALL_S = 1.0
+
 
 class WriterMutexTimeout(sqlite3.OperationalError):
     """The local writer is busy, not a damaged database or a provider failure.
@@ -84,6 +88,17 @@ def describe_site(site) -> str:
     return " -> ".join(parts) or "?"
 
 
+def _acquire_by(lock, deadline) -> bool:
+    """Take *lock* by *deadline*; time the machine stood still does not use up the patience.
+
+    One more wait, as long as the wake was late and never longer than the first."""
+    patience = max(0.0, deadline - time.monotonic())
+    if lock.acquire(timeout=patience):
+        return True
+    late = time.monotonic() - deadline
+    return late >= _STALL_S and lock.acquire(timeout=min(late, patience))
+
+
 @contextmanager
 def writer_mutex_until(lock, deadline, *, db=None, site=None, quiet: bool = False):
     """Do not let an observation or lease renewal queue forever behind another writer.
@@ -92,7 +107,7 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None, quiet: bool = Fals
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals. Observation-only callers with ``quiet=True``
     yield on their sub-second patience without emitting a WARNING log."""
-    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    if not _acquire_by(lock, deadline):
         owner = getattr(db, "_writer_owner", None) if db is not None else None
         ckpt_code = getattr(getattr(db, "_try_wal_checkpoint", None), "__code__", None)
         is_ckpt = (

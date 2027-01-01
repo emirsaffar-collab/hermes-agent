@@ -680,7 +680,7 @@ def seed_worktree_includes(main_root: str | Path, wt_path: str | Path) -> list[s
             except (OSError, ValueError):
                 logger.debug("Skipping invalid .worktreeinclude entry: %s", entry)
                 continue
-            if not _path_is_within_root(src_resolved, main_root_resolved):
+            if not any(_path_is_within_root(src_resolved, root) for root in _allowed_roots):
                 logger.warning("Skipping .worktreeinclude entry outside repo root: %s", entry)
                 continue
             if not _path_is_within_root(dst_resolved, wt_path_resolved):
@@ -771,7 +771,7 @@ def seed_worktree_includes(main_root: str | Path, wt_path: str | Path) -> list[s
             src_resolved = src.resolve(strict=True)
         except OSError:
             continue
-        if not _path_is_within_root(src_resolved, main_root_resolved):
+        if not any(_path_is_within_root(src_resolved, root) for root in _allowed_roots):
             logger.warning("Skipping worktree include symlink escaping repo root: %s", rel_posix)
             continue
         if _copy_seed_file(src_resolved, dst, wt_path_resolved, rel_posix):
@@ -781,7 +781,7 @@ def seed_worktree_includes(main_root: str | Path, wt_path: str | Path) -> list[s
     return seeded
 
 
-def _copy_worktree_includes(repo_root: str, wt_path: Path) -> list[str]:
+def _copy_worktree_includes(repo_root: str, wt_path: Path, main_root: str | None = None) -> list[str]:
     """Copy/symlink the entries listed in ``.worktreeinclude`` (or default ``.env*``)."""
     try:
         return seed_worktree_includes(repo_root, wt_path)
@@ -893,7 +893,8 @@ def _setup_worktree(repo_root: str | None = None, sync_base: bool = True,
     if added is None:
         return None
     base_ref, base_label = added
-    seeded_files = _copy_worktree_includes(repo_root, wt_path)
+    start = str(Path(cwd).resolve()) if cwd else repo_root
+    seeded_files = _copy_worktree_includes(start, wt_path, repo_root)
     port = allocate_worktree_port(str(wt_path), branch=branch_name, base_ref=base_ref)
     # Bind the branch to this session now: the association has to outlive the tree,
     # which is gone by the time the pruner comes to reap the branch.
@@ -922,6 +923,7 @@ def _setup_worktree(repo_root: str | None = None, sync_base: bool = True,
         "base": base_ref,
         "port": port,
         "seeded_files": seeded_files,
+        "start": start,
     }
 
 
@@ -1864,3 +1866,21 @@ def _prune_orphaned_branches(repo_root: str, protect: Optional[set] = None,
                    log="Failed to prune orphaned branches", stdin=subprocess.DEVNULL, env=env, executable=git)
     if reapable:
         logger.debug("Pruned %d orphaned branch(es)", len(reapable))
+
+
+def seed_first_commit(repo_root: str | Path) -> bool:
+    """Give a repository without any commit an empty first one, as Desktop does, so a worktree has a
+    HEAD to start from. Returns whether it did. ``--only`` with no paths leaves what the user staged
+    staged and out of the commit; a repository with any history, or a damaged one, is left alone."""
+    git, env = workspace_git(repo_root) or (None, None)
+    if env is None:
+        return False
+    history = _git(["rev-list", "--all", "--max-count=1"], repo_root, env=env, executable=git)
+    if history.returncode != 0 or history.stdout.strip() \
+            or _git(["rev-parse", "--verify", "--quiet", "HEAD"], repo_root, env=env, executable=git).returncode == 0:
+        return False
+    return _git(["-c", "user.name=Hermes", "-c", "user.email=hermes@localhost", "commit", "--allow-empty", "--only",
+                 "--no-verify", "--no-gpg-sign", "-m", "Initial commit"], repo_root, timeout=30,
+                stdin=subprocess.DEVNULL, env=env, executable=git).returncode == 0
+
+
