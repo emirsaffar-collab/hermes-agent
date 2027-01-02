@@ -1,6 +1,8 @@
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { $sessions, sessionMatchesStoredId } from '@/store/session'
-import { sessionCostUsd } from '@/store/sidebar-archive'
+
+const sessionCostUsd = (session: { actual_cost_usd?: number | null; estimated_cost_usd?: number | null }): number =>
+  session.actual_cost_usd || session.estimated_cost_usd || 0
 
 /**
  * The focused session's stored row scalars: its cold/fallback start time and

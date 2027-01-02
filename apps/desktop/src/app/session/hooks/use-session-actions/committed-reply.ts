@@ -6,9 +6,6 @@ import { isLiveTailReplyId } from '@/lib/spoken-reply'
 import { isLiveTailRow } from './optimistic-user-dedup'
 import { finalReplyRowId, transcriptRowIds } from './pending-turn-identity'
 
-import { isLiveTailRow } from './optimistic-user-dedup'
-import { transcriptRowIds } from './pending-turn-identity'
-
 /**
  * True when `next` is a pure forward extension of the previous *answer* text.
  * Empty previous answer never accepts a dump as an extension — that is how the
