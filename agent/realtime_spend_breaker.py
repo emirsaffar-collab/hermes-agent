@@ -31,6 +31,16 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from agent.spend_breaker_desktop_budget import (
+    compute_desktop_budget_telemetry,
+    is_desktop_budget_override_active,
+    load_yaml_doc,
+    parse_budget_cap_payload,
+    record_and_notify_ask_at_100,
+    resolve_desktop_budget_policy,
+)
+from hermes_constants import get_hermes_home
+
 logger = logging.getLogger(__name__)
 
 _STOCKHOLM_TZ = ZoneInfo("Europe/Stockholm")
@@ -208,20 +218,16 @@ _DECOUPLED_NON_INTERACTIVE_SOURCES: frozenset[str] = frozenset(
 
 
 def _read_desktop_budget_from_config() -> tuple[float, str, float]:
-    """Read (desktop_daily_budget_eur, mode, warn_ratio) from ~/.hermes/config.yaml spend_breaker section.
+    """Read (desktop_daily_budget_eur, mode, warn_ratio) from <HERMES_HOME>/config.yaml spend_breaker section.
     Returns (0.0, 'warn_only', 0.80) when unset so interactive Desktop is metered without surprise stops."""
-    cfg_path = os.environ.get("HERMES_CONFIG_PATH") or os.path.join(
-        os.path.expanduser("~/.hermes"), "config.yaml"
-    )
+    cfg_path = os.environ.get("HERMES_CONFIG_PATH") or str(get_hermes_home() / "config.yaml")
     budget = DESKTOP_DAILY_BUDGET_EUR
     mode = DESKTOP_DAILY_BUDGET_MODE
     warn_ratio = DESKTOP_DAILY_WARN_RATIO
     try:
         if os.path.isfile(cfg_path):
-            import yaml  # type: ignore
-
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                doc = yaml.safe_load(fh) or {}
+            with open(cfg_path, "r", encoding="utf-8-sig") as fh:
+                doc = load_yaml_doc(fh.read()) or {}
             sb = doc.get("spend_breaker") if isinstance(doc, dict) else None
             if isinstance(sb, dict):
                 raw_b = sb.get("desktop_daily_budget_eur")
@@ -612,28 +618,28 @@ def _db_path() -> Path:
     env_p = os.environ.get("HERMES_AI_SPEND_DB_PATH")
     if env_p:
         return Path(env_p)
-    return Path.home() / ".hermes" / "state" / "ai-spend-realtime.db"
+    return get_hermes_home() / "state" / "ai-spend-realtime.db"
 
 
 def _status_path() -> Path:
     env_p = os.environ.get("HERMES_AI_SPEND_STATUS_PATH")
     if env_p:
         return Path(env_p)
-    return Path.home() / ".hermes" / "state" / "ai-cost-realtime-status.json"
+    return get_hermes_home() / "state" / "ai-cost-realtime-status.json"
 
 
 def _emergency_brake_flag_path() -> Path:
     env_p = os.environ.get("HERMES_AI_EMERGENCY_BRAKE_FLAG_PATH")
     if env_p:
         return Path(env_p)
-    return Path.home() / ".hermes" / "state" / "ai-emergency-brake-override.flag"
+    return get_hermes_home() / "state" / "ai-emergency-brake-override.flag"
 
 
 def _spend_handbrake_flag_path() -> Path:
     env_p = os.environ.get("HERMES_AI_SPEND_HANDBRAKE_FLAG_PATH")
     if env_p:
         return Path(env_p)
-    return Path.home() / ".hermes" / "state" / "ai-spend-handbrake.flag"
+    return get_hermes_home() / "state" / "ai-spend-handbrake.flag"
 
 
 def _is_flag_file_active(fpath: Path) -> bool:
@@ -658,7 +664,7 @@ def _budget_cap_path() -> Path:
     env_p = os.environ.get("HERMES_AI_BUDGET_CAP_PATH")
     if env_p:
         return Path(env_p)
-    return Path.home() / ".hermes" / "state" / "ai-budget-cap.json"
+    return get_hermes_home() / "state" / "ai-budget-cap.json"
 
 
 def get_active_budget_cap(now: float | None = None) -> dict[str, Any] | None:
@@ -668,66 +674,19 @@ def get_active_budget_cap(now: float | None = None) -> dict[str, Any] | None:
         if not cpath.exists():
             return None
         data = json.loads(cpath.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not data.get("active", True):
-            return None
-        cap_ts = float(data.get("ts") or 0.0)
-        exp = float(data.get("expires_at") or (cap_ts + 4 * 3600.0))
-        if cap_ts > 0 and exp > cap_ts + 86400.0:
-            exp = cap_ts + 86400.0
-        if exp > 0 and ts_now >= exp:
-            return None
-        has_hourly_cap = any(
-            k in data for k in ("cap_usd_hr", "cap_usd", "cap_eur_hr", "cap_eur_15m")
+        cfg_b, cfg_m, _cfg_w = _read_desktop_budget_from_config()
+        return parse_budget_cap_payload(
+            data,
+            ts_now=ts_now,
+            day_cet=_day_cet(ts_now),
+            cfg_budget_eur=cfg_b,
+            cfg_mode=cfg_m,
+            env_budget_raw=os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_EUR", ""),
+            env_mode_raw=os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_MODE", ""),
+            default_tier2_soft_eur=TIER2_DAILY_SOFT_CAP_EUR,
+            default_tier3_hard_eur=TIER3_DAILY_HARD_CAP_EUR,
+            default_tier2_burst_15m_eur=TIER2_ESTATE_15M_BURST_EUR,
         )
-        cap_usd_hr = float(data.get("cap_usd_hr") or data.get("cap_usd") or 15.0)
-        cap_eur_hr = float(data.get("cap_eur_hr") or round(cap_usd_hr * 0.90, 2))
-        cap_eur_15m = float(data.get("cap_eur_15m") or round(cap_eur_hr / 4.0, 2))
-        tier2_soft_eur = float(
-            data.get("tier2_daily_soft_cap_eur")
-            or data.get("daily_soft_cap_eur")
-            or TIER2_DAILY_SOFT_CAP_EUR
-        )
-        tier3_hard_eur = float(
-            data.get("tier3_daily_hard_cap_eur")
-            or data.get("daily_hard_cap_eur")
-            or max(TIER3_DAILY_HARD_CAP_EUR, round(tier2_soft_eur * 1.30, 2))
-        )
-        tier2_burst_15m_eur = float(
-            data.get("tier2_estate_15m_burst_eur")
-            or data.get("non_interactive_15m_burst_eur")
-            or TIER2_ESTATE_15M_BURST_EUR
-        )
-        _cfg_b, _cfg_m, _cfg_w = _read_desktop_budget_from_config()
-        _raw_cap_b = data.get("desktop_daily_budget_eur")
-        if _raw_cap_b is not None and str(_raw_cap_b).strip() != "":
-            desktop_budget_eur = max(0.0, float(_raw_cap_b))
-        elif os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_EUR", "").strip():
-            desktop_budget_eur = max(0.0, float(os.environ["HERMES_DESKTOP_DAILY_BUDGET_EUR"].strip()))
-        else:
-            desktop_budget_eur = _cfg_b
-        _raw_cap_m = str(
-            data.get("desktop_daily_budget_mode")
-            or os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_MODE")
-            or _cfg_m
-        ).strip().lower()
-        desktop_budget_mode = "ask_at_100" if _raw_cap_m in ("ask_at_100", "block") else "warn_only"
-        desktop_override_day = str(data.get("desktop_budget_override_day_cet") or "").strip()
-        desktop_override_until = float(data.get("desktop_budget_override_until") or 0.0)
-        return {
-            "has_hourly_cap": has_hourly_cap,
-            "cap_usd_hr": cap_usd_hr,
-            "cap_eur_hr": cap_eur_hr,
-            "cap_eur_15m": cap_eur_15m,
-            "tier2_daily_soft_cap_eur": tier2_soft_eur,
-            "tier3_daily_hard_cap_eur": tier3_hard_eur,
-            "tier2_estate_15m_burst_eur": tier2_burst_15m_eur,
-            "desktop_daily_budget_eur": desktop_budget_eur,
-            "desktop_daily_budget_mode": desktop_budget_mode,
-            "desktop_budget_override_day_cet": desktop_override_day,
-            "desktop_budget_override_until": desktop_override_until,
-            "expires_at": exp,
-            "operator": str(data.get("operator") or "ui"),
-        }
     except Exception:
         return None
 
@@ -1256,6 +1215,12 @@ def get_realtime_spend_summary(now: float | None = None) -> dict[str, Any]:
                 (ts_now,),
             )
             q_count = cur.fetchone()[0]
+            _desk_ph = ",".join("?" for _ in _DESKTOP_BUDGET_SOURCES)
+            cur.execute(
+                f"SELECT COALESCE(SUM(net_eur), 0.0) FROM llm_call_ledger WHERE day_cet = ? AND source IN ({_desk_ph})",
+                (day_cet, *_DESKTOP_BUDGET_SOURCES),
+            )
+            desktop_today_f = float(cur.fetchone()[0] or 0.0)
             tier2_today_f, tier2_15m_f = _sum_tier2_non_tier0_spend(cur, day_cet, t_15m)
         finally:
             con.close()
@@ -1321,6 +1286,34 @@ def get_realtime_spend_summary(now: float | None = None) -> dict[str, Any]:
     else:
         breaker_state = "ARMED_OK"
 
+    cfg_b, cfg_m, cfg_w = _read_desktop_budget_from_config()
+    eff_desk_budget, eff_desk_mode, eff_desk_warn = resolve_desktop_budget_policy(
+        active_cap=active_cap,
+        cfg_budget_eur=cfg_b,
+        cfg_mode=cfg_m,
+        cfg_warn_ratio=cfg_w,
+        env_budget_raw=os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_EUR", ""),
+        env_mode_raw=os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_MODE", ""),
+    )
+    desk_ov_active, desk_ov_src = is_desktop_budget_override_active(
+        cap_path=_budget_cap_path(),
+        active_cap=active_cap,
+        ts_now=ts_now,
+        day_cet=day_cet,
+        env_override_day=os.environ.get("HERMES_DESKTOP_BUDGET_OVERRIDE_DAY", ""),
+    )
+    desk_telemetry = compute_desktop_budget_telemetry(
+        desktop_today=desktop_today_f,
+        desktop_budget_eur=eff_desk_budget,
+        desktop_budget_mode=eff_desk_mode,
+        warn_ratio=eff_desk_warn,
+        override_active=desk_ov_active,
+        override_source=desk_ov_src,
+        day_cet=day_cet,
+    )
+    if breaker_state == "ARMED_OK" and desk_telemetry.get("desktop_budget_status") == "blocked_100":
+        breaker_state = "DESKTOP_BUDGET_ASK_AT_100"
+
     return {
         "ts": ts_now,
         "day_cet": day_cet,
@@ -1346,6 +1339,7 @@ def get_realtime_spend_summary(now: float | None = None) -> dict[str, Any]:
         "cache_resets_today": int(crday or 0),
         "active_quarantined_sessions": q_int,
         "may_2027_daily_target_eur": MAY_2027_DAILY_TARGET_EUR,
+        **desk_telemetry,
     }
 
 
@@ -1946,42 +1940,53 @@ def evaluate_realtime_spend_breaker(
                 quarantine_session(l_sid, reason, s_eur_1h, ttl_s=900.0, now=ts_now)
             return {"allowed": False, "reason": reason, "session_net_eur_15m": s_eur_15m, "session_net_eur_1h": s_eur_1h}
         # C9: Config-driven desktop daily budget metering.
-        # Budget and 100% policy are read from config.yaml (spend_breaker.desktop_daily_budget_eur /
-        # spend_breaker.desktop_daily_budget_mode), ai-budget-cap.json, or env vars.
-        # Default is 0.0 (unconfigured) + warn_only so Emir sets the number and 100% action explicitly.
+        # Scoped strictly to _DESKTOP_BUDGET_SOURCES (Defect B fix) so google_chat / Fleet Control
+        # and mobile interactive surfaces are never locked out by Desktop spend.
         cfg_budget_eur, cfg_mode, cfg_warn_ratio = _read_desktop_budget_from_config()
-        _env_desk_budget = os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_EUR", "").strip()
-        if active_cap is not None and active_cap.get("desktop_daily_budget_eur") is not None:
-            desktop_budget_eur = max(0.0, float(active_cap.get("desktop_daily_budget_eur") or 0.0))
-        elif _env_desk_budget:
-            desktop_budget_eur = max(0.0, float(_env_desk_budget))
-        else:
-            desktop_budget_eur = cfg_budget_eur
-        _env_desk_mode = os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_MODE", "").strip().lower()
-        if active_cap is not None and active_cap.get("desktop_daily_budget_mode"):
-            desktop_budget_mode = str(active_cap.get("desktop_daily_budget_mode")).strip().lower()
-        elif _env_desk_mode in ("warn_only", "ask_at_100", "block"):
-            desktop_budget_mode = "ask_at_100" if _env_desk_mode == "block" else _env_desk_mode
-        else:
-            desktop_budget_mode = cfg_mode
-        desktop_override_active = bool(
-            os.environ.get("HERMES_DESKTOP_BUDGET_OVERRIDE_DAY", "").strip() == day_cet
-            or (
-                active_cap is not None
-                and (
-                    str(active_cap.get("desktop_budget_override_day_cet") or "").strip() == day_cet
-                    or float(active_cap.get("desktop_budget_override_until") or 0.0) > ts_now
-                )
-            )
+        desktop_budget_eur, desktop_budget_mode, cfg_warn_ratio = resolve_desktop_budget_policy(
+            active_cap=active_cap,
+            cfg_budget_eur=cfg_budget_eur,
+            cfg_mode=cfg_mode,
+            cfg_warn_ratio=cfg_warn_ratio,
+            env_budget_raw=os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_EUR", ""),
+            env_mode_raw=os.environ.get("HERMES_DESKTOP_DAILY_BUDGET_MODE", ""),
+        )
+        if src not in _DESKTOP_BUDGET_SOURCES:
+            return {
+                "allowed": True,
+                "reason": "interactive_allowed",
+                "desktop_budget_status": "exempt_non_desktop",
+                "desktop_budget_mode": desktop_budget_mode,
+                "desktop_net_eur_today": desktop_today,
+                "desktop_daily_budget_eur": desktop_budget_eur,
+                "session_net_eur_15m": s_eur_15m,
+                "estate_net_eur_today": estate_today,
+            }
+        cpath = _budget_cap_path()
+        desktop_override_active, desktop_override_source = is_desktop_budget_override_active(
+            cap_path=cpath,
+            active_cap=active_cap,
+            ts_now=ts_now,
+            day_cet=day_cet,
+            env_override_day=os.environ.get("HERMES_DESKTOP_BUDGET_OVERRIDE_DAY", ""),
         )
         if desktop_budget_eur > 0 and not desktop_override_active:
             pct_used = (desktop_today / desktop_budget_eur) * 100.0
             if desktop_today >= desktop_budget_eur:
                 if desktop_budget_mode == "ask_at_100":
+                    record_and_notify_ask_at_100(
+                        cap_path=cpath,
+                        day_cet=day_cet,
+                        ts_now=ts_now,
+                        desktop_today=desktop_today,
+                        desktop_budget_eur=desktop_budget_eur,
+                        session_id=effective_session_id,
+                        source=src,
+                    )
                     reason = (
                         f"desktop_daily_budget_100_ask_emir (desktop today €{desktop_today:.2f} >= "
-                        f"€{desktop_budget_eur:.2f} [{pct_used:.0f}%]; ask Emir to confirm continuing "
-                        f"or set desktop_budget_override_day_cet='{day_cet}' in ai-budget-cap.json)"
+                        f"€{desktop_budget_eur:.2f} [{pct_used:.0f}%]; 1-tap override routed to "
+                        f"Fleet Control & Techzola App, or set desktop_budget_override_day_cet='{day_cet}')"
                     )
                     return {
                         "allowed": False,
@@ -2034,6 +2039,7 @@ def evaluate_realtime_spend_breaker(
                 if desktop_override_active
                 else ("unconfigured" if desktop_budget_eur <= 0 else "ok")
             ),
+            "desktop_budget_override_source": desktop_override_source if desktop_override_active else "",
             "desktop_budget_mode": desktop_budget_mode,
             "desktop_net_eur_today": desktop_today,
             "desktop_daily_budget_eur": desktop_budget_eur,

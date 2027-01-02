@@ -749,10 +749,17 @@ def finalize_turn(
             str(_turn_exit_reason).split(":", 1)[1].split("(", 1)[0].strip()
             or "spend_cap_deferred"
         )
-        final_response = (
-            f"Paused by realtime AI spend breaker ({_breaker_detail}). "
-            "Do not resend — approve a budget override or wait for the spend window to reset."
-        )
+        if _breaker_detail == "desktop_daily_budget_100_ask_emir":
+            final_response = (
+                "Daily desktop AI budget reached (100% soft pause, zero model downgrade). "
+                "A 1-tap same-day override approval has been routed to Fleet Control and the Techzola App "
+                "(or tap Override in Server Room :8477) — once approved, send your message again to continue today."
+            )
+        else:
+            final_response = (
+                f"Paused by realtime AI spend breaker ({_breaker_detail}). "
+                "Do not resend — approve a budget override or wait for the spend window to reset."
+            )
 
     # A non-interrupted turn that fell out of the loop after a tool result, with no
     # follow-up assistant text, is the Desktop/TUI "silent stop" (#55316, #54756): the
