@@ -311,14 +311,19 @@ def spawn_hook(spec: ShellHookSpec, stdin_json: str, on_spawn: Optional[Callable
     from agent.secret_scope import is_multiplex_active
     from agent.session_client_env import cron_origin_env
     from terminal_backends.local import build_subprocess_env
-    sub_env = build_subprocess_env(scrub_secrets=is_multiplex_active())
+    env = build_subprocess_env(scrub_secrets=is_multiplex_active()) | cron_origin_env()
+    if not is_process_home(get_hermes_home()):
+        # The launch profile's name: a guard that reads it before HERMES_HOME would judge a routed
+        # profile's call with the launch profile's rights. The process's own profile keeps the name
+        # (a Kanban worker's hook reads it there).
+        env.pop("HERMES_PROFILE", None)
     # p47-01 (flag HERMES_POSIX_SPAWN_HOOKS, default off): awaited hooks only. on_spawn needs the live Popen
     # (async_rewake) and output_limit needs the tail readers, so those runs keep the Popen path below.
     if on_spawn is None and output_limit is None and _posix_spawn_enabled():
         try:
             if sys.platform == "darwin":
                 argv = _darwin_shebang_argv(argv, env)
-            rc, stdout, stderr, timed_out = _spawn_via_posix_spawn(argv, stdin_json, sub_env, spec.timeout, t0)
+            rc, stdout, stderr, timed_out = _spawn_via_posix_spawn(argv, stdin_json, env, spec.timeout, t0)
         except Exception as exc:  # health: allow BLE001 -- every spawn failure becomes the run's error result
             for cls, msg in _POPEN_ERRORS:
                 if isinstance(exc, cls):
@@ -330,12 +335,6 @@ def spawn_hook(spec: ShellHookSpec, stdin_json: str, on_spawn: Optional[Callable
         result.update(returncode=rc, stdout=stdout, stderr=stderr, elapsed_seconds=round(time.monotonic() - t0, 3))
         return result
     try:
-        env = build_subprocess_env(scrub_secrets=is_multiplex_active()) | cron_origin_env()
-        if not is_process_home(get_hermes_home()):
-            # The launch profile's name: a guard that reads it before HERMES_HOME would judge a routed
-            # profile's call with the launch profile's rights. The process's own profile keeps the name
-            # (a Kanban worker's hook reads it there).
-            env.pop("HERMES_PROFILE", None)
         if IS_WINDOWS:
             argv = _windows_script_argv(argv)
         elif sys.platform == "darwin":

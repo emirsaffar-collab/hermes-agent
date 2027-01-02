@@ -951,3 +951,31 @@ def test_darwin_shebang_argv_resolves_direct_interpreter(tmp_path):
     assert shell_hooks._darwin_shebang_argv([missing], env) == [missing]
 
 
+@pytest.mark.platforms("posix")
+def test_posix_spawn_hook_darwin_env_two_way_polarity(tmp_path, monkeypatch):
+    """Regression: HERMES_POSIX_SPAWN_HOOKS=1 on macOS must pass unified env to _darwin_shebang_argv."""
+    from agent.shell_hooks.spawn import spawn_hook
+    from agent.shell_hooks.spec import ShellHookSpec
+
+    monkeypatch.setenv("HERMES_POSIX_SPAWN_HOOKS", "1")
+
+    # Positive leg: executable shebang script succeeds via posix_spawn without UnboundLocalError('env')
+    ok_script = tmp_path / "ok_hook.sh"
+    ok_script.write_text('#!/usr/bin/env sh\necho \'{"action":"allow"}\'\n')
+    ok_script.chmod(0o755)
+    spec_ok = ShellHookSpec(event="pre_tool_call", command=str(ok_script), timeout=5.0)
+    res_ok = spawn_hook(spec_ok, '{"tool_name":"terminal"}')
+    assert res_ok["error"] is None, f"posix_spawn failed: {res_ok}"
+    assert res_ok["returncode"] == 0
+    assert '"allow"' in res_ok["stdout"]
+
+    # Negative leg: non-executable script fails cleanly with permission error (not UnboundLocalError)
+    bad_script = tmp_path / "noexec_hook.sh"
+    bad_script.write_text('#!/usr/bin/env sh\necho nope\n')
+    bad_script.chmod(0o644)
+    spec_bad = ShellHookSpec(event="pre_tool_call", command=str(bad_script), timeout=5.0)
+    res_bad = spawn_hook(spec_bad, '{"tool_name":"terminal"}')
+    assert res_bad["error"] == "command not executable"
+
+
+
