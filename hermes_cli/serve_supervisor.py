@@ -1723,7 +1723,11 @@ class ServeSupervisor:
 
         async def _stream_body():
             try:
-                async for chunk in upstream.aiter_bytes():
+                # Stream raw encoded bytes (aiter_raw) so upstream Content-Encoding
+                # (e.g. gzip/br) matches the wire payload. aiter_bytes() transparently
+                # decompresses while resp_headers forwards Content-Encoding verbatim,
+                # breaking strict clients like OkHttp/Android (ID1ID2 0x7b22 != 0x1f8b).
+                async for chunk in upstream.aiter_raw():
                     yield chunk
             finally:
                 await upstream.aclose()

@@ -11,6 +11,7 @@ SSE streaming, secondary WS tunnels, failed-rollover safety, and SIGHUP rollover
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import os
 import signal
@@ -40,13 +41,14 @@ _FAKE_WORKER_SCRIPT = textwrap.dedent(
     """
     import argparse
     import asyncio
+    import gzip
     import json
     import os
     import sys
     import uvicorn
     from starlette.applications import Starlette
     from starlette.requests import Request
-    from starlette.responses import JSONResponse, StreamingResponse
+    from starlette.responses import JSONResponse, Response, StreamingResponse
     from starlette.routing import Route, WebSocketRoute
     from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -377,10 +379,22 @@ _FAKE_WORKER_SCRIPT = textwrap.dedent(
         except WebSocketDisconnect:
             pass
 
+    async def gzip_json(request: Request):
+        payload = json.dumps({"ok": True, "gen": args.gen, "blob": "x" * 2048}).encode("utf-8")
+        ae = (request.headers.get("accept-encoding") or "").lower()
+        if "gzip" in ae:
+            return Response(
+                content=gzip.compress(payload),
+                media_type="application/json",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        return Response(content=payload, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+
     app = Starlette(routes=[
         Route("/api/health", health, methods=["GET"]),
         Route("/api/health/idle", health_idle, methods=["GET"]),
         Route("/api/test/bg-busy", set_bg_busy, methods=["POST"]),
+        Route("/api/test/gzip-json", gzip_json, methods=["GET"]),
         Route("/api/dashboard/agent-plugins/activate", plugins_activate, methods=["POST"]),
         Route("/api/stream", sse_stream, methods=["GET"]),
         WebSocketRoute("/api/ws", ws_api),
@@ -1283,6 +1297,65 @@ def test_forced_drain_timeout_emits_terminal_error_for_pinned_turns(tmp_path: Pa
                         break
                 assert err_ev is not None, "Expected explicit error event on forced worker retirement"
                 assert "retired" in err_ev["params"]["payload"]["message"].lower()
+        finally:
+            await _stop_supervisor_server(sup, srv, task)
+
+    asyncio.run(_scenario())
+
+
+def test_http_proxy_preserves_gzip_content_encoding_and_identity_polarity(tmp_path: Path):
+    """Regression (RCA 2027-01-02): _handle_http_proxy previously streamed upstream bodies
+    with ``upstream.aiter_bytes()`` (which transparently decompresses gzip) while forwarding
+    ``Content-Encoding: gzip`` verbatim. Strict clients such as OkHttp on Android
+    (hermes-day-app) failed with ``ID1ID2: actual 0x00007b22 != expected 0x00001f8b``.
+
+    Polarity:
+    - Positive (``Accept-Encoding: gzip``): raw wire bytes MUST carry ``Content-Encoding: gzip``,
+      begin with RFC 1952 magic ``1f 8b``, and decompress cleanly to the JSON payload.
+    - Negative (``Accept-Encoding: identity``): raw wire bytes MUST omit ``Content-Encoding``
+      and decode directly as UTF-8 JSON.
+    """
+    import urllib.request
+
+    worker_py = tmp_path / "fake_worker.py"
+    worker_py.write_text(_FAKE_WORKER_SCRIPT, encoding="utf-8")
+
+    async def _scenario():
+        sup = ServeSupervisor(
+            host="127.0.0.1",
+            port=0,
+            session_token="tok-gzip-polarity",
+            worker_cmd_builder=lambda gen, fd: [
+                sys.executable, str(worker_py), "--gen", str(gen), "--token-fd", str(fd)
+            ],
+        )
+        srv, task, port = await _start_supervisor_server(sup)
+        try:
+            url = f"http://127.0.0.1:{port}/api/test/gzip-json"
+
+            def _fetch(accept_encoding: str):
+                req = urllib.request.Request(url, headers={"Accept-Encoding": accept_encoding})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.headers.get("Content-Encoding"), resp.read()
+
+            # Positive polarity: gzip requested -> compressed RFC 1952 wire bytes
+            status_gz, ce_gz, raw_gz = await asyncio.to_thread(_fetch, "gzip, deflate")
+            assert status_gz == 200
+            assert ce_gz == "gzip", f"Expected Content-Encoding: gzip, got {ce_gz!r}"
+            assert raw_gz[:2] == b"\x1f\x8b", (
+                f"Expected gzip magic 1f8b on wire, got {raw_gz[:4].hex()} "
+                "(aiter_bytes transparently decompressed while keeping Content-Encoding: gzip)"
+            )
+            parsed_gz = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
+            assert parsed_gz["ok"] is True and parsed_gz["gen"] == 1 and len(parsed_gz["blob"]) == 2048
+
+            # Negative polarity: identity requested -> uncompressed JSON, no Content-Encoding
+            status_id, ce_id, raw_id = await asyncio.to_thread(_fetch, "identity")
+            assert status_id == 200
+            assert ce_id is None, f"Expected no Content-Encoding for identity, got {ce_id!r}"
+            assert raw_id[:2] == b'{"'
+            parsed_id = json.loads(raw_id.decode("utf-8"))
+            assert parsed_id == parsed_gz
         finally:
             await _stop_supervisor_server(sup, srv, task)
 
