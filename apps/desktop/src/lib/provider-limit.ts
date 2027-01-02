@@ -127,7 +127,20 @@ export function poolUsage(provider: ModelOptionProvider, nowMs = Date.now()) {
 
   const accounts: PoolAccountView[] = entries.map(entry => {
     const resetMs = parseMs(entry.resets_at)
-    const windows = liveUsageWindows(entry.windows ?? [], nowMs)
+    const reported = entry.windows ?? []
+
+    // The first window speaks for the account: one model's own quota never does while the account has one.
+    const windows = [
+      ...liveUsageWindows(
+        reported.filter(w => w.scope !== 'model'),
+        nowMs
+      ),
+      ...liveUsageWindows(
+        reported.filter(w => w.scope === 'model'),
+        nowMs
+      )
+    ]
+
     const expired = resetMs !== null && resetMs <= nowMs
     const stale = entry.state === 'ready' && windows.length === 0
 
@@ -151,6 +164,22 @@ export function poolUsage(provider: ModelOptionProvider, nowMs = Date.now()) {
         ? Math.min(...limited.map(entry => entry.resetMs ?? Number.POSITIVE_INFINITY))
         : null
   }
+}
+
+/** The next moment a pool's chip or list changes on its own: an account's or a window's reset. */
+export function poolChangeMs(provider: ModelOptionProvider, nowMs = Date.now()): null | number {
+  const pool = poolUsage(provider, nowMs)
+
+  if (!pool) {
+    return null
+  }
+
+  const resets = [
+    accountResetMs(provider, nowMs),
+    ...pool.accounts.flatMap(entry => [entry.resetMs, ...entry.windows.map(w => w.resetMs)])
+  ].filter((ms): ms is number => ms !== null && Number.isFinite(ms) && ms > nowMs)
+
+  return resets.length ? Math.min(...resets) : null
 }
 
 /** `4:30 PM` today, `Oct 6, 9:00 AM` on another day. Infinity = unknown. */

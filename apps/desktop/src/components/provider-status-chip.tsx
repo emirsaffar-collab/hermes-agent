@@ -11,6 +11,7 @@ import {
   lastKnownUsage,
   type LastKnownUsageView,
   type PoolAccountView,
+  poolChangeMs,
   poolUsage,
   USAGE_NOTICE_PERCENT,
   USAGE_WARN_PERCENT,
@@ -31,14 +32,14 @@ interface ChipState {
   warn: boolean
 }
 
-function poolChipState(provider: ModelOptionProvider, copy: ModelMenuTranslations): ChipState | null {
-  const pool = poolUsage(provider)
+function poolChipState(provider: ModelOptionProvider, copy: ModelMenuTranslations, now: number): ChipState | null {
+  const pool = poolUsage(provider, now)
 
   if (!pool) {
     return null
   }
 
-  const resetMs = accountResetMs(provider) ?? pool.resetMs
+  const resetMs = accountResetMs(provider, now) ?? pool.resetMs
   const time = resetMs === null ? null : formatReset(resetMs)
 
   const count =
@@ -55,11 +56,17 @@ function poolChipState(provider: ModelOptionProvider, copy: ModelMenuTranslation
   }
 }
 
+/** Past this many windows the list keeps one per account, so every account still fits on screen. */
+const POOL_DETAIL_WINDOWS = 15
+
 /** A scan-first account list: each row shows its tightest live window as a bar, with exact
- *  remaining/reset beside it. Unknown and signed-out rows stay empty rather than looking full. */
+ *  remaining/reset beside it and every window below. A limited account keeps its usage beside its
+ *  reset. Unknown and signed-out rows stay empty rather than looking full. */
 function PoolUsageTip({ accounts, copy }: { accounts: PoolAccountView[]; copy: ModelMenuTranslations }) {
+  const detailed = accounts.reduce((sum, entry) => sum + entry.windows.length, 0) <= POOL_DETAIL_WINDOWS
+
   return (
-    <span className="grid w-60 gap-2 py-0.5">
+    <span className="grid w-72 max-w-full gap-2 py-0.5">
       {accounts.map((entry, index) => {
         const tightest = entry.windows[0]
         const reset = (ms: null | number) => (ms === null ? null : formatReset(ms))
@@ -69,25 +76,30 @@ function PoolUsageTip({ accounts, copy }: { accounts: PoolAccountView[]; copy: M
         const low = !limited && !unavailable && width <= USAGE_NOTICE_PERCENT
         const accountReset = reset(entry.resetMs)
 
+        const limit = accountReset ? copy.limitedUntil(accountReset) : copy.limited
+        const lines = unavailable || !detailed ? [] : entry.windows
+
         const status = unavailable
           ? entry.state === 'unknown'
             ? copy.poolUnknown
             : copy.poolUnavailable
           : limited
-            ? accountReset
-              ? copy.limitedUntil(accountReset)
-              : copy.limited
+            ? tightest
+              ? `${copy.usageLeft(tightest.remaining, null)} · ${limit}`
+              : limit
             : tightest
-              ? copy.usageWindow(tightest.label, tightest.remaining, null)
+              ? detailed
+                ? copy.usageLeft(tightest.remaining, null)
+                : copy.usageWindow(tightest.label, tightest.remaining, null)
               : copy.poolUnknown
 
         return (
           <span className="grid gap-1" key={entry.id}>
-            <span className="flex min-w-0 items-baseline justify-between gap-3 leading-tight">
-              <span className="truncate">{entry.label || copy.poolAccount(index + 1)}</span>
+            <span className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 leading-tight">
+              <span className="max-w-full truncate">{entry.label || copy.poolAccount(index + 1)}</span>
               <span
                 className={cn(
-                  'shrink-0 tabular-nums opacity-65',
+                  'tabular-nums opacity-65',
                   // The bubble inverts the theme, so its warning tone does too.
                   limited && 'text-amber-300 opacity-100 dark:text-amber-700'
                 )}
@@ -107,6 +119,11 @@ function PoolUsageTip({ accounts, copy }: { accounts: PoolAccountView[]; copy: M
                 style={{ width: `${width}%` }}
               />
             </span>
+            {lines.map((w, i) => (
+              <span className="leading-tight tabular-nums opacity-65" key={`${w.label}:${i}`}>
+                {copy.usageWindow(w.label, w.remaining, reset(w.resetMs))}
+              </span>
+            ))}
           </span>
         )
       })}
@@ -153,13 +170,18 @@ function useChipUsage(provider: ModelOptionProvider): { last: LastKnownUsageView
     const live = usageWindows(provider, nowMs)
     const resets = live?.flatMap(window => (window.resetMs === null ? [] : [window.resetMs])) ?? []
     const change = lastKnownChangeMs(lastKnownUsage(provider, nowMs))
+    const poolChange = poolChangeMs(provider, nowMs)
+
+    if (poolChange !== null) {
+      resets.push(poolChange)
+    }
 
     if (change !== null) {
       resets.push(change, nowMs + STALE_NOTE_TICK_MS)
     }
 
     return resets.length ? Math.min(...resets) : null
-  }, provider.usage)
+  }, provider)
 
   return { last: lastKnownUsage(provider, now), now }
 }
@@ -168,7 +190,7 @@ function useChipState(provider: ModelOptionProvider): ChipState | null {
   const { locale, t } = useI18n()
   const { last, now } = useChipUsage(provider)
   const copy = t.shell.modelMenu
-  const pool = poolChipState(provider, copy)
+  const pool = poolChipState(provider, copy, now)
 
   if (pool) {
     return pool

@@ -387,3 +387,19 @@ def test_non_supporting_pool_provider_reports_unknown(monkeypatch, tmp_path):
     accounts = row["usage"]["accounts"]
     assert len(accounts) == 2
     assert all(a["state"] == "unknown" and a["windows"] == [] for a in accounts)
+
+
+def test_benched_accounts_without_a_reading_ask_the_picker_to_read_again(monkeypatch, tmp_path):
+    """Benched accounts read ``limited`` before their usage arrives; the open picker must still wait for it."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "a"))
+    bench = {"last_status": "exhausted", "last_status_at": time.time() - 60,
+             "last_error_code": 429, "last_error_reset_at": time.time() + 3600}
+    _write_pool(tmp_path / "a", "openrouter", [_entry("c1", "tok-p1", **bench), _entry("c2", "tok-p2", **bench)])
+    _clear_cache()
+    _install_fetcher(monkeypatch, {})
+
+    assert _openrouter_row([]).get("usage_pending") is True
+    _join_refresh_workers()
+    for token in ("tok-p1", "tok-p2"):
+        remember_account_usage("openrouter", _snapshot(100.0), identity_id=_fp(token))
+    assert "usage_pending" not in _openrouter_row([])

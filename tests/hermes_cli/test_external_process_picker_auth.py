@@ -103,3 +103,32 @@ def test_a_signed_out_row_names_its_next_step_and_a_tcp_agent_stays_selectable(p
     tcp_row = {"slug": tcp.name, "models": ["remote-model"]}
     _apply_picker_hints([tcp_row])
     assert tcp_row["authenticated"] is True and "warning" not in tcp_row
+
+
+def test_a_pool_waiting_out_its_usage_limit_keeps_every_account_in_the_picker(picker_profile):
+    """A profile reads its evidence from the login the pool would serve, and a fully benched pool serves none.
+    Those logins are limited, not signed out; only a pool whose logins are all dead is signed out."""
+    import time
+    from dataclasses import replace
+
+    profile, credential, context = picker_profile
+    other = replace(context, current_provider="openrouter", current_model="other-model")
+
+    def rows(status):
+        now = time.time()
+        entries = [{"id": name, "label": name, "auth_type": "api_key", "priority": i, "source": "manual",
+                    "access_token": f"dir:{name}", "last_status": status, "last_status_at": now - 60,
+                    "last_error_code": 429, "last_error_reset_at": now + 3600 * (i + 1)}
+                   for i, name in enumerate(("one", "two", "three"))]
+        (credential.parent / "profile" / "auth.json").write_text(
+            json.dumps({"version": 1, "credential_pool": {profile.name: entries}}), encoding="utf-8")
+        payload = build_model_options_payload(other, explicit_only=True)
+        return [row for row in payload["providers"] if row["slug"] == profile.name]
+
+    (row,) = rows("exhausted")
+    assert row["authenticated"] is True and row["limit"]["scope"] == "account"
+    accounts = row["usage"]["accounts"]
+    assert [(a["label"], a["state"]) for a in accounts] == [(n, "limited") for n in ("one", "two", "three")]
+    assert len({a["resets_at"] for a in accounts if a["resets_at"]}) == 3
+
+    assert not [r for r in rows("dead") if r.get("authenticated") or r.get("usage")]

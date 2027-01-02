@@ -2012,7 +2012,6 @@ def get_api_key_provider_status(provider_id: str, pconfig: Optional[ProviderConf
 
 def _external_process_auth_evidence(provider_id: str, resolved_command: Optional[str], base_url: str = "") -> tuple[bool, Optional[str]]:
     """Best-effort POSITIVE evidence ``(verified, source)`` that an external-process CLI is authed.
-
     False means "not verifiable from here", NOT "signed out". Subprocess-free (spawning the CLI from
     status endpoints/pickers re-creates a cold-start stall). Generic evidence
     for any external-process profile is its binary resolving: the subprocess owns real auth and Hermes
@@ -2022,7 +2021,8 @@ def _external_process_auth_evidence(provider_id: str, resolved_command: Optional
     evidence = _credential_profile(provider_id)
     evidence = evidence.external_auth_evidence() if evidence else None
     if evidence is not None:
-        return evidence
+        from agent.credential_pool_plugin import evidence_with_benched_pool
+        return evidence_with_benched_pool(provider_id, evidence)
     return (True, f"command: {resolved_command}") if resolved_command else (
         (True, f"endpoint: {base_url}") if base_url.startswith("acp+tcp://") else (False, None))
 

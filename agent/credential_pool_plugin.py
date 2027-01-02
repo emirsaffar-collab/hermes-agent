@@ -78,6 +78,17 @@ def external_process_pool_key(provider: str) -> Optional[str]:
     return picked.api_key.strip() if picked is not None else None
 
 
+def evidence_with_benched_pool(provider: str, evidence: tuple[bool, Optional[str]]) -> tuple[bool, Optional[str]]:
+    """A profile's ``external_auth_evidence()``, except that a pool waiting out a usage limit is still signed in.
+
+    Profiles answer from ``external_process_pool_key``, which is None while every pooled login is benched. Read as
+    signed out, that hid the provider, or each login's usage and reset, from the model picker. Read-only."""
+    if evidence[0]:
+        return evidence
+    from agent.auxiliary_unavailable import pool_cooldown_message
+    return (True, "pooled logins waiting for a usage reset") if pool_cooldown_message(provider) else evidence
+
+
 def external_process_login(provider: str, *, mode: Literal["select", "choose", "peek"], refuse: bool = True) -> Optional[PoolKey]:
     """The pooled login a client of an ``external_process`` provider is built with, refusing a pool whose every row is out.
 

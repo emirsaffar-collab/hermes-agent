@@ -430,7 +430,6 @@ def _build_child_agent(
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
     # Plugins see one conversation per delegation tree.
-    from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
     child._root_session_id = getattr(parent_agent, "_root_session_id", None) or parent_sid  # type: ignore[attr-defined]
     _p_plat = str(getattr(parent_agent, "platform", "") or "").strip().lower()
