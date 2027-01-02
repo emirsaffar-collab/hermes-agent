@@ -390,11 +390,21 @@ _FAKE_WORKER_SCRIPT = textwrap.dedent(
             )
         return Response(content=payload, media_type="application/json", headers={"Vary": "Accept-Encoding"})
 
+    async def multi_headers(request: Request):
+        resp = JSONResponse({"ok": True, "gen": args.gen, "ae": request.headers.get("accept-encoding")})
+        resp.headers.append("Set-Cookie", "hermes_at=a1; Path=/; HttpOnly")
+        resp.headers.append("Set-Cookie", "hermes_rt=r2; Path=/; HttpOnly")
+        resp.headers.append("Set-Cookie", "hermes_prov=p3; Path=/")
+        resp.headers.append("Vary", "Origin")
+        resp.headers.append("Vary", "Accept-Encoding")
+        return resp
+
     app = Starlette(routes=[
         Route("/api/health", health, methods=["GET"]),
         Route("/api/health/idle", health_idle, methods=["GET"]),
         Route("/api/test/bg-busy", set_bg_busy, methods=["POST"]),
         Route("/api/test/gzip-json", gzip_json, methods=["GET"]),
+        Route("/api/test/multi-headers", multi_headers, methods=["GET"]),
         Route("/api/dashboard/agent-plugins/activate", plugins_activate, methods=["POST"]),
         Route("/api/stream", sse_stream, methods=["GET"]),
         WebSocketRoute("/api/ws", ws_api),
@@ -1358,5 +1368,155 @@ def test_http_proxy_preserves_gzip_content_encoding_and_identity_polarity(tmp_pa
             assert parsed_id == parsed_gz
         finally:
             await _stop_supervisor_server(sup, srv, task)
+
+    asyncio.run(_scenario())
+
+
+def test_http_proxy_preserves_multi_value_headers_and_no_unsolicited_gzip_or_dup_origin_headers(tmp_path: Path):
+    """Regression (RCA 2027-01-02 F1+F2):
+    1. Multi-value response headers (3x Set-Cookie, 2x Vary) MUST remain distinct header lines
+       instead of being collapsed by a dict comprehension (which broke hermes_rt/hermes_prov
+       cookies in hermes-day-app and httpx).
+    2. Clients that OMIT Accept-Encoding MUST NOT receive unsolicited Content-Encoding: gzip
+       bytes injected by httpx.AsyncClient's default Accept-Encoding header.
+    3. Supervisor MUST NOT forward duplicate ``date`` / ``server`` headers on top of Uvicorn's own.
+    """
+    import socket
+
+    worker_py = tmp_path / "fake_worker.py"
+    worker_py.write_text(_FAKE_WORKER_SCRIPT, encoding="utf-8")
+
+    def _raw_http_get(port: int, path: str, extra_headers: list[str] | None = None) -> tuple[list[tuple[str, str]], bytes]:
+        req_lines = [f"GET {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", "Connection: close"]
+        if extra_headers:
+            req_lines.extend(extra_headers)
+        raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(raw_req)
+            chunks = []
+            while True:
+                data = s.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        raw_resp = b"".join(chunks)
+        head_raw, _, body_raw = raw_resp.partition(b"\r\n\r\n")
+        hdrs: list[tuple[str, str]] = []
+        for line in head_raw.decode("latin1").split("\r\n")[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdrs.append((k.strip().lower(), v.strip()))
+        return hdrs, body_raw
+
+    async def _scenario():
+        sup = ServeSupervisor(
+            host="127.0.0.1",
+            port=0,
+            session_token="tok-headers-polarity",
+            worker_cmd_builder=lambda gen, fd: [
+                sys.executable, str(worker_py), "--gen", str(gen), "--token-fd", str(fd)
+            ],
+        )
+        srv, task, port = await _start_supervisor_server(sup)
+        try:
+            # 1) Multi-value Set-Cookie + Vary + no duplicate date/server
+            hdrs, _ = await asyncio.to_thread(_raw_http_get, port, "/api/test/multi-headers")
+            set_cookies = [v for k, v in hdrs if k == "set-cookie"]
+            assert len(set_cookies) == 3, f"Expected 3 distinct Set-Cookie headers, got {set_cookies!r}"
+            assert any(c.startswith("hermes_at=a1") for c in set_cookies)
+            assert any(c.startswith("hermes_rt=r2") for c in set_cookies)
+            assert any(c.startswith("hermes_prov=p3") for c in set_cookies)
+            varies = [v for k, v in hdrs if k == "vary"]
+            assert len(varies) == 2, f"Expected 2 distinct Vary headers, got {varies!r}"
+            assert sum(1 for k, _ in hdrs if k == "date") == 1, f"Duplicate date headers: {hdrs!r}"
+            assert sum(1 for k, _ in hdrs if k == "server") == 1, f"Duplicate server headers: {hdrs!r}"
+
+            # 2) Client omitting Accept-Encoding MUST NOT get unsolicited gzip bytes
+            hdrs_no_ae, body_no_ae = await asyncio.to_thread(_raw_http_get, port, "/api/test/gzip-json")
+            ce_vals = [v for k, v in hdrs_no_ae if k == "content-encoding"]
+            assert not ce_vals, f"Unsolicited Content-Encoding sent to client omitting Accept-Encoding: {ce_vals!r}"
+            assert b"\x1f\x8b" not in body_no_ae[:16], f"Unsolicited gzip magic bytes in body: {body_no_ae[:16]!r}"
+        finally:
+            await _stop_supervisor_server(sup, srv, task)
+
+    asyncio.run(_scenario())
+
+
+def test_ws_mux_rolls_back_turn_pin_on_send_failure_and_errors_orphaned_pending_reqs_on_detach():
+    """Regression (RCA 2027-01-02 F3):
+    1. If forwarding a _TURN_START_METHODS frame fails (e.g. upstream WS send raises),
+       ClientWsMux MUST roll back active_turn_pins[sid] so draining is not stuck for 1800s.
+    2. When detach_worker(gen) runs with in-flight pending_reqs on that worker, it MUST
+       emit JSON-RPC -32003 error frames for each orphaned request id instead of leaving
+       callers hanging until the 120s mobile/Desktop RPC timeout.
+    """
+    from hermes_cli.serve_supervisor import ClientWsMux
+
+    class _DummyWorker:
+        def __init__(self, gen: int):
+            self.gen = gen
+            self.draining = False
+
+        def is_alive(self) -> bool:
+            return True
+
+    class _DummySup:
+        def __init__(self, worker):
+            self.active_worker = worker
+
+        def get_worker(self, gen: int):
+            return self.active_worker if self.active_worker.gen == gen else None
+
+    class _DummyClientWs:
+        def __init__(self):
+            self.sent: list[str] = []
+
+        async def send_text(self, text: str) -> None:
+            self.sent.append(text)
+
+    class _FailingUpstreamWs:
+        async def send(self, _raw: str) -> None:
+            raise RuntimeError("boom-upstream-closed")
+
+        async def close(self) -> None:
+            pass
+
+    async def _scenario():
+        w1 = _DummyWorker(gen=1)
+        sup = _DummySup(w1)
+        client_ws = _DummyClientWs()
+        mux = ClientWsMux(sup, client_ws, "", {})  # type: ignore[arg-type]
+        mux._accepted.set()
+
+        # Part 1: send failure on prompt.submit must roll back newly set active_turn_pins[sid]
+        async def _fake_ensure_upstream(_worker):
+            return _FailingUpstreamWs()
+
+        mux.ensure_upstream = _fake_ensure_upstream  # type: ignore[method-assign]
+        frame = json.dumps({
+            "jsonrpc": "2.0",
+            "id": "rpc-fail-1",
+            "method": "prompt.submit",
+            "params": {"session_id": "sess-rollback", "text": "hello"},
+        })
+        await mux._handle_client_text(frame)
+        assert "sess-rollback" not in mux.active_turn_pins, (
+            f"active_turn_pins leaked after up.send failure: {mux.active_turn_pins!r}"
+        )
+        assert "rpc-fail-1" not in mux.pending_reqs
+        sent_msgs = [json.loads(s) for s in client_ws.sent]
+        assert any(m.get("id") == "rpc-fail-1" and m.get("error", {}).get("code") == -32003 for m in sent_msgs)
+
+        # Part 2: detach_worker must emit JSON-RPC -32003 error for orphaned pending_reqs
+        client_ws.sent.clear()
+        mux.pending_reqs["rpc-orphan-7"] = 1
+        mux._pending_req_meta["rpc-orphan-7"] = ("sessions.list", {})
+        await mux.detach_worker(1)
+        assert "rpc-orphan-7" not in mux.pending_reqs
+        orphan_msgs = [json.loads(s) for s in client_ws.sent]
+        assert any(
+            m.get("id") == "rpc-orphan-7" and m.get("error", {}).get("code") == -32003
+            for m in orphan_msgs
+        ), f"Expected JSON-RPC -32003 error for orphaned pending_req, got {orphan_msgs!r}"
 
     asyncio.run(_scenario())

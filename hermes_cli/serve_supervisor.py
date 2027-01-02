@@ -73,6 +73,9 @@ _HOP_BY_HOP_HEADERS = frozenset({
     "upgrade",
     "content-length",
 })
+# Also strip origin server/date on proxied responses so supervisor's Uvicorn does not
+# emit duplicate Server/Date header lines on every response.
+_PROXY_RESPONSE_STRIP_HEADERS = _HOP_BY_HOP_HEADERS | frozenset({"date", "server"})
 
 # JSON-RPC methods that start or mutate an active turn on a specific session.
 _TURN_START_METHODS = frozenset({
@@ -593,7 +596,8 @@ class ClientWsMux:
             self.active_turn_pins.pop(sid, None)
         for rid in [r for r, g in self.pending_srq.items() if g == gen]:
             self.pending_srq.pop(rid, None)
-        for rid in [r for r, g in self.pending_reqs.items() if g == gen]:
+        orphaned_rids = [r for r, g in self.pending_reqs.items() if g == gen]
+        for rid in orphaned_rids:
             self.pending_reqs.pop(rid, None)
             self._pending_req_meta.pop(rid, None)
         for k in [k for k in self._sid_to_worker if k[1] == gen]:
@@ -602,6 +606,22 @@ class ClientWsMux:
             self._sid_from_worker.pop(k, None)
         for meta in self._session_meta.values():
             meta["known_gens"].discard(gen)
+        # Emit explicit JSON-RPC -32003 errors for any in-flight RPC requests orphaned by
+        # this worker's retirement so clients fail fast instead of hanging for 120s.
+        if orphaned_rids and not self._closed:
+            for rid in orphaned_rids:
+                rpc_err = {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {
+                        "code": -32003,
+                        "message": f"Backend worker generation {gen} retired before RPC completed",
+                    },
+                }
+                try:
+                    await self.send_to_client(json.dumps(rpc_err))
+                except Exception:
+                    break
         # If a draining worker was forcibly retired (e.g. drain_max_s exceeded) while turns
         # were still pinned on it, emit an explicit terminal error event so Desktop settles
         # cleanly instead of waiting 45s and painting "Hermes ended this turn without a reply."
@@ -896,8 +916,13 @@ class ClientWsMux:
             bg.add_done_callback(self._bg_tasks.discard)
             return
 
+        client_sid = _extract_session_id(params) if _is_session_scoped_method(method) else None
+        had_pin_before = bool(client_sid and client_sid in self.active_turn_pins)
+
         target = self._choose_worker_for_client_frame(msg)
         if target is None or not target.is_alive():
+            if client_sid and not had_pin_before:
+                self.active_turn_pins.pop(client_sid, None)
             if "id" in msg and msg["id"] is not None:
                 err = {
                     "jsonrpc": "2.0",
@@ -906,8 +931,6 @@ class ClientWsMux:
                 }
                 await self.send_to_client(json.dumps(err))
             return
-
-        client_sid = _extract_session_id(params) if _is_session_scoped_method(method) else None
 
         if "method" in msg and "id" in msg and msg["id"] is not None:
             self.pending_reqs[msg["id"]] = target.gen
@@ -928,6 +951,8 @@ class ClientWsMux:
             await up.send(raw)
         except Exception as exc:
             _log.warning("Forwarding client frame to gen=%s failed: %s", target.gen, exc)
+            if client_sid and not had_pin_before and self.active_turn_pins.get(client_sid) == target.gen:
+                self.active_turn_pins.pop(client_sid, None)
             if "id" in msg and msg["id"] is not None:
                 self.pending_reqs.pop(msg["id"], None)
                 self._pending_req_meta.pop(msg["id"], None)
@@ -1661,10 +1686,11 @@ class ServeSupervisor:
         if not live:
             return JSONResponse({"error": "no live workers"}, status_code=503)
         assert self._http_client is not None
-        fwd_headers = {
-            k: v for k, v in request.headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != "host"
-        }
+        fwd_headers: list[tuple[str, str]] = [
+            (k.decode("latin-1"), v.decode("latin-1"))
+            for k, v in request.headers.raw
+            if k.decode("latin-1").lower() not in _HOP_BY_HOP_HEADERS and k.decode("latin-1").lower() != "host"
+        ]
         results: list[dict[str, Any]] = []
         status = 200
         for w in live:
@@ -1672,7 +1698,7 @@ class ServeSupervisor:
                 r = await self._http_client.post(
                     f"{w.base_url}{request.url.path}",
                     content=body,
-                    headers={**fwd_headers, "host": f"127.0.0.1:{w.port}"},
+                    headers=[*fwd_headers, ("host", f"127.0.0.1:{w.port}")],
                     timeout=15.0,
                 )
                 if r.status_code >= 400 and w is self.active_worker:
@@ -1698,11 +1724,17 @@ class ServeSupervisor:
         if request.url.query:
             target_url = f"{target_url}?{request.url.query}"
 
-        fwd_headers = {
-            k: v for k, v in request.headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != "host"
-        }
-        fwd_headers["host"] = f"127.0.0.1:{worker.port}"
+        fwd_headers: list[tuple[str, str]] = [
+            (k.decode("latin-1"), v.decode("latin-1"))
+            for k, v in request.headers.raw
+            if k.decode("latin-1").lower() not in _HOP_BY_HOP_HEADERS and k.decode("latin-1").lower() != "host"
+        ]
+        fwd_headers.append(("host", f"127.0.0.1:{worker.port}"))
+        # Prevent httpx.AsyncClient from injecting its default Accept-Encoding: gzip, deflate
+        # when the downstream client omitted Accept-Encoding (paired with aiter_raw() below,
+        # unsolicited compression would deliver gzip bytes to non-gzip clients).
+        if not any(k.lower() == "accept-encoding" for k, _ in fwd_headers):
+            fwd_headers.append(("accept-encoding", "identity"))
 
         body = await request.body()
         req = self._http_client.build_request(
@@ -1716,11 +1748,6 @@ class ServeSupervisor:
         except Exception as exc:
             return JSONResponse({"error": f"upstream proxy error: {exc}"}, status_code=502)
 
-        resp_headers = {
-            k: v for k, v in upstream.headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
-        }
-
         async def _stream_body():
             try:
                 # Stream raw encoded bytes (aiter_raw) so upstream Content-Encoding
@@ -1732,12 +1759,17 @@ class ServeSupervisor:
             finally:
                 await upstream.aclose()
 
-        return StreamingResponse(
+        # Preserve multi-value response headers (Set-Cookie, Vary, Link) by appending each
+        # (k, v) pair from upstream.headers.multi_items() rather than collapsing via a dict.
+        resp = StreamingResponse(
             _stream_body(),
             status_code=upstream.status_code,
-            headers=resp_headers,
-            media_type=upstream.headers.get("content-type"),
+            media_type=None,
         )
+        for k, v in upstream.headers.multi_items():
+            if k.lower() not in _PROXY_RESPONSE_STRIP_HEADERS:
+                resp.headers.append(k, v)
+        return resp
 
     @staticmethod
     def _extract_ws_headers_and_subprotocols(websocket: WebSocket) -> tuple[dict[str, str], list[str]]:
